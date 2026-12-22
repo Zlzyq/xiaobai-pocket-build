@@ -6,12 +6,6 @@ on:
         description: "Only exercise the DSH home and keyboard"
         type: boolean
         default: false
-  push:
-    branches: [ main ]
-    paths:
-      - 'Smoke/**'
-      - 'XiaoBaiPocket/**'
-      - '.github/workflows/native-smoke.yml'
 
 jobs:
   preview:
