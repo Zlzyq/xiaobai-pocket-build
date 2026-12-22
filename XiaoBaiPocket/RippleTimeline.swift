@@ -1,0 +1,660 @@
+import SwiftUI
+import UIKit
+
+// SwiftUI can deliver a content preference before the scroll view commits
+// its new contentSize. Read the actual viewport after layout instead. Never
+// take over the system's delegate or replace its keyboard/gesture handling.
+private struct TimelineViewport: UIViewRepresentable {
+    let follow: TimelineFollow
+
+    func makeUIView(context: Context) -> Probe {
+        let view = Probe()
+        view.isUserInteractionEnabled = false
+        view.follow = follow
+        return view
+    }
+
+    func updateUIView(_ view: Probe, context: Context) {
+        view.follow = follow
+        view.schedule()
+    }
+
+    final class Probe: UIView {
+        weak var follow: TimelineFollow?
+        private weak var scroll: UIScrollView?
+        private var observations: [NSKeyValueObservation] = []
+        private var pending = false
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            observations.removeAll()
+            scroll = nil
+            if window != nil { schedule() }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            schedule()
+        }
+
+        func schedule() {
+            guard !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                self.measure()
+            }
+        }
+
+        private func anchorResize(_ view: UIScrollView) {
+            guard let follow, follow.pinned, !follow.dragging, !view.isDragging,
+                  !view.isDecelerating, view.bounds.height > 0 else { return }
+            let minOffset = -view.adjustedContentInset.top
+            let end = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
+            guard end > minOffset, end > view.contentOffset.y + 1 else { return }
+            view.contentOffset.y = end
+        }
+
+        private func measure() {
+            guard window != nil, let follow else { return }
+            if scroll == nil {
+                var parent = superview
+                while let view = parent, !(view is UIScrollView) { parent = view.superview }
+                guard let viewport = parent as? UIScrollView else { return }
+                scroll = viewport
+                observations = [
+                    viewport.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
+                    // bounds includes both the offset and the viewport size.
+                    viewport.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
+                        guard let self else { return }
+                        if change.oldValue?.height != change.newValue?.height {
+                            // iOS 18 anchors during layout. Older scroll views need
+                            // the same adjustment inside UIKit's resize transaction.
+                            if #unavailable(iOS 18.0) {
+                                self.anchorResize(view)
+                            }
+                        }
+                        self.schedule()
+                    }
+                ]
+            }
+            guard let scroll else { return }
+            let top = scroll.adjustedContentInset.top
+            let visible = scroll.bounds.height - top - scroll.adjustedContentInset.bottom
+            let content = CGRect(origin: CGPoint(x: 0, y: -(scroll.contentOffset.y + top)), size: scroll.contentSize)
+            let contentChanged = content.height != follow.contentHeight
+            // Resize-only corrections are already handled in the layout pass.
+            // Never jump a second time on the following run-loop iteration.
+            guard follow.needsAnchor(frame: content, viewport: visible), contentChanged,
+                  !scroll.isDragging, !scroll.isDecelerating else { return }
+            let end = CGPoint(x: scroll.contentOffset.x, y: scroll.contentSize.height - visible - top)
+            scroll.setContentOffset(end, animated: false)
+        }
+    }
+}
+
+// Only publish changes to the anchor and return button. Geometry can
+// change on every scroll frame without invalidating the message list.
+final class TimelineFollow: ObservableObject {
+    @Published private(set) var showReturn = false
+    @Published private(set) var pinned = true
+    private(set) var dragging = false
+    private(set) var gap: CGFloat = 0
+    private var returning = false
+    private var previous: CGFloat = 0
+    private(set) var contentHeight: CGFloat = 0
+    private var viewportHeight: CGFloat = 0
+    var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
+
+    // Read content and viewport in the same layout pass. A keyboard/IME
+    // resize can already have been compensated by the system scroll view.
+    func needsAnchor(frame: CGRect, viewport: CGFloat) -> Bool {
+        guard viewport > 0, frame.height > 0 else { return false }
+        let resized = frame.height != contentHeight || viewport != viewportHeight
+        contentHeight = frame.height
+        viewportHeight = viewport
+        // Publishing a return-button update during a pinned resize is unnecessary.
+        if pinned && !dragging {
+            gap = frame.maxY - viewport
+        } else {
+            measure(frame.maxY - viewport)
+        }
+        return resized && pinned && !dragging && frame.height > viewport && gap > 1
+    }
+
+    private func updateButton() {
+        let needed = !pinned && gap > 1
+        if needed != showReturn { showReturn = needed }
+    }
+
+    func pause() {
+        if pinned { pinned = false }
+        returning = false
+        updateButton()
+    }
+
+    func drag(_ translation: CGFloat) {
+        dragging = true
+        let delta = translation - previous
+        previous = translation
+        if delta > 0.5 { pause() }
+        if delta < -0.5 { returning = true }
+    }
+
+    func release() {
+        dragging = false
+        previous = 0
+        if returning && gap <= 1 { resume() }
+    }
+
+    func measure(_ distance: CGFloat) {
+        gap = distance
+        // Only a gesture towards the end (including its momentum) may
+        // reattach. A progress row shrinking is not a scroll request.
+        if !dragging && returning && gap <= 1 { resume() }
+        updateButton()
+    }
+
+    func resume() {
+        if !pinned { pinned = true }
+        returning = false
+        updateButton()
+    }
+}
+
+private extension View {
+    @ViewBuilder func trackKeyboard(pinned: Bool) -> some View {
+        // Anchor the content in the same layout pass as the keyboard resize.
+        // Changing initialOffset or alignment would also move short messages.
+        if #available(iOS 18.0, *) {
+            self.defaultScrollAnchor(pinned ? .bottom : nil, for: .sizeChanges)
+        } else {
+            self
+        }
+    }
+}
+
+extension RippleLine {
+    var offersToolbar: Bool {
+        !user && !live && !pending && !text.isEmpty && (museKind ?? "text") == "text" &&
+            !buttons.contains { $0.title == "恢复到输入框" }
+    }
+
+    var menuCommands: [RippleOption] {
+        buttons.filter { !["编辑重发", "生成详情", "分享图片"].contains($0.title) }
+    }
+}
+
+private enum MessageSheet: Identifiable {
+    case selection(String)
+    case usage(RippleUsage)
+
+    var id: String {
+        switch self {
+        case .selection: return "selection"
+        case .usage: return "usage"
+        }
+    }
+}
+
+struct RippleTimeline: View {
+    // The outgoing timeline retains its own rows while the next one fades in.
+    let scene: RippleScene
+    let meta: RippleMeta
+    let lines: [RippleLine]
+    let revision: Int
+    let focus: String?
+    @StateObject private var follow = TimelineFollow()
+    @State private var paging: String?
+    @State private var sheet: MessageSheet?
+
+    var toolbarID: String? {
+        guard !meta.streaming, let last = lines.last, last.offersToolbar else { return nil }
+        return last.id
+    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.rippleDockInset) private var dockInset
+
+    var body: some View {
+        // Gesture checks use the committed viewport. No GeometryReader
+        // rebuild of the message tree on intermediate keyboard heights.
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if meta.earlier {
+                        Button("查看更早的消息") {
+                            follow.pause()
+                            paging = lines.first?.id
+                            scene.send("earlier")
+                        }.font(.subheadline).frame(minHeight: 44).buttonStyle(RipplePress())
+                    }
+                    ForEach(lines) { line in
+                        RippleMessage(line: line, showToolbar: line.id == toolbarID, scene: scene,
+                                      sheet: $sheet).equatable().id(line.id)
+                    }
+                    footer
+                    Color.clear.frame(height: 28).id("end")
+                }
+                .frame(maxWidth: 720).padding(.horizontal, 21).padding(.top, 14)
+                .frame(maxWidth: .infinity).contentShape(Rectangle())
+                .background(TimelineViewport(follow: follow).allowsHitTesting(false))
+            }
+            .trackKeyboard(pinned: follow.pinned && focus == nil)
+            .scrollDismissesKeyboard(.interactively)
+            .rippleScrollEdge()
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear.frame(height: dockInset).allowsHitTesting(false)
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                .onChanged { gesture in
+                    if follow.canScroll && abs(gesture.translation.height) > abs(gesture.translation.width) {
+                        follow.drag(gesture.translation.height)
+                    }
+                }
+                .onEnded { _ in follow.release() })
+            .simultaneousGesture(TapGesture().onEnded { scene.input.field.endEditing(true) })
+            .onAppear {
+                if let focus, lines.contains(where: { $0.id == focus }) {
+                    follow.pause()
+                    proxy.scrollTo(focus, anchor: .center)
+                }
+            }
+            .onValueChange(of: revision) { _ in
+                if let target = focus, lines.contains(where: { $0.id == target }) {
+                    follow.pause()
+                    proxy.scrollTo(target, anchor: .center)
+                } else if let anchor = paging {
+                    paging = nil
+                    guard lines.contains(where: { $0.id == anchor }) else { return }
+                    proxy.scrollTo(anchor, anchor: .top)
+                }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if follow.showReturn {
+                    Button {
+                        follow.resume()
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
+                            proxy.scrollTo("end", anchor: .bottom)
+                        }
+                    } label: {
+                        RippleIcon(.down).target
+                            .rippleGlassCircle(interactive: true, clear: meta.photo == true)
+                    }
+                    .buttonStyle(RipplePress())
+                    .accessibilityLabel("回到底部")
+                    .padding(.trailing, 20)
+                    .padding(.bottom, dockInset + 8)
+                }
+            }
+        }
+        // Hold a snapshot above the lazy rows. A stream update or a cache
+        // reconciliation must not reset the current selection or usage sheet.
+        .sheet(item: $sheet) { item in
+            switch item {
+            case let .selection(text): MessageSelectionSheet(text: text)
+            case let .usage(report): RippleUsageSheet(report: report)
+            }
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if meta.streaming && lines.last?.user == true && !lines.contains(where: { $0.live }) {
+            RippleSkeleton(rows: 2).frame(maxWidth: 300, alignment: .leading)
+        }
+        if meta.approval {
+            Button { scene.send("detail", "approval") } label: {
+                RippleLabel("查看待确认的请求", .approval)
+            }.buttonStyle(RipplePress())
+        }
+        if scene.historyOffline {
+            Label("电脑暂时离线", systemImage: "wifi.slash")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if !meta.wait.isEmpty {
+            HStack {
+                if !meta.retry { RippleSkeleton.small }
+                Text(meta.wait).foregroundStyle(.secondary)
+                if meta.retry {
+                    Spacer(minLength: 12)
+                    Button { scene.send("retry") } label: {
+                        RippleLabel("重试", .refresh).frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(RipplePress())
+                }
+            }.font(.subheadline)
+        }
+        if !meta.queued.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(meta.queued).lineLimit(4)
+                HStack {
+                    Text("排队中").foregroundStyle(.secondary)
+                    Spacer()
+                    Button { scene.send("tap", "queue-cancel") } label: {
+                        RippleLabel("撤回", .undo)
+                    }.foregroundStyle(.secondary).buttonStyle(RipplePress())
+                    Button("立即发送") { scene.send("tap", "queue-send-now") }.buttonStyle(RipplePress())
+                }.font(.footnote)
+            }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+    }
+}
+
+private struct RippleMessage: View, Equatable {
+    let line: RippleLine
+    let showToolbar: Bool
+    let scene: RippleScene
+    @Binding var sheet: MessageSheet?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.rippleDockInset) private var dockInset
+    @State private var fileNotice = ""
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.line == rhs.line && lhs.showToolbar == rhs.showToolbar && lhs.scene === rhs.scene
+    }
+
+    var body: some View {
+        VStack(alignment: line.user ? .trailing : .leading, spacing: 7) {
+            if let activity = line.activity {
+                RippleActivityView(scene: scene, line: line, activity: activity)
+            } else if !line.progress.isEmpty {
+                HStack(spacing: 8) {
+                    if line.live { RippleSkeleton.small }
+                    Text(line.progress).lineLimit(1)
+                }.font(.footnote).foregroundStyle(RippleInk.thought).frame(minHeight: 44)
+            }
+            if let media = line.media, !media.isEmpty {
+                MessagePhotos(scene: scene, photos: media)
+            }
+            if !line.text.isEmpty {
+                if line.user {
+                    Text(verbatim: line.text).lineSpacing(3).padding(.horizontal, 15).padding(.vertical, 11)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .padding(.leading, 44)
+                } else if line.museKind == "card" {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(verbatim: line.museTitle ?? "").font(.headline)
+                        Text(verbatim: line.text).font(.subheadline).foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 8)], spacing: 8) {
+                            ForEach(line.menuCommands) { item in
+                                Button { scene.send("message", line.id, item.id) } label: {
+                                    Text(verbatim: item.title).font(.subheadline.weight(.medium))
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 44)
+                                        .foregroundStyle(RippleInk.accent)
+                                        .background(RippleInk.chip, in: Capsule())
+                                }.buttonStyle(RipplePress())
+                            }
+                        }.padding(.top, 4)
+                    }.padding(16).rippleSurface(18)
+                } else if line.museKind == "progress" || line.museKind == "error" {
+                    Text(verbatim: line.text).font(.footnote)
+                        .foregroundStyle(line.museKind == "error" ? Color.red : Color.secondary)
+                } else {
+                    RippleMarkdown(source: line.displayText ?? line.text, streaming: line.live).equatable()
+                        .environment(\.openURL, OpenURLAction { openLink($0) })
+                        .transition(.opacity)
+                }
+            } else if line.live && line.progress.isEmpty && line.activity == nil {
+                RippleSkeleton(rows: 2).frame(maxWidth: 300)
+            }
+            if !fileNotice.isEmpty && !line.live {
+                Text(fileNotice).font(.footnote).foregroundStyle(.secondary)
+            }
+            if let docs = line.documents, !docs.isEmpty {
+                ForEach(docs) { doc in
+                    DocumentCard(doc: doc, load: scene.document) { share in
+                        scene.openDocument(line: line.id, item: doc, share: share)
+                    }
+                }
+            } else if !line.files.isEmpty {
+                RippleLabel(line.files, .document).font(.subheadline).foregroundStyle(.secondary)
+            }
+            ForEach(line.menuCommands.filter { line.museKind != "card" && ($0.title == "恢复到输入框" || line.pending || ($0.title.hasPrefix("图片 ") && line.media == nil)) }) { item in
+                Button { scene.send("message", line.id, item.id) } label: {
+                    RippleLabel(item.title == "恢复到输入框" ? "重试前恢复到输入框" : item.title, item.title.contains("重试") ? .refresh : .undo)
+                        .font(.caption).foregroundStyle(RippleInk.subdued).padding(.horizontal, 8)
+                        .frame(minHeight: 44).contentShape(Rectangle())
+                }.buttonStyle(RipplePress())
+            }
+            if showToolbar { actions }
+        }
+        .foregroundStyle(RippleInk.text)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: line.text.isEmpty)
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: line.live)
+        .frame(maxWidth: .infinity, alignment: line.user ? .trailing : .leading)
+        .contextMenu {
+            if !line.text.isEmpty {
+                MessageTextCommands(text: line.text) { sheet = .selection(line.text) }
+            }
+            if hasUsage {
+                Button(action: showUsage) { RippleLabel("本轮用量", .usage) }
+            }
+            commands
+        }
+    }
+
+    private var legacyUsage: RippleOption? { line.buttons.first { $0.title == "生成详情" } }
+    private var hasUsage: Bool { !line.live && (line.usage != nil || legacyUsage != nil) }
+
+    private func showUsage() {
+        if let report = line.usage { sheet = .usage(report) }
+        else if let item = legacyUsage { scene.send("message", line.id, item.id) }
+    }
+
+    private var actions: some View {
+        HStack(spacing: 2) {
+            RippleCopyButton(text: line.text, compact: true)
+                .accessibilityIdentifier("ripple.copy")
+            ShareLink(item: line.text) { RippleIcon(.share, 22).target }
+                .accessibilityLabel("分享").accessibilityIdentifier("ripple.share")
+            if hasUsage {
+                Button(action: showUsage) { RippleIcon(.usage, 22).target }
+                    .accessibilityLabel("本轮用量").accessibilityIdentifier("ripple.usage")
+            }
+        }
+        .font(.body)
+        .foregroundStyle(.secondary)
+        .buttonStyle(.plain)
+        .padding(.leading, -11)
+    }
+
+    private func openLink(_ url: URL) -> OpenURLAction.Result {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if ["https", "http", "mailto"].contains(scheme) { return .systemAction }
+        guard ["file", "sandbox", "ripple-file", ""].contains(scheme) || scheme.count == 1 else { return .discarded }
+        // Never treat a model-supplied path as a download URL. Older servers
+        // lack displayText, so only accept a unique filename on this message.
+        let name = url.path.replacingOccurrences(of: "\\", with: "/").split(separator: "/").last.map(String.init)
+        let matches = (line.documents ?? []).filter { item in
+            guard item.disabled != true else { return false }
+            if scheme == "ripple-file" { return item.id == name }
+            return name.map { item.title.caseInsensitiveCompare($0) == .orderedSame } ?? false
+        }
+        guard matches.count == 1, let doc = matches.first else {
+            fileNotice = matches.isEmpty ? "没有找到可用附件，请确认电脑上的原文件仍在。" : "有多个同名文件，请点下方对应的文件卡片。"
+            return .handled
+        }
+        fileNotice = ""
+        scene.openDocument(line: line.id, item: doc)
+        return .handled
+    }
+
+    @ViewBuilder private var commands: some View {
+        if line.detail { Button("查看内容卡片") { scene.send("detail", line.id) } }
+        ForEach(line.menuCommands) { item in
+            Button(item.title) { scene.send("message", line.id, item.id) }
+        }
+    }
+}
+
+struct MessageTextCommands: View {
+    let text: String
+    let select: () -> Void
+
+    var body: some View {
+        Group {
+            Button {
+                UIPasteboard.general.string = text
+                RippleHaptic.light()
+            } label: {
+                RippleLabel("复制", .copy)
+            }
+            Button(action: select) { Label("选择文本", systemImage: "textformat") }
+            ShareLink(item: text) { RippleLabel("分享", .share) }
+        }
+    }
+}
+
+// A single noneditable text view lets the system selection handles cross
+// Markdown block boundaries. The live composer keeps its own draft and undo.
+struct MessageSelectionSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            SelectableMessage(text: text)
+                .navigationTitle("选择文本")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+private struct SelectableMessage: UIViewControllerRepresentable {
+    let text: String
+
+    final class Controller: UIViewController {
+        let message = UITextView()
+        private var initialSelection = true
+
+        override func loadView() {
+            message.isEditable = false
+            message.isSelectable = true
+            message.font = .preferredFont(forTextStyle: .body)
+            message.adjustsFontForContentSizeCategory = true
+            message.textContainerInset = UIEdgeInsets(top: 16, left: 16, bottom: 24, right: 16)
+            message.accessibilityIdentifier = "ripple.selection"
+            view = message
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            guard initialSelection else { return }
+            initialSelection = false
+            message.becomeFirstResponder()
+            message.selectAll(nil)
+            message.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        let controller = Controller()
+        controller.message.text = text
+        return controller
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {}
+}
+
+// Keep the name, status line and trailing control in the same slots while
+// downloading, so the cancel and retry targets stay under the same finger.
+private struct DocumentCard: View {
+    let doc: RippleOption
+    @ObservedObject var load: RippleDocumentLoad
+    let open: (Bool) -> Void
+
+    var body: some View {
+        let busy = load.active == doc.id
+        let failure = load.failure?.id == doc.id ? load.failure?.message : nil
+        let detail = doc.disabled == true ? "原文件不可用" : (doc.detail ?? "")
+        let subtitle = busy ? (load.shareOnly ? "正在准备分享…" : "正在打开…") : (failure ?? (detail.isEmpty ? "点按预览" : detail))
+        HStack(spacing: 0) {
+            Button { open(load.failure?.id == doc.id && load.failure?.share == true) } label: {
+                HStack(spacing: 11) {
+                    RippleIcon(.document, 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(doc.title).font(.subheadline.weight(.medium)).lineLimit(2).truncationMode(.middle)
+                        if busy {
+                            RippleSkeleton().frame(maxWidth: 116).accessibilityLabel(subtitle)
+                        } else {
+                            Text(subtitle).font(.caption).foregroundStyle(failure == nil ? Color.secondary : .orange)
+                                .lineLimit(failure == nil ? 1 : 2).minimumScaleFactor(0.85)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.padding(.leading, 13).padding(.vertical, 12).contentShape(Rectangle())
+            }.disabled(doc.disabled == true).allowsHitTesting(!busy)
+            if busy {
+                Button { load.cancel() } label: {
+                    RippleIcon(.stop, 18).target
+                }.accessibilityLabel("取消打开")
+            } else if failure != nil {
+                Button { open(load.failure?.share == true) } label: {
+                    RippleIcon(.refresh, 20).target
+                }.accessibilityLabel("重试" + doc.title)
+            } else if doc.disabled != true {
+                Button { open(true) } label: {
+                    RippleIcon(.share, 20).target
+                }.accessibilityLabel("保存或分享" + doc.title)
+            }
+        }.frame(maxWidth: 310).buttonStyle(RipplePress())
+            .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+// Media arrives separately so streaming a text delta never re-encodes a photo.
+private struct MessagePhotos: View {
+    @ObservedObject var scene: RippleScene
+    let photos: [RippleOption]
+    @State private var preview: RippleOption?
+
+    var body: some View {
+        Group {
+            if photos.count == 1, let item = photos.first {
+                photo(item, single: true)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 5), count: 2), spacing: 5) {
+                    ForEach(photos) { item in photo(item, single: false) }
+                }.frame(maxWidth: 270)
+            }
+        }
+        .fullScreenCover(item: $preview, onDismiss: { scene.closePhoto() }) { item in
+            RipplePhotoPreview(scene: scene, item: item)
+        }
+    }
+
+    private func photo(_ item: RippleOption, single: Bool) -> some View {
+        let image = scene.messageImages[item.id]
+        let failed = scene.missingImages.contains(item.id)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return Button {
+            if image != nil || failed { preview = item }
+            else { scene.send("messageThumb", item.id) }
+        } label: {
+            if let image, single {
+                // Clip the actual pixels, not a fixed-height material tile.
+                let ratio = max(0.32, min(3.0, image.size.width / max(1, image.size.height)))
+                Image(uiImage: image).resizable().scaledToFit()
+                    .clipShape(shape).contentShape(shape)
+                    .frame(maxWidth: max(96, min(246, 300 * ratio)), maxHeight: 360)
+            } else {
+                Color.clear.frame(maxWidth: single ? 246 : .infinity).frame(height: 122)
+                    .overlay {
+                        if let image {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else if failed {
+                            RippleLabel("点击查看原图", .refresh).font(.caption)
+                        } else { RippleSkeleton(rows: 2).padding(12) }
+                    }.clipShape(shape).contentShape(shape)
+            }
+        }.buttonStyle(RipplePress()).accessibilityLabel(failed ? "点击查看原图" : "预览" + item.title)
+            .onAppear {
+                if !scene.local && image == nil && !failed { scene.send("messageThumb", item.id) }
+            }
+    }
+}

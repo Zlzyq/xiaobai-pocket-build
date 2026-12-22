@@ -1,0 +1,901 @@
+import SwiftUI
+import Combine
+import UIKit
+import UserNotifications
+
+// Standalone simulator app. No actual web host, login, credentials or user data.
+@main
+final class PreviewApp: UIResponder, UIApplicationDelegate {
+    var window: UIWindow?
+    private let scene = RippleScene()
+    private var directory: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        let window = UIWindow(frame: UIScreen.main.bounds)
+        self.window = window
+        window.overrideUserInterfaceStyle = .dark
+        window.backgroundColor = UIColor(white: 0.055, alpha: 1)
+        let host = UIHostingController(rootView: RippleChat(scene: scene))
+        host.view.backgroundColor = .clear
+        let chatParent = UIViewController()
+        chatParent.view.backgroundColor = UIColor(RippleInk.canvas)
+        window.rootViewController = chatParent
+        chatParent.addChild(host)
+        chatParent.view.addSubview(host.view)
+        host.pinChat(to: chatParent.view)
+        host.didMove(toParent: chatParent)
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+        precondition(host.view.frame.maxY == chatParent.view.bounds.maxY, "Background must cover the home indicator")
+        for glyph in RippleGlyph.allCases {
+            precondition(glyph.template(size: 22).size.width > 0, "Missing icon: " + glyph.rawValue)
+        }
+        if ProcessInfo.processInfo.arguments.contains("-dshOnly") {
+            Task { @MainActor in await previewDesktop() }
+            return true
+        }
+        var launchClock = RippleLaunchClock()
+        launchClock.start(at: 0)
+        precondition(launchClock.retryDelay == 0.6)
+        launchClock.commit(at: 1)
+        launchClock.start(at: 2)
+        precondition(launchClock.committed == nil && launchClock.retryDelay == 1.2)
+        launchClock.commit(at: 3)
+        precondition(launchClock.report(at: 5).contains("前 1 次尝试及等待"))
+        for _ in 0..<10 { launchClock.start(at: 10) }
+        precondition(launchClock.retryDelay == 8)
+        let follow = TimelineFollow()
+        follow.drag(8)
+        follow.measure(9)
+        follow.release()
+        follow.measure(0)
+        follow.measure(150)
+        precondition(!follow.pinned && follow.showReturn)
+        var changes = 0
+        let listener = follow.objectWillChange.sink { changes += 1 }
+        for i in 1...500 { follow.measure(CGFloat(150 + i)) }
+        precondition(changes == 0)
+        follow.drag(-32)
+        follow.release()
+        follow.measure(0)
+        // Reattaching updates both the keyboard anchor and the return button.
+        precondition(follow.pinned && !follow.showReturn && changes == 2)
+        listener.cancel()
+        let bottom = TimelineFollow()
+        let content = CGRect(x: 0, y: -420, width: 375, height: 1000)
+        precondition(!bottom.needsAnchor(frame: content, viewport: 580))
+        precondition(bottom.needsAnchor(frame: content, viewport: 330))
+        precondition(!bottom.needsAnchor(frame: content, viewport: 330))
+        let adjusted = content.offsetBy(dx: 0, dy: -250)
+        for _ in 0..<80 { precondition(!bottom.needsAnchor(frame: adjusted, viewport: 330)) }
+        precondition(!bottom.needsAnchor(frame: adjusted.offsetBy(dx: 0, dy: -22), viewport: 308))
+        bottom.drag(40)
+        precondition(!bottom.needsAnchor(frame: adjusted, viewport: 286))
+        bottom.release()
+        precondition(!bottom.needsAnchor(frame: adjusted, viewport: 264) && !bottom.pinned)
+        scene.input.field.output = { [weak self] event in
+            guard let height = event["height"] as? CGFloat else { return }
+            DispatchQueue.main.async {
+                if let input = self?.scene.input, input.field.matches(event) { input.height = height }
+            }
+        }
+        load()
+        scene.input.receive(["scene":true, "owner":"example", "text":"", "rect":[0.0,0.0,280.0,44.0],
+                             "placeholder":"发消息", "revision":0])
+        Task { @MainActor in
+            // Exercise the same title, status and tap routing for both
+            // hosts, even with identical session IDs and out-of-order receipts.
+            let server = URL(string: "https://example.invalid/")!
+            let other = URL(string: "https://example.invalid:9443/")!
+            await checkHistoryPages(server)
+            let life = RippleWatch(mode: "life", id: "same", run: "1", receipt: "opaque", title: "  周末\n散步计划 ")
+            let pc = RippleWatch(mode: "dsh", id: "same", run: "2", title: "整理相册")
+            for watch in [pc, life] {
+                let notice = RippleTaskNotice(watch, server: server, showTitle: true)
+                let data = try! JSONEncoder().encode(notice)
+                let content = (try! JSONDecoder().decode(RippleTaskNotice.self, from: data)).content()
+                precondition(content.title == (watch.mode == "life" ? "周末 散步计划" : "整理相册"))
+                precondition(content.body == "任务已完成" && content.subtitle.isEmpty)
+                precondition(content.userInfo.count == 3 && content.userInfo["receipt"] == nil)
+                let target = RippleTaskNotice.destination(content.userInfo, server: server)
+                precondition(target?.mode == watch.mode && target?.id == "same")
+                precondition(RippleTaskNotice.destination(content.userInfo, server: other) == nil)
+            }
+            let hidden = RippleTaskNotice(life, server: server, showTitle: false).content()
+            precondition(hidden.title == "任务已完成" && hidden.body.isEmpty && hidden.userInfo["title"] == nil)
+            var longWatch = pc
+            longWatch.title = "新对话"
+            let unnamed = RippleTaskNotice(longWatch, server: server, showTitle: true).content()
+            precondition(unnamed.title == "任务已完成" && unnamed.body.isEmpty)
+            longWatch.title = String(repeating: "🌤️", count: 50)
+            let clipped = RippleTaskNotice(longWatch, server: server, showTitle: true).content()
+            precondition(clipped.title.count == 36 && clipped.title.last == "…")
+            precondition(UIImage(systemName: "clock.arrow.circlepath") != nil)
+            await capture("home")
+            load(active: 3)
+            await capture("home-running")
+            load(unread: 105)
+            await capture("home-unread")
+            load()
+            // Match the production UIKit parent/child hierarchy, including safe areas.
+            let parent = UIViewController()
+            parent.view.backgroundColor = UIColor(RippleInk.canvas)
+            window.rootViewController = parent
+            let launch = RippleLaunchEntry()
+            launch.frame = parent.view.bounds
+            launch.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            parent.view.addSubview(launch)
+            launch.install(in: parent)
+            launch.backgroundColor = UIColor(RippleInk.canvas)
+            UserDefaults.standard.set(RippleMeta.allModes, forKey: RippleMeta.modesKey)
+            launch.display(defaultMode: "life")
+            launch.connection(ready: false, failed: true)
+            precondition(launch.scene.meta?.mode == "life")
+            precondition(launch.scene.meta?.retry == true)
+            await capture("offline")
+            guard let local = launch.scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+            local.text = "先在这里写点东西"
+            launch.scene.input.field.textViewDidChange(local)
+            launch.scene.send("tap","new-chat-btn")
+            precondition(launch.scene.sessions.count == 2 && local.text.isEmpty)
+            let old = launch.scene.sessions[1].id
+            launch.scene.send("select", old)
+            precondition(local.text == "先在这里写点东西")
+            _ = launch.scene.input.field.textView(local, shouldChangeTextIn: NSRange(location:0,length:0), replacementText:"\n")
+            precondition(launch.ticket != nil && launch.scene.lines.first?.text == "先在这里写点东西")
+            let originalTicket = launch.ticket
+            launch.display(defaultMode: "dsh")
+            precondition(launch.ticket == originalTicket && launch.scene.meta?.mode == "life")
+            launch.connection(ready: false, failed: true)
+            await capture("offline-pending")
+            launch.scene.send("message", old, "undo")
+            precondition(launch.ticket == nil && local.text == "先在这里写点东西")
+            launch.scene.send("switch", "dsh")
+            // Fresh entry retains only the selected mode and never sends old drafts.
+            launch.startFresh()
+            precondition(launch.scene.meta?.mode == "dsh" && local.text.isEmpty)
+            guard let packet = launch.beginHandoff() else { return }
+            precondition(packet["draftOnly"] as? Bool == true && (packet["drafts"] as? [[String:Any]])?.count == 1)
+            launch.reset()
+            window.rootViewController = chatParent
+            launch.removeFromSuperview()
+            guard scene.meta?.mode == "life", scene.lines.isEmpty, !scene.input.field.isHidden else { return }
+            load(true)
+            await capture("work")
+            load()
+            let message = "## 周末去海边\n\n沿着海滨步道走到**灯塔**，傍晚刚好能看到日落。\n\n- 轻便的鞋\n- 水和一件薄外套"
+            let question = line("1", "周末想去海边散步，有什么建议？", true)
+            let answer = line("2", message, false)
+            update(["order":["1","2"], "lines":[question,answer]])
+            await capture("chat")
+            scene.input.receive(["scene":true, "owner":"example", "text":"再帮我规划一下路线吧", "revision":1,
+                                 "focus":true, "rect":[0.0,0.0,280.0,44.0], "placeholder":"发消息"])
+            await capture("typing")
+            // Let simctl capture the separate system keyboard window too.
+            try? Data("yes".utf8).write(to: directory.appendingPathComponent("typing"))
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard scene.input.field.window != nil, scene.input.field.bounds.width > 120 else { return }
+            guard let editor = scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+            let draft = editor.text
+            await checkTray(editor)
+            precondition(editor.text == draft)
+            let history = (0..<14).map { line("history-\($0)", "沿海步道的第 \($0 + 1) 个观景点", $0.isMultiple(of: 2)) }
+            update(["order":history.map { $0["id"] as! String }, "lines":history])
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let list = timeline(in: host.view) else { return }
+            @MainActor func distanceToEnd() -> CGFloat {
+                list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.maxY
+            }
+            @MainActor func recordViewport(_ stage: String) {
+                let line = "\(stage) height=\(list.bounds.height) offset=\(list.contentOffset.y) gap=\(distanceToEnd()) input=\(scene.input.height)\n"
+                let file = self.directory.appendingPathComponent("viewport.txt")
+                let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+                try? (previous + line).write(to: file, atomically: true, encoding: .utf8)
+            }
+            recordViewport("initial")
+            let resting = list.contentOffset.y
+            let bottomVisible = abs(distanceToEnd()) <= 1
+            let initialHeight = scene.input.height
+            for draft in ["我", "我在", "我在海边", "我在海边🌊"] {
+                editor.text = draft
+                scene.input.field.textViewDidChange(editor)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                precondition(abs(scene.input.height - initialHeight) <= 1)
+                precondition(abs(list.contentOffset.y - resting) <= 1)
+            }
+            editor.text = "第一行\n第二行"
+            editor.selectedRange = NSRange(location: editor.text.utf16.count, length: 0)
+            scene.input.field.textViewDidChange(editor)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            precondition(scene.input.height > 44)
+            await capture("bottom-typing")
+            recordViewport("two-lines")
+            precondition(bottomVisible && abs(distanceToEnd()) <= 1, "The last row must stay above the keyboard")
+            for _ in 0..<4 { editor.deleteBackward() }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            recordViewport("backspace")
+            precondition(editor.text == "第一行" && abs(editor.contentOffset.y) < 1)
+            precondition(abs(distanceToEnd()) <= 1)
+            scene.input.field.endEditing(true)
+            scene.input.receive(["scene":true, "owner":"example", "text":"", "revision":16,
+                                 "rect":[0.0,0.0,280.0,44.0]])
+            let rich = """
+            在海边散步，傍晚的光线最柔和。建议从**滨海公园**出发，沿步道一路向西。
+            ---
+            ## 二、路线与时间安排
+            全程约 3 公里，留出一个半小时，途中有三个适合停留的地方。
+            - **海滨步道**，从入口沿海岸线向西走，路面平缓，经过观景台时可以稍作停留。
+            - `Sunset Point`，提前半小时到，等太阳接近海面再拍照。
+            - **灯塔**，日落后从这里返回。
+            """
+            recordViewport("markdown")
+            precondition(RippleBlock.parse(rich).count == 7)
+            precondition(RippleBlock.parse("- [x] 收到\r\n- [ ] 等待") == [.item("☑", 0, "收到"), .item("☐", 0, "等待")])
+            precondition(RippleBlock.parse("甲 | 乙\n---|---\nA\\|B | C") == [.table([["甲","乙"],["A|B","C"]])])
+            // Text changes twice while the scene metadata is unchanged.
+            // Two successive frames with identical pixels indicate stale UI.
+            var live = line("r", "沿着海岸线慢慢走。", false)
+            live["live"] = true
+            update(["order":["r"], "lines":[live]])
+            await capture("partial")
+            live["text"] = rich
+            update(["lines":[live]])
+            precondition(scene.lines.first?.text == rich)
+            await capture("stream")
+            update(["order":["r"], "lines":[line("r",rich,false)]])
+            await capture("rich")
+            let code = "### 今日安排\n| 时段 | 地点 |\n|---|---|\n| 傍晚 | 海滨步道 |\n\n> 记得带一件薄外套。\n\n```swift\nlet title = \"周末散步计划\"\nprint(title)\n```"
+            precondition(RippleBlock.parse(code).count == 4)
+            update(["order":["c"], "lines":[line("c",code,false)]])
+            await capture("code")
+            let images = ["partial","stream","rich","code"].compactMap { name in
+                try? Data(contentsOf: directory.appendingPathComponent(name + ".png"))
+            }
+            guard Set(images).count == 4 else { return }
+            let cache = RippleMarkdownPrefix()
+            let prefix = String(repeating: rich + "\n\n", count: 10)
+            for tail in ["一", "一段话", "一段话\n\n- [x] 完成", code, "\r\n新段落", "改写"] {
+                let text = prefix + tail
+                precondition(cache.parse(text, live: true) == RippleBlock.parse(text))
+            }
+            precondition(cache.parse(code, live: false) == RippleBlock.parse(code))
+            let drawer = RippleSidebar(scene: scene, meta: scene.meta!, close: {}, settings: {})
+                .frame(width: 348).background(.regularMaterial).frame(maxWidth: .infinity, alignment: .leading)
+            window.rootViewController = UIHostingController(rootView: drawer)
+            await capture("sidebar")
+            window.rootViewController = chatParent
+            load(true, running: true)
+            update(["order":["1","2"], "lines":[question,answer]])
+            scene.input.receive(["scene":true, "owner":"sample2", "text":"", "streaming":true,
+                                 "revision":2, "rect":[0.0,0.0,280.0,44.0]])
+            await capture("desktop")
+            await showActivity(question)
+            guard scene.input.field.subviews.contains(where: {
+                $0.accessibilityIdentifier == "ripple.stop" && !$0.isHidden
+            }) else { return }
+            // A short turn must never flash a stop icon, even after a
+            // delayed work item from the previous turn would have fired.
+            let field = scene.input.field
+            for busy in [false,true,false] {
+                scene.input.receive(["scene":true, "owner":"sample2", "text":"", "streaming":busy,
+                                     "revision":2, "rect":[0.0,0.0,280.0,44.0]])
+            }
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !field.subviews.contains(where: {
+                $0.accessibilityIdentifier == "ripple.stop" && !$0.isHidden
+            }) else { return }
+            load(true, recording: true)
+            update(["order":["1","2"], "lines":[question,answer]])
+            scene.meter.level = 0.62
+            scene.meter.transcript = "帮我把今天的笔记整理一下"
+            await capture("voice")
+            await capture("wave-motion")
+            let frames = ["voice","wave-motion"].compactMap { name in
+                try? Data(contentsOf: directory.appendingPathComponent(name + ".png"))
+            }
+            precondition(Set(frames).count == 2)
+            load(true, recording: true, cancelling: true)
+            update(["order":["1","2"], "lines":[question,answer]])
+            await capture("voice-cancel")
+            scene.meter.transcript = ""
+            load(true)
+            var sample = answer
+            sample["usage"] = ["total": 12480, "config": "DeepSeek V4  ·  思考强度 高",
+                               "metrics": "8.2 秒  ·  工具 2 次  ·  3 轮",
+                               "parts": [
+                                 ["key":"input","label":"新输入","value":3900,"percent":"31.3%","hint":"新输入"],
+                                 ["key":"output","label":"输出","value":2340,"percent":"18.8%","hint":"输出"],
+                                 ["key":"read","label":"缓存读取","value":6240,"percent":"50%","hint":"缓存读取"]
+                               ]] as [String: Any]
+            update(["order":["1","2"], "lines":[question,sample]])
+            guard let usage = scene.lines.last?.usage, usage.total == 12480 else { fatalError("No usage") }
+            precondition(usage.breakdown.count == 3)
+            let invalid = RippleUsage.Part(key: "bad", label: "", hint: "", percent: "", value: Int.max)
+            precondition(RippleUsage(total: 42, parts: [invalid,invalid], config: "", metrics: "").breakdown.isEmpty)
+            let usageHost = UIHostingController(rootView: RippleUsageSheet(report: usage))
+            usageHost.sheetPresentationController?.detents = [.medium(), .large()]
+            host.present(usageHost, animated: true)
+            await capture("usage")
+            usageHost.overrideUserInterfaceStyle = .light
+            await capture("usage-light")
+            usageHost.dismiss(animated: false)
+            let art = UIGraphicsImageRenderer(size: CGSize(width:120, height:100)).jpegData(withCompressionQuality:0.8) { ctx in
+                UIColor.systemIndigo.setFill()
+                ctx.fill(CGRect(x:0,y:0,width:120,height:100))
+                UIColor.systemOrange.setFill()
+                ctx.cgContext.fillEllipse(in: CGRect(x:15,y:20,width:45,height:45))
+            }
+            update(["order":["1","2"],"lines":[question,answer],
+                    "attachments":[["id":"pic","title":"图片 1","source":"image"]],
+                    "attachmentThumb":["pic",art.base64EncodedString()]])
+            precondition(scene.attachmentImages.count == 1)
+            await capture("attachment")
+            update(["attachments":[]])
+            precondition(scene.attachmentImages.isEmpty)
+            load(true, narrow: true)
+            update(["order":["1","2"], "lines":[question,answer]])
+            window.rootViewController = UIHostingController(rootView:
+                RippleChat(scene:scene).frame(width:320).background(RippleInk.canvas))
+            await capture("small")
+            var long = line("narrow-progress", "", false)
+            long["live"] = true
+            long["activity"] = ["goal":"安排从海滨公园走到灯塔的周末散步路线。",
+                                "stage":"核对步行距离，沿途留出拍照和休息的时间。",
+                                "result":"根据日落时间确定出发时间。","tools":[],"busy":false,"canGenerate":false] as [String:Any]
+            update(["order":["1","narrow-progress"], "lines":[question,long]])
+            await capture("summary-narrow")
+            // Exercise both counters with a long title at 320 pt, then just unread replies.
+            load(true, narrow: true, active: 12, unread: 105)
+            update(["order":["1","2"], "lines":[question,answer]])
+            await capture("small-tasks")
+            window.overrideUserInterfaceStyle = .light
+            load(true, narrow: true, unread: 2)
+            update(["order":["1","2"], "lines":[question,answer]])
+            await capture("small-unread")
+            window.overrideUserInterfaceStyle = .dark
+            load(true)
+            window.rootViewController = UIHostingController(rootView: RippleSettings(scene: scene))
+            await capture("settings")
+            window.overrideUserInterfaceStyle = .light
+            load()
+            await capture("light")
+            load(true)
+            let presets: [[String:Any]] = [
+                ["id":"follow","title":"跟随电脑","detail":"使用电脑当前的默认预设"],
+                ["id":"default","title":"标准模式","active":true,"detail":"处理代码、文件和资料，适合大多数任务。"],
+                ["id":"chat","title":"聊天模式","selected":true,"detail":"按需搜索、阅读链接后作答。"],
+                ["id":"tools","title":"PTC 模式","detail":"适合批量使用工具、整理与汇总结果。"],
+                ["id":"create","title":"创造模式","detail":"通过对话定制功能。"],
+                ["id":"lite","title":"极简模式","detail":"仅使用基础工具。"],
+                ["id":"legacy","title":"历史配置","disabled":true]
+            ]
+            let models = ["DeepSeek V4","示例模型"].enumerated().flatMap { index, name in
+                ["快速","深度思考"].enumerated().map { j, level -> [String:Any] in
+                    ["id":String(index) + "-" + String(j),"title":level,"group":name,"family":name,
+                     "source":"本地配置","selected":index == 0 && j == 0]
+                }
+            }
+            update(["presets":presets,"models":models,"options":presets])
+            window.rootViewController = UIHostingController(rootView: NavigationStack {
+                RipplePicker(scene:self.scene, preset:true, fromSettings:false).navigationTitle("Agent 预设")
+            })
+            await capture("quick")
+            window.rootViewController = UIHostingController(rootView: NavigationStack {
+                RipplePicker(scene:self.scene, preset:true, fromSettings:true).navigationTitle("Agent 预设")
+            })
+            await capture("preset")
+            window.rootViewController = UIHostingController(rootView: NavigationStack {
+                RipplePicker(scene:self.scene, preset:false, fromSettings:true).navigationTitle("模型与思考")
+            })
+            await capture("model")
+            load(true, running: true)
+            var sentPhoto = question
+            sentPhoto["media"] = [["id":"sent", "title":"海边", "source":"image"]]
+            sentPhoto["documents"] = [["id":"doc","title":"散步路线.pdf","detail":"PDF · 420 KB"]]
+            update(["order":["1","2"],"lines":[sentPhoto,answer],"messageThumb":["sent",art.base64EncodedString()]])
+            precondition(scene.messageImages["sent"] != nil)
+            // Reopening the conversation must also work when the thumbnail
+            // arrives in a separate patch, after all text has rendered.
+            update(["order":[String]()])
+            precondition(scene.messageImages.isEmpty)
+            update(["order":["1","2"],"lines":[sentPhoto,answer]])
+            window.rootViewController = UIHostingController(rootView: RippleChat(scene: scene))
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            update(["messageThumb":["sent",art.base64EncodedString()]])
+            precondition(scene.messageImages["sent"] != nil)
+            await capture("sent-photo")
+            let doc = scene.lines[0].documents![0]
+            var taps = 0
+            scene.output = { event in
+                if event["action"] as? String == "document" { taps += 1 }
+            }
+            scene.openDocument(line: "1", item: doc)
+            let first = scene.document.ticket!
+            scene.openDocument(line: "1", item: doc)
+            precondition(taps == 1 && scene.document.ticket == first)
+            await capture("file-loading")
+            scene.document.cancel()
+            scene.openDocument(line: "1", item: doc)
+            let second = scene.document.ticket!
+            scene.document.finish(first, error: "stale")
+            precondition(first != second && scene.document.ticket == second && scene.document.failure == nil)
+            scene.document.finish(second, error: "打开失败，点按重试")
+            precondition(scene.document.active == nil && scene.document.failure?.id == doc.id)
+            await capture("file-retry")
+            scene.document.cancel()
+            scene.output = nil
+            var landscape = line("wide", "", true)
+            var portrait = line("tall", "", false)
+            landscape["media"] = [["id":"wide-img","title":"横图","source":"image"]]
+            portrait["media"] = [["id":"tall-img","title":"竖图","source":"image"]]
+            update(["order":["wide","tall"],"lines":[landscape,portrait]])
+            for (id, size) in [("wide-img", CGSize(width: 240, height: 90)),
+                               ("tall-img", CGSize(width: 90, height: 220))] {
+                let bytes = UIGraphicsImageRenderer(size: size).jpegData(withCompressionQuality: 0.85) { ctx in
+                    UIColor.systemIndigo.setFill()
+                    ctx.fill(CGRect(origin: .zero, size: size))
+                    UIColor.systemOrange.setFill()
+                    ctx.cgContext.fillEllipse(in: CGRect(x: 12, y: 12, width: 42, height: 42))
+                }
+                update(["messageThumb":[id,bytes.base64EncodedString()]])
+            }
+            await capture("photos-aspect")
+            update(["recent": (1...3).map { ["id":String($0),"title":"照片","detail":art.base64EncodedString()] }])
+            window.rootViewController = UIHostingController(rootView: RippleTray(scene:scene) { _ in })
+            await capture("recent")
+            let tasks: [[String: Any]] = [
+                ["id":"r","title":"查找沿路咖啡馆","group":"进行中","source":"running","detail":"对比三家店的营业时间"],
+                ["id":"d","title":"周末散步计划","group":"已完成","source":"new","selected":true,"detail":"已经整理好路线和公交站点。"],
+                ["id":"e","title":"同步照片","group":"需要处理","source":"error","detail":"电脑暂时离线"]]
+            let taskMeta: [String:Any] = ["ideas":[String](),"mode":"dsh","title":"","greeting":"","subtitle":"","context":"","accent":"deepseek",
+                "ready":true,"busy":true,"streaming":false,"earlier":false,"approval":false,"panel":"tasks","panelTitle":"任务记录",
+                "toast":"","banner":"","queued":"","wait":"","undo":false,"retry":false,"recording":false,"cancel":false]
+            update(["options":tasks,"meta":taskMeta])
+            window.rootViewController = UIHostingController(rootView: RipplePanel(scene: scene))
+            await capture("tasks")
+            await captureB62Previews()
+            try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
+        }
+        return true
+    }
+
+    private var trace = "phase,ms,editorBottom,contentBottom,keyboardTop,gapError\n"
+    private weak var keyboardReference: UIView?
+    private var phase = ""
+    private var startTime = 0.0
+    private weak var measuredScroll: UIScrollView?
+
+    // Sample presentation layers, not the destination frames UIKit has already committed.
+    @objc private func sampleKeyboard() {
+        guard let root = window?.layer.presentation(),
+              let dock = scene.input.field.layer.presentation() else { return }
+        let y = dock.convert(CGPoint(x: 0, y: dock.bounds.maxY), to: root).y
+        var bottom: CGFloat = -1
+        if let scroll = measuredScroll, let layer = scroll.layer.presentation() {
+            bottom = layer.convert(CGPoint(x: 0, y: scroll.contentSize.height), to: root).y
+        }
+        guard let reference = keyboardReference?.layer.presentation() else { return }
+        let keyboard = reference.convert(CGPoint.zero, to: root).y
+        let error = keyboard - y - 14
+        trace += "\(phase),\(Int((CACurrentMediaTime()-startTime)*1000)),\(Int(y.rounded())),\(Int(bottom.rounded())),\(keyboard),\(error)\n"
+    }
+
+    private func traceFocus(_ editor: UITextView, _ label: String) async {
+        // A sibling in the outer controller moves only with UIKit's guide.
+        // Comparing presentation layers detects mid-animation drift even
+        // when both endpoints eventually agree.
+        guard let parent = window?.rootViewController?.view else { fatalError("Missing host") }
+        let reference = UIView()
+        reference.translatesAutoresizingMaskIntoConstraints = false
+        reference.isUserInteractionEnabled = false
+        parent.addSubview(reference)
+        NSLayoutConstraint.activate([
+            reference.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+            reference.topAnchor.constraint(equalTo: parent.keyboardLayoutGuide.topAnchor),
+            reference.widthAnchor.constraint(equalToConstant: 1),
+            reference.heightAnchor.constraint(equalToConstant: 1)
+        ])
+        keyboardReference = reference
+        defer { reference.removeFromSuperview() }
+        parent.layoutIfNeeded()
+        phase = label
+        startTime = CACurrentMediaTime()
+        measuredScroll = window.flatMap { timeline(in: $0) }
+        let link = CADisplayLink(target: self, selector: #selector(sampleKeyboard))
+        link.preferredFramesPerSecond = window?.screen.maximumFramesPerSecond ?? 60
+        link.add(to: .main, forMode: .common)
+        sampleKeyboard()
+        editor.becomeFirstResponder()
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        link.invalidate()
+        // The bar's bottom inset (8) and inner padding (6) are the only
+        // intentional space between the editor and a docked keyboard.
+        let guide = parent.keyboardLayoutGuide.layoutFrame
+        let field = scene.input.field
+        let gap = guide.minY - field.convert(field.bounds, to: parent).maxY
+        precondition(abs(gap - 14) <= 1, "Incorrect keyboard gap: \(gap)")
+        try? trace.write(to: directory.appendingPathComponent("keyboard.csv"), atomically: true, encoding: .utf8)
+    }
+
+    // Exercise the actual responder exchange, including repeated close requests.
+    private func checkTray(_ editor: UITextView) async {
+        let field = scene.input.field
+        guard let parent = window?.rootViewController?.view else { fatalError("No chat window") }
+        var dismissed = 0
+        let content = UIHostingConfiguration {
+            RippleTray(scene: scene) { _ in }
+        }.margins(.all, 0).makeContentView()
+        precondition(field.openTray(content: content, onDismiss: { dismissed += 1 }))
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        precondition(field.isFirstResponder && !editor.isFirstResponder)
+        precondition(field.inputView is UIInputView && content.bounds.height > 0)
+        let gap = parent.keyboardLayoutGuide.layoutFrame.minY - field.convert(field.bounds, to: parent).maxY
+        precondition(abs(gap - 14) <= 1, "The tray and keyboard must have the same inset")
+        await traceFocus(editor, "tray-to-editor")
+        field.closeTray()
+        precondition(editor.isFirstResponder && dismissed == 1 && field.inputView == nil)
+    }
+
+    private func checkPatches() {
+        let original = scene.lines
+        let revision = scene.revision
+        for ids in [["answer", "absent"], ["answer", "answer"]] {
+            let packet: [String: Any] = ["token":"test", "generation":1, "order":ids]
+            let data = try! JSONSerialization.data(withJSONObject: packet)
+            precondition(!scene.consume(String(decoding: data, as: UTF8.self)))
+            precondition(scene.lines == original && scene.revision == revision)
+        }
+        precondition(scene.consume(#"{"token":"test","generation":0,"order":[]}"#))
+        precondition(scene.lines == original && scene.revision == revision)
+        // The last position still belongs to the intact array after a bad order.
+        update(["lines":[line("answer", "刷新末条", false)]])
+        precondition(scene.lines.last?.text == "刷新末条")
+    }
+
+    // Native DSH snapshots and input assertions without a host or model.
+    private func previewDesktop() async {
+        let input = scene.input
+        let field = input.field
+        field.output = { [weak input] event in
+            guard let input else { return }
+            if event["event"] as? String == "edit" { input.hasText = input.field.hasContent }
+            if let height = event["height"] as? CGFloat {
+                DispatchQueue.main.async {
+                    if input.field.matches(event) { input.height = height }
+                }
+            }
+        }
+        func apply(_ revision: Int, attached: Bool = false, busy: Bool = false) {
+            input.receive(["scene":true, "owner":"dsh", "text":"", "revision":revision,
+                           "attached":attached, "streaming":busy, "rect":[0.0,0.0,280.0,44.0]])
+        }
+        func visible(_ id: String) -> Bool {
+            field.subviews.contains { $0.accessibilityIdentifier == id && !$0.isHidden }
+        }
+        load(true)
+        apply(0)
+        await capture("dsh-home")
+        guard let editor = field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+        let width = editor.bounds.width
+        precondition(width > 120 && !visible("ripple.send") && field.voice != nil)
+        await traceFocus(editor, "home")
+        await checkTray(editor)
+        for draft in ["我", "我在", "我在测试输入"] {
+            editor.text = draft
+            field.textViewDidChange(editor)
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            precondition(editor.isFirstResponder && input.hasText && visible("ripple.send"))
+            precondition(abs(width - editor.bounds.width) <= 1 && input.height <= 46)
+        }
+        try? Data("yes".utf8).write(to: directory.appendingPathComponent("typing"))
+        await capture("dsh-typing")
+        editor.text = ""
+        field.textViewDidChange(editor)
+        precondition(!input.hasText && !visible("ripple.send"))
+        field.endEditing(true)
+        apply(5, attached: true)
+        precondition(visible("ripple.send"))
+        apply(6)
+        load(true, narrow: true)
+        window?.overrideUserInterfaceStyle = .light
+        await capture("dsh-long")
+        var prompt = line("question", "帮我整理一下本周的工作", true)
+        prompt["buttons"] = [["id":"edit","title":"编辑重发"]]
+        var reply = line("answer", "整理好了，周报里有本周进展和下周计划。", false)
+        reply["buttons"] = [["id":"usage", "title":"生成详情"], ["id":"again", "title":"重新生成"]]
+        reply["usage"] = ["total":823, "parts":[], "config":"示例模型", "metrics":"1 秒"] as [String: Any]
+        let earlier = line("earlier", "上一轮的回答", false)
+        update(["order":["earlier","question","answer"], "lines":[earlier,prompt,reply]])
+        guard let actionMeta = scene.meta, let last = scene.lines.last, let report = last.usage else {
+            fatalError("Missing toolbar fixture")
+        }
+        let timeline = RippleTimeline(scene: scene, meta: actionMeta, lines: scene.lines, revision: scene.revision, focus: nil)
+        precondition(timeline.toolbarID == "answer")
+        precondition(scene.lines[1].menuCommands.isEmpty)
+        precondition(last.menuCommands.map { $0.title } == ["重新生成"])
+        precondition(report.total == 823 && report.breakdown.isEmpty)
+        await capture("actions-light")
+        window?.overrideUserInterfaceStyle = .dark
+        await capture("actions-dark")
+        let selection = UIHostingController(rootView: MessageSelectionSheet(text: last.text))
+        window?.rootViewController?.present(selection, animated: false)
+        await capture("select-text")
+        @MainActor func textInSheet(_ view: UIView) -> UITextView? {
+            if let text = view as? UITextView, text.accessibilityIdentifier == "ripple.selection" { return text }
+            for child in view.subviews {
+                if let text = textInSheet(child) { return text }
+            }
+            return nil
+        }
+        guard let selected = textInSheet(selection.view) else { fatalError("Missing system selection view") }
+        precondition(selected.isSelectable && !selected.isEditable && selected.text == last.text)
+        selected.selectedRange = NSRange(location: 0, length: 3)
+        precondition(selected.selectedRange.length == 3 && editor.text.isEmpty)
+        selection.dismiss(animated: false)
+        checkPatches()
+        apply(9)
+        load(true, running: true)
+        var live = line("live", "", false)
+        live["live"] = true
+        update(["order":["question", "live"], "lines":[prompt, live]])
+        await capture("answer-skeleton")
+        live["text"] = "本周完成了产品设计和测试，下一步"
+        update(["lines":[live]])
+        await capture("answer-live")
+        precondition(scene.lines.last?.offersToolbar == false && editor.text.isEmpty)
+        window?.overrideUserInterfaceStyle = .light
+        load(true, running: true)
+        update(["order":["1"], "lines":[line("1", "项目里有哪些文件？", true)]])
+        apply(10, busy: true)
+        await capture("dsh-busy")
+        precondition(visible("ripple.stop"))
+        window?.overrideUserInterfaceStyle = .dark
+        await showActivity(line("1", "帮我安排一条周末散步路线", true))
+        load(true)
+        apply(11)
+        var answer = line("doc-row", "已生成 [周报](</D:/项目/周报 (1).docx>)", false)
+        answer["displayText"] = "已生成 [周报](ripple-file:/12)"
+        answer["documents"] = [["id":"12", "title":"周报 (1).docx", "detail":"42 KB · 点按预览"],
+                               ["id":"13", "title":"月度数据.xlsx", "detail":"28 KB · 点按预览"]]
+        update(["order":["doc-row"], "lines":[answer]])
+        let doc = scene.lines[0].documents![0]
+        precondition(scene.lines[0].displayText == "已生成 [周报](ripple-file:/12)")
+        await capture("dsh-files")
+        let failedShare = scene.document.begin(doc.id, share: true)!
+        scene.document.finish(failedShare, error: "文件暂时无法分享")
+        precondition(scene.document.failure?.share == true)
+        await capture("share-retry")
+        scene.openDocument(line: "doc-row", item: doc, share: true)
+        let stale = scene.document.ticket!
+        precondition(scene.document.shareOnly)
+        scene.document.cancel()
+        scene.openDocument(line: "doc-row", item: doc)
+        scene.document.finish(stale, error: "stale")
+        precondition(!scene.document.shareOnly && scene.document.active == "12")
+        scene.document.cancel()
+        let rows = (1...32).map { line("chat-\($0)", "这是第 \($0) 条消息。", $0 % 2 == 1) }
+        update(["order":rows.compactMap { $0["id"] as? String }, "lines":rows])
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        for round in 1...3 {
+            await traceFocus(editor, "chat-\(round)")
+            field.endEditing(true)
+            try? await Task.sleep(nanoseconds: 650_000_000)
+        }
+        precondition(!field.keyboardTiming.isEmpty, "No keyboard refresh sample")
+        load(true)
+        guard let window, let meta = scene.meta else { return }
+        window.rootViewController = UIHostingController(rootView:
+            RippleSidebar(scene: scene, meta: meta, close: {}, settings: {})
+                .frame(maxWidth: 340).background(RippleInk.canvas))
+        await capture("dsh-sidebar")
+        scene.output = { [weak self] packet in
+            guard packet["action"] as? String == "archives", let ticket = packet["extra"] as? String else { return }
+            let items = [["id":"a", "title":"整理项目文档", "note":"2026/12/18"],
+                         ["id":"b", "title":"周末计划", "note":"2026/12/17"]]
+            self?.update(["archive":["ticket":ticket, "restored":false, "error":"", "items":items] as [String:Any]])
+        }
+        window.rootViewController = UIHostingController(rootView: RippleArchiveList(scene: scene))
+        await capture("dsh-archive")
+        precondition(scene.archive?.items.count == 2)
+        try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
+    }
+
+    // Use the real serial file store and its JSON bridge in the simulator.
+    private func checkHistoryPages(_ server: URL) async {
+        let store = RippleHistory.shared
+        store.handle(["op": "clear"], server: server) { _ in }
+        for count in [1, 49, 50, 51, 100, 101] {
+            let rows = (0..<count).map { RippleHistory.Line(user: $0 % 2 == 0, text: "行 \($0)") }
+            let raw = String(decoding: try! JSONEncoder().encode(rows), as: UTF8.self)
+            store.handle(["op": "save", "id": "pages", "mode": "dsh", "lines": raw], server: server) { _ in }
+            let books = await store.list(server)
+            precondition(books.count == 1 && books[0].pages.count == (count + 49) / 50)
+            var loaded: [RippleHistory.Line] = []
+            for page in books[0].pages.indices {
+                let batch = await store.lines(server, books[0], page: page)
+                precondition(batch.count == min(50, count - page * 50))
+                loaded.append(contentsOf: batch)
+            }
+            precondition(loaded.map(\.text) == rows.map(\.text) && loaded.map(\.user) == rows.map(\.user))
+        }
+        store.handle(["op": "clear"], server: server) { _ in }
+        let cleared = await store.list(server)
+        precondition(cleared.isEmpty)
+    }
+
+    private func showActivity(_ question: [String:Any]) async {
+        let defaults = UserDefaults.standard
+        defaults.set(true, forKey: "ripple.progress.expand")
+        var row = line("demo-progress", "", false)
+        row["live"] = true
+        row["progress"] = "思考中"
+        var activity: [String:Any] = ["goal":"为你安排一条适合周末的散步路线",
+            "stage":"正在核对天气和步行距离", "result":"生成路线推荐与时间安排",
+            "tools":[] as [[String:Any]], "busy":false, "canGenerate":false]
+        row["activity"] = activity
+        update(["order":["1","demo-progress"], "lines":[question,row]])
+        await capture("summary-unknown")
+        var tools: [[String:Any]] = [
+            ["id":"0","kind":"thinking","title":"思考","preview":"Check the walking distance","caption":"确认步行距离","elapsed":"","status":"done"],
+            ["id":"1","title":"查看步行路线","elapsed":"0.8 秒","status":"done"],
+            ["id":"2","title":"查询日落时间","elapsed":"","status":"running"]
+        ]
+        activity["tools"] = tools
+        activity["thinkingMs"] = 1100
+        row["progress"] = "工具调用 · 3 次"
+        row["activity"] = activity
+        update(["lines":[row]])
+        await capture("activity")
+        tools[2]["status"] = "done"
+        tools[2]["elapsed"] = "0.4 秒"
+        activity["tools"] = tools
+        activity["result"] = "日落前一小时出发，沿海滨步道步行约 3 公里"
+        row["activity"] = activity
+        row["live"] = false
+        row["text"] = "建议从海滨公园出发，沿步道向西走到灯塔。全程约 **3 公里**。"
+        update(["order":["1","demo-progress"], "lines":[row]])
+        await capture("collapsed")
+        window?.overrideUserInterfaceStyle = .light
+        await capture("summary-light")
+        window?.overrideUserInterfaceStyle = .dark
+        defaults.set(false, forKey: "ripple.progress.expand")
+    }
+
+    // Exercise Build 59-62 blind spots: light-mode chat, iPad width, landscape,
+    // XXL Dynamic Type, overflowing stepDetailBox, wallpaper grid and cropper.
+    private func captureB62Previews() async {
+        load(true)
+        let sampleCode = "```swift\n// Highlighted code sample\nfunc greet(name: String) -> String {\n    return \"你好, \\(name)\"\n}\n```"
+        let longDetail = (1...32).map { "第 \($0) 行：正在检查布局、滚动边界与安全区对齐情况。" }.joined(separator: "\n")
+        let question = line("q-b62", "帮我检查一下代码和长思考框。", true)
+        var overflowRow = line("overflow-step", "已完成检查。", false)
+        overflowRow["activity"] = [
+            "tools": [
+                ["id":"0","kind":"thinking","title":"思考","preview":"Long reasoning trace","caption":"检查滚动小框渐隐",
+                 "elapsed":"1.2 秒","status":"done","input":longDetail,"output":""]
+            ]
+        ]
+        var codeReply = line("code-msg", sampleCode, false)
+        codeReply["live"] = false
+        update(["order":["q-b62","overflow-step","code-msg"], "lines":[question,overflowRow,codeReply]])
+        window?.overrideUserInterfaceStyle = .light
+        window?.rootViewController = UIHostingController(rootView: RippleChat(scene: scene))
+        await capture("chat-light")
+        window?.overrideUserInterfaceStyle = .dark
+        window?.rootViewController = UIHostingController(rootView:
+            RippleChat(scene: scene).frame(width: 768, height: 1024).background(RippleInk.canvas))
+        await capture("chat-ipad")
+        window?.rootViewController = UIHostingController(rootView:
+            RippleChat(scene: scene).frame(width: 844, height: 390).background(RippleInk.canvas))
+        await capture("chat-landscape")
+        window?.rootViewController = UIHostingController(rootView:
+            RippleChat(scene: scene).environment(\.dynamicTypeSize, .accessibilityExtraExtraLarge).background(RippleInk.canvas))
+        await capture("chat-xxl")
+        if let step = scene.lines.first(where: { $0.id == "overflow-step" }), let act = step.activity {
+            window?.rootViewController = UIHostingController(rootView:
+                RippleActivityView(scene: scene, line: step, activity: act).padding())
+            await capture("step-detail-overflow")
+        }
+        let albumItems: [[String:Any]] = (1...6).map { i in
+            ["id":"w\(i)", "title":"壁纸 \(i)", "selected": i == 1]
+        }
+        update(["album": albumItems])
+        for (i, tint) in [UIColor.systemIndigo, .systemTeal, .systemPink, .systemOrange, .systemPurple, .systemBlue].enumerated() {
+            let bytes = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 240)).jpegData(withCompressionQuality: 0.8) { ctx in
+                tint.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 180, height: 240))
+            }
+            update(["thumbnail": ["w\(i+1)", bytes.base64EncodedString()]])
+        }
+        window?.rootViewController = UIHostingController(rootView: NavigationStack {
+            RippleAlbum(scene: scene, rotation: .constant("random"))
+        })
+        await capture("wallpaper-album")
+        if let cropSample = scene.thumbs["w1"] {
+            window?.rootViewController = UIHostingController(rootView:
+                RippleWallpaperCropper(image: cropSample, previewOpacity: 35) { _ in })
+            await capture("wallpaper-cropper")
+        }
+    }
+
+    private func timeline(in view: UIView) -> UIScrollView? {
+        if let scroller = view as? UIScrollView, !(view is UITextView),
+           scroller.bounds.height > 100, scroller.contentSize.height > scroller.bounds.height + 100 {
+            return scroller
+        }
+        for subview in view.subviews {
+            if let scroll = timeline(in: subview) { return scroll }
+        }
+        return nil
+    }
+
+    private func capture(_ name: String) async {
+        try? Data(name.utf8).write(to: directory.appendingPathComponent("step"))
+        try? await Task.sleep(nanoseconds: 1_250_000_000)
+        guard let window else { return }
+        window.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.5
+        let data = UIGraphicsImageRenderer(bounds: window.bounds, format: format).pngData { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        try? data.write(to: directory.appendingPathComponent(name + ".png"))
+    }
+
+    private func line(_ id: String, _ text: String, _ user: Bool) -> [String:Any] {
+        ["id":id,"user":user,"text":text,"files":"","progress":"","buttons":[],"live":false,"pending":false,"detail":false]
+    }
+
+    private func update(_ fields: [String:Any]) {
+        let packet = fields.merging(["generation":1, "token":"test"]) { _, value in value }
+        let data = try! JSONSerialization.data(withJSONObject: packet)
+        precondition(scene.consume(String(decoding:data, as:UTF8.self)))
+    }
+
+    private func load(_ desktop: Bool = false, running: Bool = false, recording: Bool = false, narrow: Bool = false,
+                      cancelling: Bool = false, active: Int? = nil, unread: Int? = nil) {
+        var meta: [String:Any] = [
+            "enabledModes":desktop ? ["dsh"] : RippleMeta.allModes,
+            "mode":"life", "title":"周末散步计划", "greeting":"下午好", "subtitle":"今天想聊些什么？",
+            "model":"DeepSeek","level":"快速","accent":"deepseek","context":"","ready":true,"busy":false,"streaming":false,
+            "earlier":false,"approval":false,"panel":"","panelTitle":"","toast":"","banner":"","queued":"",
+            "wait":"","undo":false,"retry":false,"recording":false,"cancel":false,
+            "ideas":["今天有什么新鲜事？","附近找家好喝的咖啡店","挑件好物，查查价格"]
+        ]
+        if desktop {
+            meta["mode"] = "dsh"
+            meta["context"] = "选择项目"
+            meta["ideas"] = ["梳理最近改动","查看电脑任务","了解当前项目"]
+            meta["model"] = "DeepSeek V4"
+            meta["preset"] = "标准模式"
+            meta["current"] = "标准模式"
+            meta["future"] = "聊天模式"
+            meta["streaming"] = running
+            if recording {
+                meta["recording"] = true
+                meta["voiceReady"] = true
+                meta["voiceSend"] = true
+                meta["cancel"] = cancelling
+                // A stale web client may still supply a transcript. It must stay offscreen.
+                meta["voice"] = "这行识别结果不应显示"
+            }
+            if narrow {
+                meta["title"] = "周末海边散步路线和沿途咖啡馆"
+                meta["model"] = "DeepSeek V4 预览版"
+                meta["preset"] = "一个很长的自定义名称"
+            }
+        }
+        if desktop || active != nil || unread != nil {
+            meta["running"] = active ?? (running ? 1 : 0)
+            meta["completed"] = unread ?? (running ? 2 : 0)
+        }
+        let rows: [[String:Any]] = [
+            ["id":"s1","family":"1","remove":"remove:1","title":"周末散步计划","detail":"沿着海滨步道走到灯塔","note":"14:02","group":"今天","selected":true],
+            ["id":"s2","family":"2","remove":"remove:2","title":"附近的咖啡馆","detail":"三家适合看书的店","note":"09:34","group":"今天"],
+            ["id":"s3","family":"3","remove":"remove:3","title":"晚餐菜谱","detail":"番茄牛腩和蒜蓉蔬菜","note":"17:14","group":"昨天"]
+        ]
+        update(["meta":meta, "order":[], "sessions":rows,
+                "prefs":["mode":window?.overrideUserInterfaceStyle == .light ? "light" : "dark","wallpaper":"纯色","accent":"deepseek","trends":"curated","notify":"background","summary":"on"]])
+    }
+}

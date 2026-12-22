@@ -1,0 +1,35 @@
+name: Native iPhone previews
+on:
+  workflow_dispatch:
+    inputs:
+      dsh_only:
+        description: "Only exercise the DSH home and keyboard"
+        type: boolean
+        default: false
+  push:
+    branches: [ main ]
+    paths:
+      - 'Smoke/**'
+      - 'XiaoBaiPocket/**'
+      - '.github/workflows/native-smoke.yml'
+
+jobs:
+  preview:
+    runs-on: macos-26
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Render local fixtures on iPhone Simulator
+        env:
+          DSH_ONLY: ${{ inputs.dsh_only }}
+        run: bash Smoke/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Native-Previews
+          path: previews/*.png
+          retention-days: 1

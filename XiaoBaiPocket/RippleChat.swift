@@ -1,0 +1,1270 @@
+import AVFoundation
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+// Keep the outer scene (drawer, wallpaper and sheets) at its resting size.
+extension UIHostingController where Content == RippleChat {
+    func pinChat(to container: UIView) {
+        if #available(iOS 16.4, *) { safeAreaRegions = .container }
+        view.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: container.topAnchor),
+            view.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            view.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+    }
+}
+
+// Only the transcript resizes. Auto Layout moves the intact input bar with
+// the keyboard, including IME candidate rows and interactive dismissal.
+// https://developer.apple.com/documentation/uikit/adjusting-your-layout-with-keyboard-layout-guide
+private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerRepresentable {
+    let content: Content
+    let dock: Dock
+    let onDockHeight: (CGFloat) -> Void
+
+    final class Controller: UIViewController {
+        let transcript: UIHostingController<Content>
+        let bar: UIHostingController<Dock>
+        var onDockHeight: ((CGFloat) -> Void)?
+        private var reportedDockHeight: CGFloat = 0
+        private var pendingDockReport = false
+
+        init(content: Content, dock: Dock, onDockHeight: @escaping (CGFloat) -> Void) {
+            transcript = UIHostingController(rootView: content)
+            bar = UIHostingController(rootView: dock)
+            self.onDockHeight = onDockHeight
+            super.init(nibName: nil, bundle: nil)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        private func embed<V: View>(_ host: UIHostingController<V>) {
+            addChild(host)
+            if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+            host.view.backgroundColor = .clear
+            host.view.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(host.view)
+            NSLayoutConstraint.activate([
+                host.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                host.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+            host.didMove(toParent: self)
+        }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+            bar.sizingOptions = .intrinsicContentSize
+            embed(transcript)
+            embed(bar)
+            bar.view.setContentHuggingPriority(.required, for: .vertical)
+            bar.view.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
+            transcript.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+            // Extend the transcript behind the floating glass dock while keeping
+            // keyboardLayoutGuide in full control of both keyboard motion and bounds.
+            NSLayoutConstraint.activate([
+                transcript.view.topAnchor.constraint(equalTo: view.topAnchor),
+                transcript.view.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+                transcript.view.heightAnchor.constraint(greaterThanOrEqualToConstant: 0),
+                bar.view.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
+            ])
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            let height = max(0, bar.view.bounds.height)
+            guard abs(height - reportedDockHeight) > 0.5, !pendingDockReport else { return }
+            pendingDockReport = true
+            // Defer publishing outside UIKit's layout pass.
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingDockReport = false
+                let latest = max(0, self.bar.view.bounds.height)
+                guard abs(latest - self.reportedDockHeight) > 0.5 else { return }
+                self.reportedDockHeight = latest
+                self.onDockHeight?(latest)
+            }
+        }
+    }
+
+    // The outer scene proposes the full viewport even when history is empty.
+    // Never let the transcript's ideal height determine the keyboard guide.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Controller, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height,
+              width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(content: content, dock: dock, onDockHeight: onDockHeight)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.onDockHeight = onDockHeight
+        controller.transcript.rootView = content
+        controller.bar.rootView = dock
+    }
+}
+
+struct RippleChat: View {
+    @ObservedObject var scene: RippleScene
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var drawer = false
+    @State private var settings = false
+    @State private var pendingTavern = false
+    @State private var sheet = ""
+    @State private var drag: CGFloat = 0
+    @State private var dockHeight: CGFloat = 0
+
+    private func showDrawer(_ flag: Bool) {
+        if flag { scene.input.field.closeTray(); scene.send("drawer") }
+        else if scene.local { scene.send("drawerClosed") }
+        scene.input.field.endEditing(true)
+        withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.31, dampingFraction: 0.91)) {
+            drag = 0
+            drawer = flag
+        }
+    }
+
+    private func configure() {
+        showDrawer(false)
+        scene.send("settings", "open")
+        settings = true
+    }
+
+    var body: some View {
+        Group {
+            if let meta = scene.meta {
+                GeometryReader { geo in
+                    let side = horizontalSizeClass == .regular
+                        ? min(360, max(280, geo.size.width * 0.42))
+                        : min(372, max(1, geo.size.width * 0.84))
+                    let reveal = max(0, min(side, (drawer ? side : 0) + drag))
+                    ZStack(alignment: .leading) {
+                        chat(meta)
+                            .offset(x: reveal)
+                            .accessibilityHidden(drawer)
+                            .allowsHitTesting(!drawer)
+                        if !drawer && meta.mode != "muse" {
+                            Color.clear.frame(width: 24).contentShape(Rectangle())
+                                .gesture(edgeSwipe(side))
+                                .accessibilityHidden(true)
+                        }
+                        if drawer || drag > 0 {
+                            Color.black.opacity(0.28 * Double(reveal / side))
+                                .ignoresSafeArea().onTapGesture { showDrawer(false) }
+                                .accessibilityHidden(true)
+                            RippleSidebar(scene: scene, meta: meta, close: { showDrawer(false) }, settings: configure)
+                                .frame(width: side)
+                                .frame(maxHeight: .infinity)
+                                // Extend only the background into the home indicator
+                                // and landscape cutout. Buttons stay in the safe area.
+                                .background(RippleInk.canvas.ignoresSafeArea(.container, edges: [.vertical, .leading]))
+                                .offset(x: reveal - side)
+                                .transition(.move(edge: .leading))
+                                .simultaneousGesture(edgeSwipe(side))
+                                .accessibilityAction(.escape) { showDrawer(false) }
+                        }
+                        if !meta.toast.isEmpty {
+                            RippleToast(scene: scene, meta: meta)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }
+                // Also suppress SwiftUI keyboard avoidance on iOS 16.0–16.3.
+                .ignoresSafeArea(.keyboard, edges: .bottom)
+                .overlay(alignment: .bottom) {
+                    if meta.recording {
+                        RippleRecording(meta: meta, meter: scene.meter)
+                            .ignoresSafeArea(edges: .bottom)
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88), value: meta.recording)
+                .background {
+                    if meta.photo == true {
+                        let darkAlpha = reduceTransparency ? 0.72 : 0.24
+                        let lightAlpha = reduceTransparency ? 0.78 : 0.22
+                        (scheme == .dark ? Color.black.opacity(darkAlpha) : Color.white.opacity(lightAlpha)).ignoresSafeArea()
+                    } else if meta.accent == "deepseek" {
+                        RippleInk.canvas.ignoresSafeArea()
+                    }
+                }
+                .tint(meta.accent == "deepseek" ? RippleInk.accent : meta.tint)
+                .onAppear { sheet = meta.panel }
+                .onValueChange(of: meta.panel) { value in
+                    if !value.isEmpty { showDrawer(false) }
+                    sheet = value
+                }
+                .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ripple.openTasks"))) { _ in
+                    if !scene.local {
+                        settings = false
+                        if drawer { showDrawer(false) }
+                    }
+                }
+                .fullScreenCover(isPresented: $settings, onDismiss: {
+                    scene.send("settings", "close")
+                    if pendingTavern {
+                        pendingTavern = false
+                        scene.send("tavern")
+                    }
+                }) {
+                    RippleSettings(scene: scene, openTavern: { pendingTavern = true })
+                }
+                .sheet(isPresented: Binding(get: { !sheet.isEmpty }, set: { open in
+                    if !open && !sheet.isEmpty {
+                        let previous = sheet
+                        sheet = ""
+                        scene.send("close", previous)
+                    }
+                })) {
+                    RipplePanel(scene: scene)
+                        .presentationDetents(scene.meta?.picker == "preset" ? [.large] : [.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
+            }
+        }
+    }
+
+    private func edgeSwipe(_ width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { value in
+                let d = value.translation
+                guard abs(d.width) > abs(d.height) else { return }
+                drag = drawer ? max(-width, min(0, d.width)) : min(width, max(0, d.width))
+            }
+            .onEnded { value in
+                let d = value.predictedEndTranslation
+                guard abs(d.width) > abs(d.height) else { showDrawer(drawer); return }
+                showDrawer(drawer ? d.width > -width * 0.35 : d.width > width * 0.35)
+            }
+    }
+
+    private func chat(_ meta: RippleMeta) -> some View {
+        let tint = meta.accent == "deepseek" ? RippleInk.accent : meta.tint
+        return KeyboardStack(
+            content: transcript(meta)
+                .environment(\.rippleDockInset, dockHeight)
+                .tint(tint)
+                .ignoresSafeArea(.keyboard),
+            dock: RippleDock(scene: scene, input: scene.input, meta: meta)
+                .tint(tint).ignoresSafeArea(.keyboard).accessibilityIdentifier("ripple.dock"),
+            onDockHeight: { height in
+                if abs(height - dockHeight) > 0.5 { dockHeight = height }
+            }
+        )
+    }
+
+    private func transcript(_ meta: RippleMeta) -> some View {
+        // A cache hit and its authoritative update share the same timeline.
+        // Only switching conversations should restart scrolling or fade in.
+        let page = scene.generation
+        let clearGlass = meta.photo == true
+        return ZStack {
+            Group {
+                if meta.loadingHistory == true && scene.lines.isEmpty && !meta.streaming {
+                    Color.clear.accessibilityLabel("正在同步对话")
+                } else if scene.lines.isEmpty && !meta.streaming && !meta.approval && meta.queued.isEmpty && (scene.local || meta.wait.isEmpty) {
+                    RippleHome(scene: scene, meta: meta)
+                } else {
+                    RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
+                                   revision: scene.revision, focus: scene.focus)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .id(page)
+            .transition(.opacity)
+        }
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90), value: page)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { scene.input.field.closeTray() })
+        .rippleSafeAreaBar(edge: .top, spacing: 0) {
+            VStack(spacing: 6) {
+                if meta.mode == "muse" {
+                    MuseHeader(scene: scene, modes: meta.modes, settings: configure, clearGlass: clearGlass)
+                } else {
+                    header(meta)
+                }
+                if !meta.banner.isEmpty {
+                    Button { scene.send("tap", "task-done-banner") } label: {
+                        RippleLabel(meta.banner, .checked).font(.subheadline)
+                            .lineLimit(1).padding(.horizontal, 14).padding(.vertical, 9)
+                            .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    }
+                    .buttonStyle(RipplePress())
+                    .padding(.bottom, 6)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func header(_ meta: RippleMeta) -> some View {
+        let home = scene.lines.isEmpty && meta.loadingHistory != true
+        let clearGlass = meta.photo == true
+        return RippleGlassGroup(spacing: 10) {
+            HStack(spacing: 8) {
+                Button { showDrawer(true) } label: {
+                    RippleIcon(.menu, 24).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                }.accessibilityLabel("对话列表").accessibilityIdentifier("ripple.drawer")
+                if home && scene.local && !meta.subtitle.isEmpty {
+                    Spacer(minLength: 2)
+                    Button { scene.send("retry") } label: {
+                        HStack(spacing: 6) {
+                            if meta.retry { RippleIcon(.refresh, 17) }
+                            else { RippleSkeleton.small }
+                            Text(meta.subtitle).lineLimit(1)
+                        }.font(.footnote).foregroundStyle(RippleInk.subdued)
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                            .contentShape(Capsule())
+                    }.disabled(!meta.retry)
+                }
+                if !home {
+                    Menu {
+                        RippleModeMenu(scene: scene, meta: meta)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(meta.title.isEmpty ? "Ripple" : meta.title)
+                                .font(.headline).lineLimit(1)
+                            if meta.desktop {
+                                HStack(spacing: 4) {
+                                    RippleIcon(.layers, 13)
+                                    Text(meta.preset ?? "预设")
+                                        .lineLimit(1)
+                                }.font(.caption).foregroundStyle(RippleInk.subdued)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    }.accessibilityHint("查看对话选项")
+                }
+                Spacer(minLength: 2)
+                HStack(spacing: 8) {
+                    if !scene.local {
+                        RippleStatusButton(scene: scene, meta: meta)
+                    }
+                    // A draft becoming a conversation must never move the new-chat target.
+                    Button { scene.send("tap", "new-chat-btn") } label: {
+                        RippleIcon(.newChat, 23).frame(width: 44, height: 44)
+                            .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                            .contentShape(Capsule())
+                    }.accessibilityLabel("新对话").accessibilityIdentifier("ripple.new")
+                }
+            }
+        }
+        .buttonStyle(RipplePress()).padding(.horizontal, 14).padding(.top, 3).padding(.bottom, 8)
+    }
+}
+
+private struct MuseHeader: View {
+    @ObservedObject var scene: RippleScene
+    let modes: [String]
+    let settings: () -> Void
+    let clearGlass: Bool
+    @State private var history = false
+
+    var body: some View {
+        RippleGlassGroup(spacing: 10) {
+            HStack(spacing: 8) {
+                if let target = modes.first(where: { $0 != "muse" }) {
+                    Button {
+                        scene.input.field.endEditing(true)
+                        scene.send("switch", target)
+                    } label: {
+                        RippleIcon(.back).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    }.accessibilityLabel("返回主界面")
+                } else {
+                    Button(action: settings) {
+                        Image(systemName: "gearshape").frame(width: 44, height: 44)
+                            .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                            .contentShape(Capsule())
+                    }.accessibilityLabel("设置")
+                }
+                Spacer(minLength: 4)
+                Text("Muse")
+                    .font(.headline)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 40)
+                    .rippleGlassCapsule(clear: clearGlass)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Button { history = true } label: {
+                    RippleIcon(.history, 23).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                }.accessibilityLabel("Muse 历史")
+            }
+        }
+        .buttonStyle(RipplePress())
+        .foregroundStyle(RippleInk.text)
+        .padding(.horizontal, 14).padding(.top, 3).padding(.bottom, 8)
+        .sheet(isPresented: $history) {
+            NavigationStack {
+                MuseHistory(scene: scene, history: $history)
+                    .navigationTitle("Muse 历史")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { Button("完成") { history = false } }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+    }
+}
+
+private struct MuseHistory: View {
+    @ObservedObject var scene: RippleScene
+    @Binding var history: Bool
+
+    var body: some View {
+        let requests = scene.lines.filter { $0.user }
+        List {
+            if requests.isEmpty { Text(scene.local ? "连接后可查看历史" : "还没有消息").foregroundStyle(.secondary) }
+            ForEach(requests.reversed()) { line in
+                Button {
+                    history = false
+                    scene.send("museFocus", line.id)
+                } label: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(verbatim: line.text.isEmpty ? "图片" : line.text).lineLimit(2)
+                        Text(verbatim: [line.museStatus, line.museProgress].compactMap { $0 }.joined(separator: " · "))
+                            .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }.buttonStyle(RipplePress())
+            }
+        }
+    }
+}
+
+private struct RippleStatusButton: View {
+    let scene: RippleScene
+    let meta: RippleMeta
+
+    // The two counts can coexist. Stack them inside the button so updates
+    // never move the title, and keep the exact totals available to VoiceOver.
+    private func count(_ value: Int, icon: RippleGlyph, tint: Color) -> some View {
+        HStack(spacing: 2) {
+            RippleIcon(icon, value > 99 ? 11 : 14)
+            Text(value > 99 ? "99+" : String(value)).monospacedDigit()
+        }
+        .foregroundStyle(tint)
+    }
+
+    var body: some View {
+        let active = meta.running ?? (meta.busy ? 1 : 0)
+        let done = meta.completed ?? 0
+        let both = active > 0 && done > 0
+        // Reserve the full width of "99+" even with a second row and bold digits.
+        let countSize: CGFloat = max(active, done) > 99 ? 11 : (both ? 12 : 14)
+        Button {
+            scene.input.field.endEditing(true)
+            scene.send("tap", "tasks-btn")
+        } label: {
+            Group {
+                if active > 0 || done > 0 {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if active > 0 { count(active, icon: .timer, tint: RippleInk.running) }
+                        if done > 0 { count(done, icon: .checked, tint: RippleInk.done) }
+                    }
+                    .font(.system(size: countSize, weight: .semibold))
+                    .fixedSize()
+                } else {
+                    RippleIcon(.history, 23)
+                }
+            }
+            .padding(.horizontal, active > 0 || done > 0 ? 8 : 0)
+            .frame(minWidth: 44, height: 44)
+            .rippleGlassCapsule(interactive: true, clear: meta.photo == true)
+            .contentShape(Capsule())
+        }.accessibilityLabel("任务记录，运行中 \(active) 项，已完成未读 \(done) 项")
+            .accessibilityIdentifier("ripple.tasks")
+    }
+}
+
+struct RippleMode: View {
+    let scene: RippleScene
+    let mode: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    let modes: [String]
+    var clear = false
+    private let icons: [String: RippleGlyph] = ["life": .phone, "dsh": .terminal, "muse": .desktop]
+    private let labels = ["life": "手机生活模式", "dsh": "DSH 模式", "muse": "Muse 模式"]
+    var body: some View {
+        // Keep the outer pill as Liquid Glass and the sliding lens as a light
+        // translucent capsule (never glass nested inside glass).
+        RippleGlassGroup(spacing: 2) {
+            HStack(spacing: 0) {
+                ForEach(modes, id: \.self) { option in
+                    Button {
+                        if option != mode {
+                            RippleHaptic.selection()
+                            scene.send("switch", option)
+                        }
+                    } label: {
+                        RippleIcon(icons[option] ?? .phone)
+                            .foregroundStyle(mode == option ? RippleInk.text : RippleInk.subdued)
+                            .frame(maxWidth: .infinity, minHeight: 44).contentShape(Capsule())
+                    }.buttonStyle(RipplePress()).accessibilityAddTraits(mode == option ? [.isSelected] : [])
+                        .accessibilityLabel(labels[option] ?? option)
+                        .accessibilityIdentifier("ripple.mode." + option)
+                }
+            }
+            .background(alignment: .leading) {
+                GeometryReader { box in
+                    let width = box.size.width / CGFloat(max(1, modes.count))
+                    Capsule()
+                        .fill(reduceTransparency
+                              ? (scheme == .dark ? Color(white: 0.30) : Color.white)
+                              : (scheme == .dark ? Color.white.opacity(0.20) : Color.white.opacity(0.84)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.14 : 0.45), lineWidth: 0.6))
+                        .shadow(color: .black.opacity(scheme == .dark ? 0.28 : 0.10), radius: 3, y: 1)
+                        .frame(width: width)
+                        .offset(x: CGFloat(modes.firstIndex(of: mode) ?? 0) * width)
+                        .animation(reduceMotion ? nil : .interactiveSpring(response: 0.30, dampingFraction: 0.78), value: mode)
+                }
+            }
+            .padding(3)
+            .rippleGlassCapsule(clear: clear)
+        }
+    }
+}
+
+private struct RippleModeMenu: View {
+    let scene: RippleScene
+    let meta: RippleMeta
+    var showModes = true
+    var body: some View {
+        if showModes && meta.modes.count > 1 {
+            Picker("模式", selection: Binding(get: { meta.mode }, set: { scene.send("switch", $0) })) {
+                if meta.modes.contains("life") { RippleLabel("生活助手", .phone).tag("life") }
+                if meta.modes.contains("dsh") { RippleLabel("连接电脑", .terminal).tag("dsh") }
+                if meta.modes.contains("muse") { RippleLabel("Muse", .desktop).tag("muse") }
+            }.pickerStyle(.inline)
+        }
+        if meta.desktop {
+            Button { scene.send("tap", "empty-dsh-preset-chip") } label: {
+                RippleLabel("预设 · " + (meta.preset ?? "选择预设"), .layers)
+            }.disabled(meta.saving == true)
+        }
+        if meta.mode != "muse" {
+            Divider()
+            Button { scene.send("tap", "empty-dsh-thinking-chip") } label: {
+                RippleLabel([meta.model ?? "模型", meta.level ?? ""].filter { !$0.isEmpty }.joined(separator: " · "), .sliders)
+            }
+        }
+    }
+}
+
+private struct RippleHome: View {
+    let scene: RippleScene
+    let meta: RippleMeta
+    @Environment(\.rippleDockInset) private var dockInset
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            if meta.mode != "muse" && meta.modes.count > 1 {
+                RippleMode(scene: scene, mode: meta.mode, modes: meta.modes, clear: meta.photo == true)
+                    .frame(width: CGFloat(meta.modes.count) * 62)
+            }
+        }
+        .padding(.bottom, dockInset)
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { scene.input.field.endEditing(true) })
+    }
+}
+
+// Only the rim highlight depends on focus. Opening the keyboard must not rebuild
+// the dock, its menus and its attachment strip on the first animation frame.
+private struct RippleFocusBorder: View {
+    @ObservedObject var focus: RippleEditorFocus
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 27, style: .continuous)
+        shape
+            .strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.primary.opacity(focus.active ? 0.16 : 0),
+                        Color.primary.opacity(focus.active ? 0.06 : 0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.75
+            )
+            .shadow(color: .primary.opacity(focus.active ? 0.06 : 0), radius: 5)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: focus.active)
+    }
+}
+
+private struct RippleField: UIViewRepresentable {
+    let input: RippleInput
+    func makeUIView(context: Context) -> RippleComposer {
+        DispatchQueue.main.async { input.attach() }
+        return input.field
+    }
+    func updateUIView(_ uiView: RippleComposer, context: Context) {}
+}
+
+private struct RippleDock: View {
+    @ObservedObject var scene: RippleScene
+    @ObservedObject var input: RippleInput
+    let meta: RippleMeta
+    @State private var tray = false
+    @State private var camera = false
+    @State private var importer = false
+    @State private var reading = false
+    @State private var importError = ""
+    @State private var cameraDenied = false
+    @State private var owner = 0
+    @State private var preview: RippleOption?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var touching = false
+    @State private var cancel = false
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if !importError.isEmpty {
+                HStack {
+                    Text(importError).font(.footnote).foregroundStyle(.orange)
+                    Spacer()
+                    Button("重试") {
+                        let photo = importError == "照片未能添加"
+                        importError = ""
+                        owner = scene.generation
+                        if photo { camera = true } else { importer = true }
+                    }.disabled(reading).frame(minHeight: 44)
+                    Button { importError = "" } label: { RippleIcon(.close, 16).target }.accessibilityLabel("关闭提示")
+                }.padding(.horizontal, 16)
+            }
+            if meta.editing == true {
+                HStack {
+                    RippleLabel("编辑后将保留原对话", .edit)
+                    Spacer()
+                    Button("取消") { scene.send("tap", "cancel-edit") }
+                }.font(.footnote).padding(.horizontal, 8)
+            }
+            if !scene.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(scene.attachments) { item in attachment(item) }
+                    }.padding(.horizontal, 16).padding(.top, 6)
+                }.transition(.opacity)
+            }
+            if home && meta.mode == "life" { shortcuts.transition(.opacity) }
+            // Keep the UIKit field mounted across the first send. Only the
+            // tools around it change when a conversation starts.
+            HStack(alignment: .bottom, spacing: 0) {
+                if home && meta.mode == "life" {
+                    cameraButton
+                } else if home && meta.desktop {
+                    // Match the model button footprint after the first send so
+                    // the editor and caret stay put even for long preset names.
+                    Menu {
+                        RippleModeMenu(scene: scene, meta: meta, showModes: false)
+                    } label: {
+                        RippleIcon(.sliders, 21)
+                            .foregroundStyle(RippleInk.subdued)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.accessibilityLabel("预设、模型与思考").accessibilityIdentifier("ripple.options")
+                } else if !home && meta.mode != "muse" {
+                    Button { scene.send("tap", "empty-dsh-thinking-chip") } label: {
+                        RippleIcon(.sliders, 21)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.accessibilityLabel("模型与思考，" + (meta.model ?? "模型") + " " + (meta.level ?? ""))
+                        .accessibilityIdentifier("ripple.model")
+                }
+                RippleField(input: input).frame(height: input.height)
+                    .overlay(alignment: .bottomTrailing) {
+                        // The UIKit editor already reserves the trailing 44 pt
+                        // for Send/Stop. Reuse it without resizing the text view.
+                        if meta.desktop {
+                            if !input.hasText && !meta.streaming { additions }
+                        } else if !input.hasText && !meta.streaming { microphone }
+                    }
+                if meta.mode == "muse" {
+                    Button { scene.send("tap", "action-photo") } label: {
+                        RippleIcon(.photo).target
+                    }.accessibilityLabel("添加图片")
+                } else if !meta.desktop { additions }
+            }
+            .padding(6)
+            .rippleSurface(27)
+            .overlay {
+                RippleFocusBorder(focus: input.focus)
+                    .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 12)
+            .disabled(scene.local && !meta.wait.isEmpty)
+            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
+        }
+        .buttonStyle(RipplePress())
+        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
+        .frame(maxWidth: 760).padding(.top, 3).padding(.bottom, 8)
+        .onValueChange(of: camera || importer || reading || preview != nil) { busy in
+            if scene.local { scene.send("import", busy ? "open" : "close") }
+        }
+        .fullScreenCover(item: $preview, onDismiss: { scene.closePhoto() }) { item in
+            RipplePhotoPreview(scene: scene, item: item)
+        }
+        .onValueChange(of: phase) { status in
+            if status == .background { finish(true); input.field.endHold(cancel: true) }
+            if status == .active && tray { scene.send("tray", "open") }
+        }
+        .onValueChange(of: scene.generation) { _ in preview = nil; importError = ""; scene.input.field.closeTray() }
+        .onValueChange(of: meta.panel) { if !$0.isEmpty { scene.input.field.closeTray() } }
+        .onValueChange(of: meta.recording) { if $0 { scene.input.field.closeTray() } }
+        .alert("需要相机权限", isPresented: $cameraDenied) {
+            Button("取消", role: .cancel) {}
+            Button("前往设置") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+        } message: {
+            Text("开启相机权限后即可直接拍照识图与比价。")
+        }
+        .onDisappear { input.field.closeTray(); finish(true); input.field.endHold(cancel: true) }
+        // The UIKit field remains in the hierarchy while menus and pickers
+        // are presented, preserving the current draft and insertion point.
+        .modifier(PickerModifier(scene: scene, camera: $camera, importer: $importer,
+                                 reading: $reading, importError: $importError, owner: owner))
+    }
+
+    private var home: Bool {
+        scene.lines.isEmpty && meta.loadingHistory != true && !meta.streaming && !meta.approval && meta.queued.isEmpty
+    }
+
+    @ViewBuilder private func attachment(_ item: RippleOption) -> some View {
+        if item.source == "image" {
+            ZStack(alignment: .topTrailing) {
+                Button {
+                    input.field.endEditing(true)
+                    preview = item
+                } label: {
+                    Group {
+                        if let image = scene.attachmentImages[item.id] {
+                            Image(uiImage: image).resizable().scaledToFill()
+                        } else {
+                            RippleIcon(.photo).foregroundStyle(.secondary)
+                        }
+                    }.frame(width: 78, height: 78)
+                        .background(.thinMaterial).clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("预览" + item.title)
+                Button { scene.send("select", item.id) } label: {
+                    RippleIcon(.remove, 24).background(.black.opacity(0.75), in: Circle())
+                        .environment(\.colorScheme, .dark)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.offset(x: 4, y: -4).accessibilityLabel("移除" + item.title)
+            }
+        } else {
+            Button { scene.send("select", item.id) } label: {
+                RippleLabel(item.title, .remove)
+                    .font(.subheadline).lineLimit(1).padding(12).background(.thinMaterial, in: Capsule())
+            }.accessibilityLabel("移除" + item.title)
+        }
+    }
+
+    private var cameraButton: some View {
+        Button {
+            pick(UIImagePickerController.isSourceTypeAvailable(.camera) ? "camera" : "action-photo")
+        } label: {
+            RippleIcon(.camera, 24)
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel("拍照")
+    }
+
+    private func pick(_ choice: String) {
+        input.field.closeTray()
+        guard !importer, !reading, !camera else { return }
+        owner = scene.generation
+        switch choice {
+        case "file":
+            guard !scene.local else { importError = "连接后可添加文件"; return }
+            importer = true
+        case "camera":
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return }
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                camera = true
+            case .notDetermined:
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    DispatchQueue.main.async {
+                        if granted { camera = true } else { cameraDenied = true }
+                    }
+                }
+            default:
+                cameraDenied = true
+            }
+        default: scene.send("tap", choice)
+        }
+    }
+
+    private func toggleTray() {
+        let field = input.field
+        if tray { field.closeTray(); return }
+        let content = UIHostingConfiguration {
+            RippleTray(scene: scene, pick: pick)
+                .accessibilityAction(.escape) { field.closeTray() }
+        }.margins(.all, 0).makeContentView()
+        // Only request recent photos while this responder owns the input area.
+        if field.openTray(content: content, onDismiss: {
+            tray = false
+            scene.send("tray", "close")
+        }) {
+            tray = true
+            scene.send("tray", "open")
+        }
+    }
+
+    private var additions: some View {
+        Button(action: toggleTray) {
+            Group {
+                if reading || importer { RippleSkeleton.small }
+                else {
+                    RippleIcon(.plus, 26)
+                        .rotationEffect(.degrees(tray ? 45 : 0))
+                        .animation(reduceMotion ? nil : .default, value: tray)
+                }
+            }.frame(width: 44, height: 44).contentShape(Rectangle())
+        }.disabled(reading || importer)
+            .accessibilityIdentifier("ripple.add")
+            .accessibilityLabel(reading ? "正在添加附件" : (tray ? "收起附件" : "添加附件和工具"))
+    }
+
+    private func chip(_ title: String, _ icon: RippleGlyph, arrow: Bool = false, selected: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
+        let highlighted = selected || !home
+        return HStack(spacing: 5) {
+            RippleIcon(icon, 17)
+            Text(title).lineLimit(1).truncationMode(.tail).frame(maxWidth: title.count > 12 ? (home ? 126 : 85) : nil)
+            if arrow {
+                RippleIcon(.forward, 13)
+            }
+        }.font(.subheadline.weight(.medium)).dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .foregroundStyle(highlighted ? RippleInk.accent : RippleInk.text)
+            .padding(.horizontal, home ? 11 : 8).padding(.vertical, 6).frame(minHeight: home ? 38 : 34)
+            .background(highlighted ? RippleInk.chip :
+                Color(uiColor: .systemBackground).opacity(meta.photo == true ? 0.65 : 0.01), in: shape)
+            .overlay(shape.strokeBorder(highlighted ? RippleInk.edge : .primary.opacity(0.16), lineWidth: 0.8))
+            .frame(minHeight: 44).contentShape(Rectangle())
+    }
+
+    private var shortcuts: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if meta.modes.count > 1 {
+                    Menu { RippleModeMenu(scene: scene, meta: meta) } label: {
+                        RippleIcon(.more)
+                            .frame(width: 44, height: 38).overlay(Capsule()
+                                .strokeBorder(.primary.opacity(0.15))).frame(height: 44)
+                    }
+                    .accessibilityLabel("模式与模型")
+                }
+                model
+                ForEach(Array(meta.ideas.enumerated()), id: \.offset) { index, title in
+                    let icons: [RippleGlyph] = [.news, .coffee, .bag]
+                    let labels = ["今日热点", "附近咖啡", "买前比价"]
+                    Button { scene.send("idea", String(index)) } label: {
+                        chip(labels.indices.contains(index) ? labels[index] : title, icons[index % icons.count])
+                    }.accessibilityLabel(title)
+                }
+            }.padding(.horizontal, 12)
+        }.id(meta.mode)
+    }
+
+    private var model: some View {
+        let name = meta.model ?? "模型"
+        let level = meta.level ?? ""
+        return Button { scene.send("tap", "empty-dsh-thinking-chip") } label: {
+            chip(name, .sliders, arrow: true)
+        }
+        .frame(minWidth: 44)
+        .accessibilityLabel("模型与思考，" + name + " " + level)
+        .accessibilityIdentifier("ripple.model")
+    }
+
+    private struct PickerModifier: ViewModifier {
+        let scene: RippleScene
+        @Binding var camera: Bool
+        @Binding var importer: Bool
+        @Binding var reading: Bool
+        @Binding var importError: String
+        let owner: Int
+        func body(content: Content) -> some View {
+            content
+            .fullScreenCover(isPresented: $camera) {
+                RippleCamera { photo in
+                    camera = false
+                    guard let photo else { return }
+                    reading = true
+                    Task {
+                        let bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
+                            let longest = max(photo.size.width, photo.size.height)
+                            guard longest > 0, photo.size.width > 0, photo.size.height > 0 else { return nil }
+                            let scale = min(1, 1800 / longest)
+                            let size = CGSize(width: max(1, (photo.size.width * scale).rounded()),
+                                              height: max(1, (photo.size.height * scale).rounded()))
+                            let format = UIGraphicsImageRendererFormat()
+                            format.scale = 1
+                            format.opaque = true
+                            return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.88) { _ in
+                                photo.draw(in: CGRect(origin: .zero, size: size))
+                            }
+                        }.value
+                        if let bytes {
+                            if !(await scene.asset("camera", data: bytes, owner: owner)), scene.generation == owner { importError = "照片未能添加" }
+                        } else if scene.generation == owner {
+                            importError = "照片未能添加"
+                        }
+                        reading = false
+                    }
+                }.ignoresSafeArea()
+            }
+            .fileImporter(isPresented: $importer, allowedContentTypes: scene.meta?.desktop == true ? [.data] : [.image, .plainText, .commaSeparatedText, .json], allowsMultipleSelection: true) { result in
+                guard case .success(let urls) = result else {
+                    if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
+                        importError = "无法打开文件，请确认已下载到本机再试"
+                    }
+                    return
+                }
+                guard !urls.isEmpty, scene.generation == owner else { return }
+                reading = true
+                Task {
+                    defer { reading = false }
+                    if urls.count > 4 { importError = "一次最多添加 4 份文件" }
+                    for url in urls.prefix(4) {
+                        let bytes = await Task.detached { () -> Data? in
+                            let scoped = url.startAccessingSecurityScopedResource()
+                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                                  size <= 15 * 1024 * 1024 else { return nil }
+                            // Finish reading before releasing the provider's security scope.
+                            return try? Data(contentsOf: url)
+                        }.value
+                        guard scene.generation == owner else { return }
+                        let kind = UTType(filenameExtension: url.pathExtension)
+                        let isImage = kind?.conforms(to: .image) == true
+                        let key = (isImage ? "image:" : "file:") + url.lastPathComponent
+                        guard let bytes, await scene.asset(key, data: bytes, owner: owner) else {
+                            importError = scene.meta?.desktop == true ? "未能添加文件，请确认文件可读且不超过 15 MB" : "支持图片和 100 KB 内的纯文本。PDF 和 Office 文档请在电脑模式发送。"
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finish(_ abort: Bool) {
+        guard touching else { return }
+        touching = false
+        cancel = false
+        scene.send("voice", abort ? "cancel" : "end")
+    }
+
+    private var microphone: some View {
+        RippleIcon(.voice, 26).target
+            .background(cancel ? Color.red.opacity(0.18) : .clear, in: Circle())
+            .accessibilityLabel("按住说话，上滑取消")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(named: meta.recording ? "结束并转写" : "开始说话") {
+                if meta.recording {
+                    scene.send("voice", "end")
+                } else {
+                    scene.send("voice", "start")
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { gesture in
+                    if !touching {
+                        touching = true
+                        scene.send("voice", "start")
+                    }
+                    let abort = gesture.translation.height < -56
+                    if abort != cancel {
+                        cancel = abort
+                        scene.send("voice", "move", abort ? "-80" : "0")
+                    }
+                }
+                .onEnded { gesture in finish(gesture.translation.height < -56) })
+    }
+}
+
+struct RipplePhotoPreview: View {
+    @ObservedObject var scene: RippleScene
+    let item: RippleOption
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var zoom: CGFloat = 1
+    @State private var livePinch: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var dragBase: CGSize = .zero
+    @State private var dismissDrag: CGFloat = 0
+
+    private var activeImage: UIImage? {
+        scene.attachmentPreview.flatMap({ $0.id == item.id ? $0.image : nil }) ??
+            scene.messageImages[item.id] ?? scene.attachmentImages[item.id]
+    }
+
+    private func clampedOffset(_ raw: CGSize, zoom: CGFloat, in size: CGSize) -> CGSize {
+        let maxX = max(0, (size.width * (zoom - 1)) / 2)
+        let maxY = max(0, (size.height * (zoom - 1)) / 2)
+        return CGSize(width: min(maxX, max(-maxX, raw.width)),
+                      height: min(maxY, max(-maxY, raw.height)))
+    }
+
+    var body: some View {
+        let currentZoom = min(4, max(1, zoom * livePinch))
+        GeometryReader { geo in
+            ZStack(alignment: .top) {
+                Color.black.opacity(max(0.25, 1 - Double(abs(dismissDrag) / 360))).ignoresSafeArea()
+                if let image = activeImage {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .scaleEffect(currentZoom)
+                        .offset(x: offset.width, y: zoom > 1.01 ? offset.height : dismissDrag)
+                        .ripplePinch(
+                            updating: { value in livePinch = value },
+                            ended: { value in
+                                let next = min(4, max(1, zoom * value))
+                                zoom = next
+                                livePinch = 1
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
+                                    if next <= 1.01 {
+                                        offset = .zero
+                                        dragBase = .zero
+                                    } else {
+                                        offset = clampedOffset(offset, zoom: next, in: geo.size)
+                                        dragBase = offset
+                                    }
+                                }
+                            }
+                        )
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 8)
+                                .onChanged { value in
+                                    if zoom > 1.01 {
+                                        let candidate = CGSize(width: dragBase.width + value.translation.width,
+                                                               height: dragBase.height + value.translation.height)
+                                        offset = clampedOffset(candidate, zoom: zoom, in: geo.size)
+                                    } else if value.translation.height > 0 {
+                                        dismissDrag = value.translation.height
+                                    }
+                                }
+                                .onEnded { value in
+                                    if zoom > 1.01 {
+                                        dragBase = clampedOffset(offset, zoom: zoom, in: geo.size)
+                                        offset = dragBase
+                                    } else if value.predictedEndTranslation.height > 150 || value.translation.height > 110 {
+                                        dismiss()
+                                    } else {
+                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
+                                            dismissDrag = 0
+                                        }
+                                    }
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85)) {
+                                if zoom > 1.01 {
+                                    zoom = 1
+                                    offset = .zero
+                                    dragBase = .zero
+                                } else {
+                                    zoom = 2
+                                }
+                            }
+                        }
+                        .accessibilityLabel(item.title)
+                } else if scene.missingImages.contains(item.id) {
+                    Text("正在请求原图，若无法显示请检查电脑连接").foregroundStyle(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    RippleSkeleton(rows: 3).padding(36).environment(\.colorScheme, .dark)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                RippleGlassGroup(spacing: 10) {
+                    HStack {
+                        if let image = activeImage {
+                            ShareLink(item: Image(uiImage: image), preview: SharePreview(item.title, image: Image(uiImage: image))) {
+                                RippleIcon(.share).target.environment(\.colorScheme, .dark)
+                                    .rippleGlassCircle(interactive: true, clear: true, dim: true)
+                            }
+                            .accessibilityLabel("分享或保存图片")
+                        }
+                        Spacer()
+                        Button { dismiss() } label: {
+                            RippleIcon(.close).target.environment(\.colorScheme, .dark)
+                                .rippleGlassCircle(interactive: true, clear: true, dim: true)
+                        }.accessibilityLabel("关闭预览")
+                    }.padding(14)
+                }
+            }
+        }
+        .buttonStyle(RipplePress())
+        .onAppear { scene.enlarge(item) }
+    }
+}
+
+// Keep the hold target stable while speech and audio levels change.
+private struct RippleRecording: View {
+    let meta: RippleMeta
+    @ObservedObject var meter: RippleMeter
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var caption: String {
+        if meta.cancel { return "松手取消" }
+        if meta.finishing == true { return "正在转写…" }
+        if meta.voiceReady == false { return "请保持按住" }
+        return meta.voiceSend == true ? "松手发送，上滑取消" : "松手转为草稿，上滑取消"
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let h = min(404, max(230, geo.size.height * 0.44))
+            let blue = RippleInk.voiceBlue
+            let red = RippleInk.voiceRed
+            let tone = meta.cancel ? red : blue
+            ZStack(alignment: .bottom) {
+                LinearGradient(stops: [.init(color: .clear, location: 0),
+                                      .init(color: tone.opacity(0.36), location: 0.32),
+                                      .init(color: tone, location: 0.78)],
+                               startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [tone, tone.opacity(0.8), .clear],
+                               center: UnitPoint(x: 0.5, y: 0.78), startRadius: 0, endRadius: h * 0.7)
+                VStack(spacing: 9) {
+                    if !meta.cancel && !meter.transcript.isEmpty {
+                        Text(verbatim: String(meter.transcript.suffix(78)))
+                            .font(.title3.weight(.medium)).multilineTextAlignment(.center)
+                            .lineLimit(h < 300 ? 2 : 3).truncationMode(.head)
+                            .padding(.horizontal, 24).privacySensitive()
+                    }
+                    wave.frame(width: min(360, geo.size.width * 0.72), height: 48)
+                    Text(caption).font(.subheadline.weight(.medium))
+                }.foregroundStyle(.white).shadow(color: .black.opacity(0.22), radius: 5)
+                    .padding(.bottom, h * 0.18)
+            }
+            .frame(height: h)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: meta.cancel)
+            .frame(maxHeight: .infinity, alignment: .bottom)
+        }
+    }
+
+    private var wave: some View {
+        let volume = reduceMotion ? 0.24 : sqrt(meter.level)
+        let color = meta.cancel ? RippleInk.voiceCancelWave : Color.white
+        let interval: TimeInterval? = ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 30) : nil
+        return TimelineView(.animation(minimumInterval: interval, paused: reduceMotion)) { tick in
+            let phase = reduceMotion ? 0 : tick.date.timeIntervalSinceReferenceDate * 6
+            Canvas { context, size in
+                let step = size.width / 45
+                for n in 0..<45 {
+                    let t = Double(n) / 44
+                    let edge = sin(t * .pi)
+                    let shape = 0.35 + 0.65 * abs(sin(Double(n) * 1.71 + volume * 3 + phase))
+                    let amplitude = 0.08 + (0.2 + volume * 0.70) * shape * (0.35 + edge * 0.65)
+                    let height = size.height * CGFloat(amplitude)
+                    let rect = CGRect(x: step * (CGFloat(n) + 0.3), y: (size.height - height) / 2,
+                                      width: min(3, step * 0.42), height: height)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 2),
+                                 with: .color(color.opacity(0.12 + 0.86 * edge)))
+                }
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
+struct RippleTray: View {
+    @ObservedObject var scene: RippleScene
+    let pick: (String) -> Void
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            tools.fixedSize(horizontal: false, vertical: true)
+            ScrollView { tools }
+        }
+        .frame(maxWidth: 760).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var tools: some View {
+        VStack(spacing: 12) {
+            if !scene.recent.isEmpty {
+                HStack(spacing: 9) {
+                    ForEach(scene.recent.prefix(3)) { row in
+                        if let image = scene.recentImages[row.id] {
+                            Button { scene.send("recent", row.id) } label: {
+                                Color.clear.frame(maxWidth: .infinity).frame(height: 84)
+                                    .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                    .overlay(alignment: .topTrailing) {
+                                        RippleIcon(row.selected == true ? .checked : .circle, 23)
+                                            .environment(\.colorScheme, .dark)
+                                            .background(row.selected == true ? RippleInk.accent : .black.opacity(0.35), in: Circle()).padding(7)
+                                    }.contentShape(Rectangle())
+                            }.accessibilityLabel(row.selected == true ? "移除照片" : "添加照片")
+                        }
+                    }
+                }.padding(.horizontal, 18)
+            } else if !scene.local {
+                Button {
+                    if scene.meta?.recentAccess == "granted" { pick("action-photo") }
+                    else { scene.send("recentAccess") }
+                } label: {
+                    RippleLabel(scene.meta?.recentAccess == "granted" ? "从相册选择照片" : "允许查看最近 3 张照片", .photo)
+                        .font(.subheadline).frame(maxWidth: .infinity, minHeight: 58)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }.padding(.horizontal, 18)
+            }
+            HStack(spacing: 9) {
+                tile("拍照", .camera, "camera")
+                    .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
+                    .opacity(UIImagePickerController.isSourceTypeAvailable(.camera) ? 1 : 0.45)
+                tile("相册", .photo, "action-photo")
+                tile("文件", .clip, "file")
+            }.padding(.horizontal, 18)
+        }.padding(.top, 9).padding(.bottom, 12)
+    }
+
+    private func tile(_ name: String, _ icon: RippleGlyph, _ key: String) -> some View {
+        Button { pick(key) } label: {
+            VStack(spacing: 8) {
+                RippleIcon(icon, 25)
+                Text(name).font(.body.weight(.medium))
+            }.frame(maxWidth: .infinity, minHeight: 76)
+                .foregroundStyle(RippleInk.text)
+                .background(RippleInk.surface, in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                .contentShape(Rectangle())
+        }.buttonStyle(RipplePress())
+    }
+}
+
+private struct RippleCamera: UIViewControllerRepresentable {
+    let completion: (UIImage?) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(completion: completion) }
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = .camera
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIImagePickerController, context: Context) {}
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let completion: (UIImage?) -> Void
+        init(completion: @escaping (UIImage?) -> Void) { self.completion = completion }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { completion(nil) }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                  didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            completion(info[.originalImage] as? UIImage)
+        }
+    }
+}

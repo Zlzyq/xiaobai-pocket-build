@@ -1,0 +1,341 @@
+import SwiftUI
+
+/// Block structure stays separate from inline styling. A heading does not
+/// require an empty line after it, and wrapped list text keeps a hanging indent.
+enum RippleBlock: Equatable {
+    case heading(Int, String), paragraph(String), rule
+    case item(String, Int, String), quote(String), code(String, String), table([[String]])
+
+    static func parse(_ text: String) -> [Self] {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var result: [Self] = []
+        var paragraph: [String] = []
+        func flush() {
+            if paragraph.isEmpty { return }
+            result.append(.paragraph(paragraph.joined(separator: "\n")))
+            paragraph.removeAll(keepingCapacity: true)
+        }
+        func cells(_ line: String) -> [String] {
+            var values = [String]()
+            var cell = ""
+            for character in line {
+                if character == "|", cell.last == "\\" {
+                    cell.removeLast()
+                    cell.append(character)
+                } else if character == "|" {
+                    values.append(cell.trimmingCharacters(in: .whitespaces))
+                    cell = ""
+                } else { cell.append(character) }
+            }
+            values.append(cell.trimmingCharacters(in: .whitespaces))
+            if values.first == "" { values.removeFirst() }
+            if values.last == "" { values.removeLast() }
+            return values
+        }
+        var i = 0
+        while i < lines.count {
+            let raw = lines[i]
+            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            i += 1
+            guard let first = line.first else { flush(); continue }
+            if line.hasPrefix("```") || line.hasPrefix("~~~") {
+                flush()
+                let delimiter = String(line.prefix(while: { $0 == first }))
+                let language = String(line.dropFirst(delimiter.count)).trimmingCharacters(in: .whitespaces)
+                let start = i
+                while i < lines.count {
+                    let closing = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if closing.hasPrefix(delimiter) && closing.allSatisfy({ $0 == first }) { break }
+                    i += 1
+                }
+                result.append(.code(language, lines[start..<i].joined(separator: "\n")))
+                if i < lines.count { i += 1 }
+                continue
+            }
+            if first == "#" {
+                let n = line.prefix(while: { $0 == "#" }).count
+                if n <= 6 && line.dropFirst(n).first?.isWhitespace == true {
+                    flush()
+                    result.append(.heading(n, String(line.dropFirst(n + 1))))
+                    continue
+                }
+            }
+            if "-*_".contains(first) && line.allSatisfy({ $0 == first || $0 == " " }) &&
+                line.filter({ $0 == first }).count >= 3 {
+                flush()
+                result.append(.rule)
+                continue
+            }
+            if first == ">" {
+                flush()
+                var quoted = [String(line.dropFirst()).trimmingCharacters(in: .whitespaces)]
+                while i < lines.count {
+                    let next = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard next.hasPrefix(">") else { break }
+                    quoted.append(String(next.dropFirst()).trimmingCharacters(in: .whitespaces))
+                    i += 1
+                }
+                result.append(.quote(quoted.joined(separator: "\n")))
+                continue
+            }
+            if line.contains("|"), i < lines.count, lines[i].contains("|") {
+                let header = cells(line)
+                let separators = cells(lines[i])
+                if separators.count >= 2 && separators.count == header.count && separators.allSatisfy({
+                    let dashes = $0.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+                    return dashes.count >= 3 && dashes.allSatisfy { $0 == "-" }
+                }) {
+                    flush()
+                    let width = header.count
+                    var rows = [header]
+                    i += 1
+                    while i < lines.count {
+                        let candidate = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !candidate.isEmpty, candidate.contains("|") else { break }
+                        var parsed = cells(candidate)
+                        if parsed.count < width { parsed.append(contentsOf: Array(repeating: "", count: width - parsed.count)) }
+                        rows.append(Array(parsed.prefix(width)))
+                        i += 1
+                    }
+                    result.append(.table(rows))
+                    continue
+                }
+            }
+            let indent = min(3, raw.prefix(while: { $0.isWhitespace }).count / 2)
+            if "-*+".contains(first) && line.dropFirst().first?.isWhitespace == true {
+                flush()
+                let body = String(line.dropFirst(2))
+                let completed = body.lowercased().hasPrefix("[x] ")
+                if completed || body.hasPrefix("[ ] ") {
+                    result.append(.item(completed ? "☑" : "☐", indent, String(body.dropFirst(4))))
+                } else {
+                    result.append(.item("•", indent, body))
+                }
+                continue
+            }
+            if first.isNumber {
+                let digits = line.prefix(while: { $0.isNumber })
+                let rest = line.dropFirst(digits.count)
+                if digits.count <= 9 && (rest.hasPrefix(". ") || rest.hasPrefix(") ")) {
+                    flush()
+                    result.append(.item(String(digits) + ".", indent, String(rest.dropFirst(2))))
+                    continue
+                }
+            }
+            paragraph.append(line)
+        }
+        flush()
+        return result
+    }
+}
+
+// Only a blank line outside a fenced block is a safe split. Keep the
+// unfinished tail mutable, and discard the prefix on edits or completion.
+final class RippleMarkdownPrefix {
+    private var prefix = ""
+    private var blocks: [RippleBlock] = []
+
+    func parse(_ text: String, live: Bool) -> [RippleBlock] {
+        guard live, text.utf8.count >= 512, !text.contains("```"),
+              !text.contains("~~~"), !text.contains("\r"),
+              let split = text.range(of: "\n\n", options: .backwards) else {
+            prefix = ""
+            blocks = []
+            return RippleBlock.parse(text)
+        }
+        let finished = text[..<split.upperBound]
+        if !prefix.utf8.elementsEqual(finished.utf8) {
+            prefix = String(finished)
+            blocks = RippleBlock.parse(prefix)
+        }
+        return blocks + RippleBlock.parse(String(text[split.upperBound...]))
+    }
+}
+
+struct RippleMarkdown: View, Equatable {
+    let source: String
+    let streaming: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var cache = RippleMarkdownPrefix()
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.streaming == rhs.streaming && lhs.source == rhs.source
+    }
+    var body: some View {
+        let blocks = cache.parse(source, live: streaming)
+        VStack(alignment: .leading, spacing: 15) {
+            ForEach(blocks.indices, id: \.self) { index in
+                // Previously completed blocks need no additional inline parsing
+                // while the last paragraph is receiving partial tokens.
+                MarkdownPart(block: blocks[index], first: index == 0,
+                             partial: streaming && index == blocks.count - 1,
+                             reduceMotion: reduceMotion).equatable()
+            }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+            .tint(RippleInk.accent)
+    }
+}
+
+private struct MarkdownPart: View, Equatable {
+    let block: RippleBlock
+    let first: Bool
+    let partial: Bool
+    let reduceMotion: Bool
+    private func rich(_ text: String) -> Text {
+        if !text.contains(where: { "*_`[~\\<".contains($0) }) { return Text(verbatim: text) }
+        var value = text
+        if partial {
+            // Only balance the preview outside inline code spans. Never edit the copied text.
+            var ticks = 0
+            var bold = 0
+            var inCode = false
+            var idx = value.startIndex
+            while idx < value.endIndex {
+                let ch = value[idx]
+                if ch == "`" {
+                    ticks += 1
+                    inCode.toggle()
+                    idx = value.index(after: idx)
+                } else if !inCode && ch == "*" {
+                    let next = value.index(after: idx)
+                    if next < value.endIndex && value[next] == "*" {
+                        let third = value.index(after: next)
+                        if third < value.endIndex && value[third] == "*" {
+                            idx = value.index(after: third)
+                        } else {
+                            bold += 1
+                            idx = third
+                        }
+                    } else {
+                        idx = next
+                    }
+                } else {
+                    idx = value.index(after: idx)
+                }
+            }
+            if ticks % 2 == 1 { value += "`" }
+            if !inCode && bold % 2 == 1 {
+                if value.hasSuffix("**") { value.removeLast(2) } else { value += "**" }
+            }
+        }
+        var string = (try? AttributedString(markdown: value,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        for run in string.runs where run.inlinePresentationIntent?.contains(.code) == true {
+            string[run.range].font = Font.system(.body, design: .monospaced)
+            string[run.range].foregroundColor = Color.primary.opacity(0.76)
+        }
+        return Text(string)
+    }
+
+    var body: some View {
+        content.font(.body).lineSpacing(8).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // Lightweight zero-dependency syntax highlighting using adaptive semantic colors.
+    private static let codeKeywords: Set<String> = [
+        "func", "let", "var", "struct", "class", "enum", "protocol", "extension", "return", "if", "else",
+        "guard", "for", "in", "while", "switch", "case", "break", "continue", "import", "private", "public",
+        "final", "static", "async", "await", "try", "catch", "throw", "throws", "nil", "true", "false", "self",
+        "const", "function", "export", "default", "from", "new", "typeof", "null", "undefined", "def", "None",
+        "True", "False", "lambda", "with", "as", "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE"
+    ]
+
+    private static let tokenRegex = try? NSRegularExpression(
+        pattern: #"(//[^\n]*|#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)"#,
+        options: []
+    )
+
+    private func highlightCode(_ code: String, language: String) -> Text {
+        guard !code.isEmpty, code.utf8.count <= 20_000, let regex = Self.tokenRegex else {
+            return Text(verbatim: code)
+        }
+        var attr = AttributedString(code)
+        let ns = code as NSString
+        let matches = regex.matches(in: code, options: [], range: NSRange(location: 0, length: ns.length))
+        for match in matches {
+            guard let swiftRange = Range(match.range, in: code),
+                  let start = AttributedString.Index(swiftRange.lowerBound, within: attr),
+                  let end = AttributedString.Index(swiftRange.upperBound, within: attr) else { continue }
+            let token = code[swiftRange]
+            if token.hasPrefix("//") || (token.hasPrefix("#") && language.lowercased() != "css") {
+                attr[start..<end].foregroundColor = .secondary
+            } else if token.hasPrefix("\"") || token.hasPrefix("'") {
+                attr[start..<end].foregroundColor = .teal
+            } else if let first = token.first, first.isNumber {
+                attr[start..<end].foregroundColor = .orange
+            } else if Self.codeKeywords.contains(String(token)) {
+                attr[start..<end].foregroundColor = .indigo
+            }
+        }
+        return Text(attr)
+    }
+
+    // A new chunk must not restart the blink. Tick only the unfinished text
+    // and keep the caret's width even during the off half of its cycle.
+    @ViewBuilder private func tail(_ text: Text, enabled: Bool = true) -> some View {
+        if partial && enabled && reduceMotion {
+            text + Text(verbatim: "▏").foregroundStyle(.secondary)
+        } else if partial && enabled {
+            TimelineView(.periodic(from: .now, by: 0.55)) { tick in
+                let visible = Int(tick.date.timeIntervalSinceReferenceDate / 0.55).isMultiple(of: 2)
+                text + Text(verbatim: "▏").foregroundStyle(visible ? .secondary : .clear)
+            }
+        } else { text }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch block {
+        case let .heading(n, text):
+            tail(rich(text)).font(n == 1 ? .title.bold() : n == 2 ? .title2.bold() : .title3.weight(.semibold))
+                .padding(.top, first ? 0 : 11).padding(.bottom, 5).accessibilityAddTraits(.isHeader)
+        case let .paragraph(text):
+            tail(rich(text))
+        case .rule:
+            Rectangle().fill(.primary.opacity(0.2)).frame(height: 1).padding(.vertical, 5)
+        case let .quote(text):
+            tail(rich(text)).foregroundStyle(.secondary).padding(.leading, 14)
+                .overlay(alignment: .leading) { Capsule().fill(.secondary.opacity(0.4)).frame(width: 3) }
+                .textSelection(.enabled)
+        case let .item(marker, depth, text):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(marker).foregroundStyle(.secondary).font(.body.weight(.medium))
+                    .frame(minWidth: marker == "•" ? 8 : 19, alignment: .trailing)
+                tail(rich(text))
+            }.padding(.leading, CGFloat(depth) * 17)
+        case let .code(language, code):
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(language.isEmpty ? "代码" : language).lineLimit(1)
+                    Spacer()
+                    RippleCopyButton(text: code)
+                }.font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 14)
+                Divider()
+                ScrollView(.horizontal) {
+                    tail(highlightCode(code, language: language)).font(.system(.callout, design: .monospaced))
+                        .lineSpacing(5).fixedSize().padding(14)
+                        .textSelection(.enabled)
+                }
+                .rippleScrollBounceBasedOnSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.7).allowsHitTesting(false))
+        case let .table(rows):
+            ScrollView(.horizontal) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    ForEach(rows.indices, id: \.self) { r in
+                        GridRow {
+                            ForEach(rows[r].indices, id: \.self) { c in
+                                tail(rich(rows[r][c]), enabled: r == rows.count - 1 && c == rows[r].count - 1).font(r == 0 ? .subheadline.bold() : .subheadline)
+                                    .padding(11).frame(maxWidth: 212, alignment: .leading)
+                            }
+                        }.background(.primary.opacity(r == 0 ? 0.10 : 0.035))
+                        if r + 1 < rows.count { Divider().gridCellUnsizedAxes(.horizontal) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(.primary.opacity(0.08), lineWidth: 0.7).allowsHitTesting(false))
+            }
+            .rippleScrollBounceBasedOnSize()
+        }
+    }
+}

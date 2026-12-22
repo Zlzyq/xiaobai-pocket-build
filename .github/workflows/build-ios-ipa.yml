@@ -1,0 +1,66 @@
+name: Build XiaoBaiPocket iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Build unsigned Release iphoneos app
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project XiaoBaiPocket.xcodeproj \
+            -scheme XiaoBaiPocket \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package and verify unsigned IPA for SideStore
+        run: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/XiaoBaiPocket.app"
+          test -x "$APP_PATH/XiaoBaiPocket"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_PATH/Info.plist")
+          echo "Packaged build version: $VERSION"
+          mkdir -p build/Payload
+          ditto "$APP_PATH" build/Payload/XiaoBaiPocket.app
+          cd build
+          zip -qry XiaoBaiPocket.ipa Payload
+          unzip -tq XiaoBaiPocket.ipa
+          unzip -p XiaoBaiPocket.ipa Payload/XiaoBaiPocket.app/Info.plist | plutil -lint -
+          unzip -Z1 XiaoBaiPocket.ipa | grep -Fx 'Payload/XiaoBaiPocket.app/XiaoBaiPocket'
+          ls -lh XiaoBaiPocket.ipa
+
+      - name: Upload XiaoBaiPocket.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XiaoBaiPocket-iOS-IPA
+          path: build/XiaoBaiPocket.ipa
+          retention-days: 30

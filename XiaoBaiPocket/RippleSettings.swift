@@ -1,0 +1,1147 @@
+import PhotosUI
+import ImageIO
+import SwiftUI
+import UserNotifications
+
+struct RippleSettings: View {
+    @ObservedObject var scene: RippleScene
+    var openTavern: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
+    @State private var locking = false
+    @State private var about = false
+    @State private var notificationsDenied = false
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("ripple.voice.release") private var releaseSends = true
+    @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
+    @AppStorage("ripple.progress.expand") private var expandProgress = true
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 32
+    @ScaledMetric(relativeTo: .body) private var badgeGlyph: CGFloat = 17
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        return (info?["CFBundleShortVersionString"] as? String ?? "") + " (" +
+            (info?["CFBundleVersion"] as? String ?? "") + ")"
+    }
+
+    private func choice(_ key: String) -> Binding<String> {
+        Binding(get: { scene.prefs[key] ?? "" }, set: { value in
+            if key == "rotation" { scene.send("rotation", value) }
+            else { scene.send("pick", key, value) }
+        })
+    }
+
+    private func flag(_ key: String) -> Binding<Bool> {
+        Binding(get: { scene.prefs[key] == "on" }, set: { value in
+            scene.send("check", key, value ? "on" : "off")
+        })
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                if let meta = scene.meta {
+                    VStack(spacing: 22) {
+                        if scene.local {
+                            Label(meta.subtitle.isEmpty ? "已连接，返回聊天后可修改服务" : "连接后可修改服务",
+                                  systemImage: "iphone").font(.footnote).foregroundStyle(.secondary)
+                            Button("更改连接地址") { dismiss(); scene.send("address") }
+                                .foregroundStyle(RippleInk.accent).frame(minHeight: 44)
+                        }
+                        if meta.enabledModes != nil || (!scene.local && meta.mode == "life") {
+                            connectionGroup(meta)
+                        }
+                        if !scene.local && meta.mode != "muse" {
+                            group(meta.desktop ? "当前对话" : "生活助手") { conversations(meta) }
+                        }
+                        group("外观与个性") { appearance }.disabled(scene.local)
+                        group("输入与交互") { replies(meta) }
+                        if meta.modes.contains("life") || meta.modes.contains("dsh") {
+                            group("通知") { notifications }.disabled(scene.local)
+                        }
+                        if !scene.local {
+                            group("隐私与数据") { privacy(meta) }
+                            if meta.desktop {
+                                group("探索") { tavernEntry }
+                            }
+                        }
+                        group("诊断与关于") { diagnosticsAndAbout }
+                        Text("Ripple " + version).font(.footnote).foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    }.padding(.horizontal, 16).padding(.vertical, 10)
+                }
+            }
+            .buttonStyle(.plain)
+            .rippleScrollEdge()
+            .background((scheme == .dark ? Color.black : Color(uiColor: .systemGroupedBackground)).ignoresSafeArea())
+            .navigationTitle("设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .accessibilityLabel("返回聊天")
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Menu {
+                        Button { about = true } label: { Label("关于 Ripple", systemImage: "info.circle") }
+                        if scene.prefs["logout"] == "on" {
+                            Button(role: .destructive) { locking = true } label: {
+                                Label("锁定并退出登录", systemImage: "lock")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                    }
+                    .accessibilityLabel("更多设置")
+                }
+            }
+            .alert("Ripple", isPresented: $about) {
+                Button("完成", role: .cancel) {}
+            } message: { Text("iOS 版 " + version) }
+            .confirmationDialog("锁定并退出登录？", isPresented: $locking, titleVisibility: .visible) {
+                Button("锁定并退出", role: .destructive) { scene.send("tap", "logout-btn") }
+            }
+        }
+        .overlay {
+            if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
+        }
+        .task(id: phase) {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            notificationsDenied = settings.authorizationStatus == .denied
+        }
+    }
+
+    private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                .padding(.leading, 12).accessibilityAddTraits(.isHeader)
+            content()
+        }
+    }
+
+    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 0) { content() }
+            .background(Color(uiColor: .secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+    }
+
+    private var separator: some View { Divider().padding(.leading, 63) }
+
+    private func iconColor(_ symbol: String) -> Color {
+        switch symbol {
+        case "circle.lefthalf.filled", "info.circle.fill", "speedometer": return .gray
+        case "desktopcomputer", "person.crop.square", "sparkles", "wand.and.stars": return .purple
+        case "iphone", "photo", "location", "books.vertical": return .cyan
+        case "hand.raised": return .indigo
+        case "chart.line.uptrend.xyaxis", "bell.fill": return .orange
+        case "link", "terminal": return .green
+        default: return .blue
+        }
+    }
+
+    private func item(_ name: String, _ symbol: String, _ value: String = "", arrow: Bool = true) -> some View {
+        HStack(spacing: 15) {
+            Image(systemName: symbol).font(.system(size: badgeGlyph, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: badgeSize, height: badgeSize)
+                .background(iconColor(symbol).gradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.28, style: .continuous))
+            Text(name).font(.body.weight(.medium)).layoutPriority(1)
+            Spacer(minLength: 0)
+            if !value.isEmpty {
+                Text(value).lineLimit(1).truncationMode(.middle).font(.subheadline).foregroundStyle(.secondary)
+            }
+            if arrow { Image(systemName: "chevron.right").font(.subheadline.weight(.semibold)).foregroundStyle(.tertiary) }
+        }.frame(minHeight: 56).padding(.leading, 16).padding(.trailing, arrow ? 16 : 0)
+            .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private func conversations(_ meta: RippleMeta) -> some View {
+        card {
+            if meta.desktop {
+                NavigationLink {
+                    RipplePreferenceList(scene: scene, presets: true)
+                } label: {
+                    item("默认预设", "person.crop.square", meta.following == true ? "跟随电脑" : meta.future ?? "")
+                }
+                separator
+            }
+            NavigationLink {
+                RipplePreferenceList(scene: scene, presets: false)
+            } label: {
+                item("模型与思考", "slider.horizontal.3", modelLabel(meta))
+            }
+            if !meta.desktop {
+                separator
+                Menu {
+                    Picker("热榜", selection: choice("trends")) {
+                        Text("精选 8 榜").tag("curated")
+                        Text("全部 21 榜").tag("all")
+                    }
+                } label: {
+                    item("热榜", "chart.line.uptrend.xyaxis", scene.prefs["trends"] == "all" ? "全部 21 榜" : "精选 8 榜")
+                }
+            }
+        }
+    }
+
+    private func modelLabel(_ meta: RippleMeta) -> String {
+        if !meta.desktop { return scene.prefs["model"] ?? "" }
+        return [meta.model, meta.level].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var appearance: some View {
+        card {
+            NavigationLink {
+                Form {
+                    Section("显示模式") {
+                        Picker("外观", selection: choice("mode")) {
+                            Text("浅色").tag("light")
+                            Text("深色").tag("dark")
+                            Text("跟随系统").tag("auto")
+                        }.pickerStyle(.segmented)
+                    }
+                    Section("主题色") {
+                        ForEach(["deepseek","mist","daiqing","dusk","turquoise","amber"], id: \.self) { key in
+                            Button { scene.send("pick", "accent", key) } label: {
+                                HStack {
+                                    Circle().fill(swatch(key)).frame(width: 17, height: 17)
+                                    Text(accentName(key))
+                                    Spacer()
+                                    if scene.prefs["accent"] == key {
+                                        Image(systemName: "checkmark").foregroundStyle(.tint)
+                                    }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }.navigationTitle("显示与主题")
+            } label: {
+                item("显示与主题", "circle.lefthalf.filled", appearanceName)
+            }
+            separator
+            NavigationLink {
+                RippleAlbum(scene: scene, rotation: choice("rotation"))
+            } label: { item("壁纸相册", "photo", scene.prefs["wallpaper"] ?? "") }
+            separator
+            NavigationLink {
+                RippleLaunchSettings(scene: scene, style: choice("launch"), skin: choice("skin"))
+            } label: {
+                item("开屏动画", "wand.and.stars", launchStyleName)
+            }
+        }
+    }
+
+    private var launchStyleName: String {
+        ["pistons":"潮汐", "voxels":"立体粒子", "matrix":"磁力点阵", "ribbon":"极光", "none":"关闭"][scene.prefs["launch"] ?? ""] ?? ""
+    }
+
+    private func replies(_ meta: RippleMeta) -> some View {
+        card {
+            Toggle(isOn: $releaseSends) {
+                item("语音松手发送", "waveform", arrow: false)
+            }.padding(.trailing, 16)
+                .onValueChange(of: releaseSends) { scene.send("voiceMode", $0 ? "send" : "draft") }
+            if !scene.local && meta.mode != "muse" {
+                separator
+                progressSettings
+            }
+        }
+    }
+
+    private var progressSettings: some View {
+        NavigationLink {
+            Form {
+                Section {
+                    Toggle("生成时展开步骤", isOn: $expandProgress)
+                } footer: {
+                    Text("轻点展开或收起思考与工具详情，展开后在小框内滑动阅读，不会自动收起。")
+                }
+            }.navigationTitle("思考与工具")
+        } label: {
+            item("思考与工具", "text.alignleft", expandProgress ? "自动展开" : "手动展开")
+        }
+    }
+
+    private var notifications: some View {
+        card {
+            Menu {
+                Picker("任务通知", selection: choice("notify")) {
+                    Text("仅后台").tag("background")
+                    Text("后台和跨对话").tag("all")
+                    Text("关闭").tag("off")
+                }
+            } label: {
+                item("提醒时机", "bell.fill", ["all":"后台和跨对话","off":"关闭"][scene.prefs["notify"] ?? ""] ?? "仅后台")
+            }
+            if scene.prefs["notify"] != "off" {
+                if notificationsDenied {
+                    Button("通知权限已关闭，前往系统设置") {
+                        if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }.font(.footnote).foregroundStyle(RippleInk.accent).frame(minHeight: 44)
+                } else {
+                    separator
+                    Toggle(isOn: $showNotificationTitle) {
+                        item("显示会话标题", "text.bubble", arrow: false)
+                    }.padding(.trailing, 16)
+                    Text("轻点完成通知可打开对应对话。网络或系统调度可能导致延迟。")
+                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.bottom, 12)
+                }
+            }
+        }
+    }
+
+    private var appearanceName: String {
+        let theme = ["light":"浅色","dark":"深色","auto":"跟随系统"][scene.prefs["mode"] ?? ""] ?? ""
+        return [theme, accentName(scene.prefs["accent"] ?? "")].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func accentName(_ key: String) -> String {
+        ["deepseek":"墨白","mist":"雾蓝","daiqing":"黛青","dusk":"暮紫","turquoise":"松石","amber":"琥珀"][key] ?? ""
+    }
+
+    private func swatch(_ key: String) -> Color {
+        switch key {
+        case "mist": return Color(red: 0.37, green: 0.53, blue: 0.92)
+        case "daiqing": return .cyan
+        case "dusk": return .purple
+        case "turquoise": return .teal
+        case "amber": return .orange
+        default: return .primary
+        }
+    }
+
+    @ViewBuilder private func privacy(_ meta: RippleMeta) -> some View {
+        card {
+            NavigationLink {
+                Form {
+                    Section {
+                        Toggle("保留文字草稿", isOn: flag("remember-drafts"))
+                        Toggle("缓存聊天记录和缩略图", isOn: flag("remember-recent"))
+                        Button("清除聊天缓存") { scene.send("clearHistoryCache") }
+                    } footer: {
+                        Text("本机最多缓存 300 MB 文字和 100 MB 缩略图。原图和文件点开时读取。清除缓存不会删除电脑记录或草稿。")
+                    }
+                    if meta.mode == "life" {
+                        Section {
+                            Toggle("新提问加入历史记忆", isOn: flag("remember-history"))
+                        }
+                    }
+                }.navigationTitle("数据控制")
+            } label: { item("数据控制", "hand.raised") }
+            if meta.mode == "life" {
+                separator
+                NavigationLink { RippleMemory(scene: scene) } label: { item("记忆与档案", "books.vertical") }
+                separator
+                NavigationLink {
+                    List {
+                        Text(scene.prefs["location"] ?? "未启用")
+                        Button("刷新定位") { scene.send("tap", "refresh-location-btn") }
+                        Button("清除位置", role: .destructive) { scene.send("tap", "clear-gps") }
+                    }.navigationTitle("位置")
+                } label: { item("位置", "location", scene.prefs["location"] ?? "") }
+            }
+        }
+    }
+
+    @ViewBuilder private func connectionGroup(_ meta: RippleMeta) -> some View {
+        group("模式与连接") {
+            card {
+                if meta.enabledModes != nil {
+                    modeToggle("dsh", "连接电脑", "terminal", meta,
+                               meta.desktop ? (meta.ready ? "已连接" : "等待连接") : "")
+                    separator
+                    modeToggle("life", "生活助手", "iphone", meta)
+                    separator
+                    modeToggle("muse", "Muse", "desktopcomputer", meta)
+                }
+                if !scene.local && meta.mode == "life" {
+                    if meta.enabledModes != nil { separator }
+                    serviceStatus
+                }
+            }
+            .disabled(scene.local)
+            if meta.enabledModes != nil {
+                Text("关闭后将隐藏入口并停用电脑上的对应服务，所有设备同步生效。聊天记录保留，至少开启一种模式。")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 12)
+            }
+        }
+    }
+
+    private var diagnosticsAndAbout: some View {
+        card {
+            if !scene.local {
+                NavigationLink {
+                    List {
+                        if !scene.launchTiming.isEmpty {
+                            Section("本次连接") {
+                                Text(scene.launchTiming).monospacedDigit().lineSpacing(4)
+                                if scene.meta?.modes.contains("dsh") == true, let desktop = scene.prefs["desktopConnection"], !desktop.isEmpty {
+                                    Text(desktop).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        Section("首字耗时") {
+                            Text(scene.prefs["latency"] ?? "发送后查看")
+                            if let distribution = scene.prefs["distribution"], !distribution.isEmpty {
+                                Text(distribution).font(.footnote)
+                            }
+                        }
+                        if let timing = scene.prefs["speech"], !timing.isEmpty {
+                            Section("上次语音") { Text(timing) }
+                        }
+                        Section("流畅度") {
+                            if !scene.input.field.keyboardTiming.isEmpty {
+                                Text(scene.input.field.keyboardTiming).font(.footnote).monospacedDigit()
+                            }
+                            Text(scene.prefs["measurement"] ?? "")
+                            Text(scene.prefs["frames"] ?? "").font(.footnote).foregroundStyle(.secondary)
+                            Button("返回聊天并测量 12 秒") {
+                                dismiss()
+                                scene.send("tap", "measure-frames")
+                            }
+                        }
+                    }.navigationTitle("响应与流畅度")
+                } label: { item("响应与流畅度", "speedometer") }
+                separator
+            }
+            Button { about = true } label: {
+                item("关于 Ripple", "info.circle.fill", version, arrow: false)
+            }
+            .buttonStyle(RipplePress())
+        }
+    }
+
+    private func modeToggle(_ key: String, _ title: String, _ icon: String, _ meta: RippleMeta,
+                            _ status: String = "") -> some View {
+        Toggle(isOn: Binding(get: { meta.modes.contains(key) }, set: { enabled in
+            scene.send("modeEnabled", key, enabled ? "on" : "off")
+        })) {
+            item(title, icon, status, arrow: false)
+        }
+        .padding(.trailing, 16)
+        .disabled(meta.modes.count == 1 && meta.modes.contains(key))
+        .accessibilityIdentifier("ripple.settings.mode." + key)
+    }
+
+    private var serviceStatus: some View {
+        NavigationLink {
+            List {
+                ForEach(scene.services) { service in
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(service.title)
+                            Spacer()
+                            Text(service.note ?? "").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Text(service.detail ?? "").font(.footnote).foregroundStyle(.secondary)
+                    }.padding(.vertical, 4)
+                }
+                Button("重新检测") { scene.send("tap", "reconnect-mcp-btn") }
+            }.navigationTitle("服务状态")
+        } label: { item("服务状态", "link", scene.prefs["services"] ?? "") }
+    }
+
+    private var tavernEntry: some View {
+        card {
+            Button {
+                if let openTavern { openTavern() }
+                dismiss()
+            } label: {
+                item("酒馆 · 人物卡", "sparkles", "角色空间")
+            }
+            .buttonStyle(RipplePress())
+            .accessibilityIdentifier("ripple.settings.tavern")
+        }
+    }
+}
+
+private struct RipplePreferenceList: View {
+    @ObservedObject var scene: RippleScene
+    let presets: Bool
+    var body: some View {
+        RipplePicker(scene: scene, preset: presets, fromSettings: true)
+            .navigationTitle(presets ? "Agent 预设" : "模型与思考")
+    }
+}
+
+private struct RippleLaunchPreview: UIViewRepresentable {
+    let style: String
+    let skin: String
+    let custom: String
+    func makeUIView(context: Context) -> LaunchAnimationView {
+        let view = LaunchAnimationView(frame: .zero)
+        view.start()
+        return view
+    }
+    func updateUIView(_ view: LaunchAnimationView, context: Context) {
+        view.styleId = style
+        view.skinId = skin
+        view.customHex = custom
+    }
+    static func dismantleUIView(_ view: LaunchAnimationView, coordinator: ()) { view.stop() }
+}
+
+private struct RippleLaunchSettings: View {
+    @ObservedObject var scene: RippleScene
+    @Binding var style: String
+    @Binding var skin: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
+
+    private var preview: some View {
+        RippleLaunchPreview(style: style, skin: skin, custom: scene.prefs["custom"] ?? "#4D6BFE")
+            .onTapGesture { expanded.toggle() }
+    }
+    var body: some View {
+        Form {
+            if style != "none" && !reduceMotion {
+                preview.frame(height: 210).listRowInsets(EdgeInsets())
+                    .fullScreenCover(isPresented: $expanded) { preview.ignoresSafeArea() }
+            }
+            Picker("效果", selection: $style) {
+                Text("潮汐").tag("pistons")
+                Text("立体粒子").tag("voxels")
+                Text("磁力点阵").tag("matrix")
+                Text("极光").tag("ribbon")
+                Text("关闭").tag("none")
+            }.pickerStyle(.inline)
+            if style != "none" {
+                Picker("配色", selection: $skin) {
+                    Text("冰蓝").tag("ice")
+                    Text("黑白").tag("mono")
+                    Text("绯樱").tag("sakura")
+                    Text("翠海").tag("emerald")
+                    Text("黑金").tag("amber")
+                    Text("紫霓").tag("violet")
+                    if skin == "custom" { Text("自定义").tag("custom") }
+                }
+                ColorPicker("自定义", selection: Binding(get: {
+                    let rgb = Int(String((scene.prefs["custom"] ?? "#4D6BFE").dropFirst()), radix: 16) ?? 0
+                    return Color(red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+                }, set: { color in
+                    let srgb = CGColorSpace(name: CGColorSpace.sRGB)
+                    let converted = srgb.flatMap { UIColor(color).cgColor.converted(to: $0, intent: .defaultIntent, options: nil) }
+                    if let c = converted?.components, c.count >= 3 {
+                        let r = Int((max(0, min(1, c[0])) * 255).rounded())
+                        let g = Int((max(0, min(1, c[1])) * 255).rounded())
+                        let b = Int((max(0, min(1, c[2])) * 255).rounded())
+                        scene.send("custom", String(format: "#%02X%02X%02X", r, g, b))
+                    } else {
+                        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+                        if UIColor(color).getRed(&r, green: &g, blue: &b, alpha: nil) {
+                            scene.send("custom", String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded())))
+                        }
+                    }
+                }), supportsOpacity: false)
+            }
+        }.navigationTitle("开屏动画")
+    }
+}
+
+private struct RippleMemory: View {
+    @ObservedObject var scene: RippleScene
+    @State private var category = "用户偏好"
+    @State private var note = ""
+    @State private var draft = ""
+    @State private var editing = false
+    @State private var remove: RippleOption?
+
+    var body: some View {
+        List {
+            Section("个人档案") {
+                if let summary = scene.profile.last { Text(summary).font(.footnote) }
+                Button("编辑核心档案") {
+                    draft = scene.profile.first ?? ""
+                    editing = true
+                }.disabled(scene.profile.isEmpty)
+            }
+            Section("添加记忆") {
+                TextField("分类", text: $category)
+                TextField("想让 Ripple 记住的事", text: $note, axis: .vertical)
+                Button("添加") { scene.send("note", category, note) }
+                    .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            ForEach(scene.memory) { item in
+                Section {
+                    Text(item.detail ?? "").textSelection(.enabled)
+                    Button("删除这组记忆", role: .destructive) { remove = item }
+                } header: { Text(item.title) }
+            }
+        }
+        .onValueChange(of: scene.meta?.toast) { if $0 == "已记住" { note = "" } }
+        .navigationTitle("记忆与档案")
+        .onAppear { scene.send("page", "memory") }
+        .onDisappear { scene.send("page") }
+        .alert("删除这组记忆？", isPresented: Binding(get: {remove != nil}, set: { if !$0 { remove = nil } }), presenting: remove) { item in
+            Button("删除", role: .destructive) { if let key = item.remove { scene.send("select", key) } }
+            Button("取消", role: .cancel) {}
+        } message: { Text($0.title) }
+        .sheet(isPresented: $editing) {
+            NavigationStack {
+                TextEditor(text: $draft).padding().navigationTitle("核心档案")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("保存") { scene.send("profile", draft); editing = false }
+                                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+            }
+        }
+    }
+}
+
+private struct RippleCropItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
+struct RippleAlbum: View {
+    @ObservedObject var scene: RippleScene
+    @Binding var rotation: String
+    @ScaledMetric(relativeTo: .body) private var checkBadgeSize: CGFloat = 22
+    @ScaledMetric(relativeTo: .body) private var activeBadgeSize: CGFloat = 19
+    @State private var selection: [PhotosPickerItem] = []
+    @State private var importing = false
+    @State private var importProgress = ""
+    @State private var failed = false
+    @State private var selecting = false
+    @State private var chosen = Set<String>()
+    @State private var confirmingBatch = false
+    @State private var singleRemove: RippleOption?
+    @State private var cropItem: RippleCropItem?
+    @State private var opacity: Double = 35
+
+    private let columns = [
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8),
+        GridItem(.flexible(), spacing: 8)
+    ]
+
+    private var current: RippleOption? { scene.album.first(where: { $0.selected == true }) }
+    private var validChosen: Set<String> { chosen.intersection(Set(scene.album.map(\.id))) }
+
+    nonisolated private static func decodeImage(_ data: Data, maxPixel: Int) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+
+    nonisolated private static func jpeg(_ data: Data) -> Data? {
+        decodeImage(data, maxPixel: 1440)?.jpegData(compressionQuality: 0.9)
+    }
+
+    private func deleteSelected() {
+        let ids = Array(validChosen)
+        guard !ids.isEmpty else { return }
+        chosen.removeAll()
+        selecting = false
+        if scene.meta?.albumBatch == true,
+           let encoded = try? JSONEncoder().encode(ids) {
+            scene.send("removePhotos", "", String(decoding: encoded, as: UTF8.self))
+            return
+        }
+        // Fallback for older live servers without atomic removePhotos support.
+        Task { @MainActor in
+            for id in ids {
+                scene.send("album", id)
+                scene.send("removePhoto", id)
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                if !scene.album.isEmpty {
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(scene.album) { photo in
+                            tile(photo)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                } else {
+                    RippleEmptyState(
+                        "还没有壁纸",
+                        systemImage: "photo.on.rectangle.angled",
+                        description: "添加 1 张可自由框选位置，多选可批量导入。"
+                    )
+                    .listRowSeparator(.hidden)
+                }
+                PhotosPicker(selection: $selection, maxSelectionCount: 20, matching: .images) {
+                    Label(importing ? (importProgress.isEmpty ? "正在处理…" : importProgress) : "添加壁纸", systemImage: "photo.badge.plus")
+                }
+                .disabled(importing || selecting)
+            } footer: {
+                Text(selecting
+                     ? "轻点勾选要移除的壁纸，可一次批量删除。"
+                     : "选 1 张时可拖动、缩放框选壁纸位置；多选将批量导入。壁纸仅保存在此设备。")
+            }
+            if !selecting && scene.album.count > 1 {
+                Section("轮换") {
+                    Picker("切换间隔", selection: $rotation) {
+                        Text("随机 5 至 30 分钟").tag("random")
+                        Text("5 分钟").tag("5")
+                        Text("15 分钟").tag("15")
+                        Text("每小时").tag("60")
+                        Text("手动").tag("manual")
+                    }
+                    Button("切换到下一张") { scene.send("tap", "wallpaper-next") }
+                }
+            }
+            if !selecting, let photo = current {
+                Section("当前壁纸 · 不透明度 \(Int(opacity))%") {
+                    Slider(value: $opacity, in: 8...85, step: 1) { editing in
+                        if !editing { scene.send("opacity", String(Int(opacity))) }
+                    }
+                    if scene.meta?.albumCrop == true {
+                        Button("重新框选位置") {
+                            importProgress = "正在读取原图…"
+                            scene.send("fullPhoto", photo.id)
+                        }
+                    }
+                    Button("使用纯色背景") { scene.send("tap", "wallpaper-clear-btn") }
+                    Button("移除当前壁纸", role: .destructive) { singleRemove = photo }
+                }
+            }
+        }
+        .rippleScrollEdge()
+        .navigationTitle(selecting ? (validChosen.isEmpty ? "选择壁纸" : "已选 \(validChosen.count) 张") : "壁纸相册")
+        .toolbar {
+            if !scene.album.isEmpty {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(selecting ? "完成" : "选择") {
+                        selecting.toggle()
+                        if !selecting { chosen.removeAll() }
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if selecting {
+                RippleGlassGroup(spacing: 12) {
+                    HStack {
+                        let allSelected = validChosen.count == scene.album.count && !scene.album.isEmpty
+                        Button(allSelected ? "取消全选" : "全选") {
+                            chosen = allSelected ? [] : Set(scene.album.map(\.id))
+                        }
+                        .frame(minHeight: 44)
+                        Spacer()
+                        Button(role: .destructive) {
+                            confirmingBatch = true
+                        } label: {
+                            Label(validChosen.isEmpty ? "删除" : "删除 (\(validChosen.count))", systemImage: "trash")
+                        }
+                        .disabled(validChosen.isEmpty)
+                        .frame(minHeight: 44)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 6)
+                    .rippleGlassCapsule(interactive: true)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+            }
+        }
+        .onAppear { opacity = Double(scene.prefs["opacity"] ?? "35") ?? 35 }
+        .onValueChange(of: scene.cropPhoto?.id) { _ in
+            guard let ready = scene.cropPhoto else { return }
+            importProgress = ""
+            cropItem = RippleCropItem(image: ready.image)
+            scene.clearCropPhoto()
+        }
+        .onValueChange(of: scene.album.map(\.id)) { ids in
+            chosen.formIntersection(Set(ids))
+            if ids.isEmpty { selecting = false }
+        }
+        .alert("移除这张壁纸？", isPresented: Binding(get: { singleRemove != nil }, set: { if !$0 { singleRemove = nil } }), presenting: singleRemove) { photo in
+            Button("移除", role: .destructive) { scene.send("removePhoto", photo.id) }
+            Button("取消", role: .cancel) {}
+        }
+        .alert("批量移除这 \(validChosen.count) 张壁纸？", isPresented: $confirmingBatch) {
+            Button("删除", role: .destructive, action: deleteSelected)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅从此设备的壁纸相册移除，不会删除系统相册中的原图。")
+        }
+        .alert("部分图片未能添加", isPresented: $failed) { Button("知道了") {} }
+        .fullScreenCover(item: $cropItem) { item in
+            RippleWallpaperCropper(image: item.image, previewOpacity: opacity) { cropped in
+                cropItem = nil
+                guard let cropped else { return }
+                let owner = scene.generation
+                importing = true
+                importProgress = "正在保存壁纸…"
+                Task {
+                    if !(await scene.asset("wallpaper", data: cropped, owner: owner)) {
+                        failed = true
+                    }
+                    importing = false
+                    importProgress = ""
+                }
+            }
+        }
+        .onValueChange(of: selection) { items in
+            guard !items.isEmpty else { return }
+            importing = true
+            let owner = scene.generation
+            if items.count == 1, let single = items.first {
+                importProgress = "正在打开裁剪…"
+                Task {
+                    defer { selection = []; importing = false; importProgress = "" }
+                    guard let data = try? await single.loadTransferable(type: Data.self),
+                          let decoded = await Task.detached(priority: .userInitiated, operation: {
+                              Self.decodeImage(data, maxPixel: 2400)
+                          }).value else {
+                        failed = true
+                        return
+                    }
+                    cropItem = RippleCropItem(image: decoded)
+                }
+                return
+            }
+            Task {
+                for (index, item) in items.enumerated() {
+                    importProgress = "正在添加 \(index + 1) / \(items.count)…"
+                    guard let data = try? await item.loadTransferable(type: Data.self),
+                          let jpeg = await Task.detached(priority: .userInitiated, operation: { Self.jpeg(data) }).value,
+                          await scene.asset("wallpaper", data: jpeg, owner: owner) else {
+                        failed = true
+                        continue
+                    }
+                }
+                selection = []
+                importing = false
+                importProgress = ""
+            }
+        }
+    }
+
+    private func tile(_ photo: RippleOption) -> some View {
+        let isPicked = validChosen.contains(photo.id)
+        let isActive = photo.selected == true
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            if selecting {
+                RippleHaptic.selection()
+                if !chosen.insert(photo.id).inserted { chosen.remove(photo.id) }
+            } else {
+                RippleHaptic.selection()
+                scene.send("album", photo.id)
+            }
+        } label: {
+            Color.clear
+                .aspectRatio(3.0 / 4.0, contentMode: .fit)
+                .overlay {
+                    if let image = scene.thumbs[photo.id] {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        ProgressView().onAppear { scene.send("thumbnail", photo.id) }
+                    }
+                }
+                .clipShape(shape)
+                .overlay {
+                    if selecting && isPicked {
+                        shape.fill(Color.accentColor.opacity(0.20))
+                    }
+                }
+                .overlay {
+                    if (selecting && isPicked) || (!selecting && isActive) {
+                        shape.strokeBorder(Color.accentColor, lineWidth: 2.5)
+                    } else {
+                        shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.7)
+                    }
+                }
+                .overlay(alignment: .topTrailing) {
+                    if selecting {
+                        Image(systemName: isPicked ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: checkBadgeSize, weight: .semibold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(isPicked ? Color.white : Color.white.opacity(0.9),
+                                             isPicked ? Color.accentColor : Color.black.opacity(0.32))
+                            .rippleSymbolBounce(value: isPicked)
+                            .padding(6)
+                    } else if isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: activeBadgeSize, weight: .semibold))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(Color.white, Color.accentColor)
+                            .rippleSymbolBounce(value: isActive)
+                            .padding(6)
+                    }
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(RipplePress())
+        .accessibilityLabel(photo.title + (selecting ? (isPicked ? "，已选中" : "，未选中") : (isActive ? "，当前壁纸" : "")))
+        .contextMenu {
+            if !selecting {
+                Button { scene.send("album", photo.id) } label: {
+                    Label("设为当前壁纸", systemImage: "checkmark.circle")
+                }
+                if scene.meta?.albumCrop == true {
+                    Button {
+                        importProgress = "正在读取原图…"
+                        scene.send("fullPhoto", photo.id)
+                    } label: {
+                        Label("重新框选位置", systemImage: "crop")
+                    }
+                }
+                Button(role: .destructive) { singleRemove = photo } label: {
+                    Label("移除这张壁纸", systemImage: "trash")
+                }
+            }
+        }
+    }
+}
+
+// Interactive phone-aspect wallpaper cropper modeled after iOS Lock Screen framing.
+// Export math matches displayed aspect-fill geometry 1:1 with edge clamping.
+struct RippleWallpaperCropper: View {
+    let image: UIImage
+    let previewOpacity: Double
+    let onFinish: (Data?) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var zoom: CGFloat = 1
+    @State private var livePinch: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var dragBase: CGSize = .zero
+    @State private var showScrim = true
+    @State private var exporting = false
+
+    private func frameSize(in container: CGSize) -> CGSize {
+        let safeW = max(160, container.width - 48)
+        let safeH = max(220, container.height - 200)
+        // Follow the current screen aspect clamped to phone-friendly bounds (works on iPad too).
+        let targetAspect = min(0.68, max(0.45, container.width / max(1, container.height)))
+        let width = min(safeW, safeH * targetAspect)
+        let height = width / targetAspect
+        return CGSize(width: width, height: height)
+    }
+
+    private func baseImageSize(in frame: CGSize) -> CGSize {
+        let iw = max(1, image.size.width)
+        let ih = max(1, image.size.height)
+        let imgAspect = iw / ih
+        let frameAspect = frame.width / max(1, frame.height)
+        if imgAspect > frameAspect {
+            return CGSize(width: frame.height * imgAspect, height: frame.height)
+        }
+        return CGSize(width: frame.width, height: frame.width / imgAspect)
+    }
+
+    private func clamped(_ raw: CGSize, zoom scale: CGFloat, frame: CGSize) -> CGSize {
+        let base = baseImageSize(in: frame)
+        let maxX = max(0, (base.width * scale - frame.width) / 2)
+        let maxY = max(0, (base.height * scale - frame.height) / 2)
+        return CGSize(
+            width: min(maxX, max(-maxX, raw.width)),
+            height: min(maxY, max(-maxY, raw.height))
+        )
+    }
+
+    private func export(frame: CGSize) {
+        guard !exporting else { return }
+        exporting = true
+        let activeZoom = min(4, max(1, zoom))
+        let safeOffset = clamped(offset, zoom: activeZoom, frame: frame)
+        let base = baseImageSize(in: frame)
+        let dispW = base.width * activeZoom
+        let dispH = base.height * activeZoom
+        let source = image
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Data? in
+                guard let cg = source.cgImage else { return nil }
+                let cgW = CGFloat(cg.width)
+                let cgH = CGFloat(cg.height)
+                let scaleToPx = cgW / max(1, dispW)
+                let cropX = ((dispW - frame.width) / 2 - safeOffset.width) * scaleToPx
+                let cropY = ((dispH - frame.height) / 2 - safeOffset.height) * scaleToPx
+                let cropW = frame.width * scaleToPx
+                let cropH = frame.height * scaleToPx
+                var rect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).integral
+                rect = rect.intersection(CGRect(x: 0, y: 0, width: cgW, height: cgH))
+                guard !rect.isEmpty, let cropped = cg.cropping(to: rect) else { return nil }
+                let longest = max(cropped.width, cropped.height)
+                let down = min(1.0, 1440.0 / CGFloat(max(1, longest)))
+                let outSize = CGSize(
+                    width: max(1, (CGFloat(cropped.width) * down).rounded()),
+                    height: max(1, (CGFloat(cropped.height) * down).rounded())
+                )
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                format.opaque = true
+                return UIGraphicsImageRenderer(size: outSize, format: format).jpegData(withCompressionQuality: 0.90) { _ in
+                    UIImage(cgImage: cropped).draw(in: CGRect(origin: .zero, size: outSize))
+                }
+            }.value
+            exporting = false
+            onFinish(result)
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let frame = frameSize(in: geo.size)
+            let base = baseImageSize(in: frame)
+            let currentZoom = min(4, max(1, zoom * livePinch))
+            let previewOffset = clamped(offset, zoom: currentZoom, frame: frame)
+
+            ZStack {
+                Color.black.ignoresSafeArea()
+                Image(uiImage: image)
+                    .resizable()
+                    .frame(width: base.width, height: base.height)
+                    .scaleEffect(currentZoom)
+                    .offset(previewOffset)
+                    .allowsHitTesting(false)
+                // Dim everything outside the phone-aspect crop frame.
+                Path { p in
+                    p.addRect(CGRect(origin: .zero, size: geo.size))
+                    let origin = CGPoint(x: (geo.size.width - frame.width) / 2,
+                                         y: (geo.size.height - frame.height) / 2)
+                    p.addRoundedRect(in: CGRect(origin: origin, size: frame),
+                                     cornerSize: CGSize(width: 28, height: 28))
+                }
+                .fill(Color.black.opacity(0.64), style: FillStyle(eoFill: true))
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
+                RoundedRectangle(cornerRadius: 28, style: .continuous)
+                    .fill(showScrim ? Color.black.opacity(max(0.08, 1 - previewOpacity / 100) * 0.65) : .clear)
+                    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.72), lineWidth: 1.2))
+                    .frame(width: frame.width, height: frame.height)
+                    .allowsHitTesting(false)
+
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ripplePinch(
+                        updating: { value in livePinch = value },
+                        ended: { value in
+                            let next = min(4, max(1, zoom * value))
+                            zoom = next
+                            livePinch = 1
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                offset = clamped(offset, zoom: next, frame: frame)
+                                dragBase = offset
+                            }
+                        }
+                    )
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { value in
+                                let raw = CGSize(width: dragBase.width + value.translation.width,
+                                                 height: dragBase.height + value.translation.height)
+                                offset = clamped(raw, zoom: zoom, frame: frame)
+                            }
+                            .onEnded { _ in
+                                dragBase = clamped(offset, zoom: zoom, frame: frame)
+                                offset = dragBase
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85)) {
+                            if zoom > 1.05 {
+                                zoom = 1
+                                offset = .zero
+                                dragBase = .zero
+                            } else {
+                                zoom = 2
+                            }
+                        }
+                    }
+                    .accessibilityElement()
+                    .accessibilityLabel("壁纸裁剪区域，缩放 \(Int((zoom * 100).rounded()))%")
+                    .accessibilityHint("上下轻扫可缩放壁纸，或双指缩放并拖动调整位置")
+                    .accessibilityAdjustableAction { direction in
+                        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.86)) {
+                            switch direction {
+                            case .increment:
+                                zoom = min(4, zoom + 0.25)
+                            case .decrement:
+                                zoom = max(1, zoom - 0.25)
+                            @unknown default:
+                                break
+                            }
+                            offset = clamped(offset, zoom: zoom, frame: frame)
+                            dragBase = offset
+                        }
+                    }
+
+                VStack {
+                    HStack {
+                        Button("取消") { onFinish(nil) }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                        Spacer()
+                        Text("框选壁纸位置")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            export(frame: frame)
+                        } label: {
+                            if exporting {
+                                ProgressView().tint(.white)
+                            } else {
+                                Text("设为壁纸").fontWeight(.semibold)
+                            }
+                        }
+                        .disabled(exporting)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    Spacer()
+                    VStack(spacing: 10) {
+                        Text("拖动移动位置 · 双指缩放大小 · 双击还原")
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.84))
+                        HStack(spacing: 16) {
+                            Button {
+                                showScrim.toggle()
+                                RippleHaptic.selection()
+                            } label: {
+                                Label(showScrim ? "隐藏压暗预览" : "预览压暗效果", systemImage: showScrim ? "eye.slash" : "eye")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .background(.white.opacity(0.16), in: Capsule())
+                            }
+                            Button {
+                                RippleHaptic.light()
+                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
+                                    zoom = 1
+                                    offset = .zero
+                                    dragBase = .zero
+                                }
+                            } label: {
+                                Label("重置", systemImage: "arrow.counterclockwise")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .background(.white.opacity(0.16), in: Capsule())
+                            }
+                        }
+                        .foregroundStyle(.white)
+                    }
+                    .padding(.bottom, 18)
+                }
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .buttonStyle(RipplePress())
+    }
+}
