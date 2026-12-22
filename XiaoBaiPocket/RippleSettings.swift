@@ -799,10 +799,15 @@ struct RippleAlbum: View {
                 importProgress = "正在打开裁剪…"
                 Task {
                     defer { selection = []; importing = false; importProgress = "" }
-                    guard let data = try? await single.loadTransferable(type: Data.self),
-                          let decoded = await Task.detached(priority: .userInitiated, operation: {
-                              Self.decodeImage(data, maxPixel: 2400)
-                          }).value else {
+                    let data: Data? = try? await single.loadTransferable(type: Data.self)
+                    guard let data else {
+                        failed = true
+                        return
+                    }
+                    let decoded: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                        Self.decodeImage(data, maxPixel: 2400)
+                    }.value
+                    guard let decoded else {
                         failed = true
                         return
                     }
@@ -813,9 +818,20 @@ struct RippleAlbum: View {
             Task {
                 for (index, item) in items.enumerated() {
                     importProgress = "正在添加 \(index + 1) / \(items.count)…"
-                    guard let data = try? await item.loadTransferable(type: Data.self),
-                          let jpeg = await Task.detached(priority: .userInitiated, operation: { Self.jpeg(data) }).value,
-                          await scene.asset("wallpaper", data: jpeg, owner: owner) else {
+                    let data: Data? = try? await item.loadTransferable(type: Data.self)
+                    guard let data else {
+                        failed = true
+                        continue
+                    }
+                    let jpeg: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
+                        Self.jpeg(data)
+                    }.value
+                    guard let jpeg else {
+                        failed = true
+                        continue
+                    }
+                    let saved: Bool = await scene.asset("wallpaper", data: jpeg, owner: owner)
+                    if !saved {
                         failed = true
                         continue
                     }
