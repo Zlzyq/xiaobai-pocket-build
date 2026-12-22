@@ -32,10 +32,16 @@ jobs:
       - name: Install XcodeGen and generate Xcode project
         run: |
           set -euo pipefail
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen generate
+          else
+            XG_DIR="$RUNNER_TEMP/xcodegen-dist"
+            mkdir -p "$XG_DIR"
+            curl -fsSL -o "$XG_DIR/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
+            unzip -oq "$XG_DIR/xcodegen.zip" -d "$XG_DIR"
+            file "$XG_DIR/xcodegen/bin/xcodegen"
+            "$XG_DIR/xcodegen/bin/xcodegen" generate
           fi
-          xcodegen generate
 
       - name: Build unsigned Release iphoneos app
         run: |
