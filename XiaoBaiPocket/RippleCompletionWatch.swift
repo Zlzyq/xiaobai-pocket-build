@@ -14,7 +14,7 @@ import WebKit
         stop()
         guard !items.isEmpty,
               let endpoint = URL(string: "/api/ripple/completions", relativeTo: url)?.absoluteURL,
-              RippleOrigin.matches(endpoint, url) else { return }
+              url.scheme?.lowercased() == "https", RippleOrigin.matches(endpoint, url) else { return }
         var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

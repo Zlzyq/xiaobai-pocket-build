@@ -42,6 +42,7 @@ struct RippleMeta: Decodable {
     var sessionPinned: Bool?
     var serverOrigin: String?
     var accountKey: String?
+    var recoveryScope: String?
     // Older servers omit enabledModes and continue to offer all three modes.
     static let allModes = ["dsh", "life", "muse"]
     static let displayKey = "RippleCachedAppearance"
@@ -390,14 +391,22 @@ struct RippleCropPayload: Identifiable {
         return await transfer(["token":source, "generation":owner, "action":"asset",
                               "value":value, "extra":encoded])
     }
+    func confirmed(_ action: String, value: String, extra: String = "") async -> Bool {
+        guard !token.isEmpty, let transfer else { return false }
+        let source = token, owner = generation
+        let saved = await transfer(["token":source, "generation":owner, "action":action, "value":value, "extra":extra])
+        return saved && source == token && generation == owner && !Task.isCancelled
+    }
     private(set) var focus: String?
     @Published private(set) var revision = 0
     var output: (([String: Any]) -> Void)?
     var onCallEvent: ((RippleCallBridgeEvent) -> Void)?
 
-    func send(_ action: String, _ value: String = "", _ extra: String = "") {
+    func send(_ action: String, _ value: String = "", _ extra: String = "", requestID: String = "") {
         guard !token.isEmpty else { return }
-        output?(["token":token, "generation":generation, "action":action, "value":value, "extra":extra])
+        var packet: [String: Any] = ["token":token, "generation":generation, "action":action, "value":value, "extra":extra]
+        if !requestID.isEmpty { packet["requestID"] = requestID }
+        output?(packet)
     }
 
     func closePhoto() {

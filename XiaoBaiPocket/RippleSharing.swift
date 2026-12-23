@@ -58,7 +58,7 @@ private final class DocumentPreview: QLPreviewController {
 extension WebViewController {
     func shareLocalFile(_ url: URL, filename: String, deviceToken: String?,
                         load: RippleDocumentLoad? = nil, ticket: String? = nil) {
-        guard RippleOrigin.matches(url, webView.url) else {
+        guard url.scheme?.lowercased() == "https", RippleOrigin.matches(url, webView.url) else {
             if let ticket { load?.finish(ticket, error: "连接已切换，点按重试") }
             return
         }

@@ -59,6 +59,8 @@ final class WebViewController: UIViewController {
     private let completionWatch = RippleCompletionWatch()
     private var backgroundSince: Date?
     private var needsWebReload = false
+    // Process recovery lives only in memory. Never put a private draft in UserDefaults.
+    private var interruptedChat: (url: URL, account: String, scope: String, mode: String, id: String, text: String)?
     private var terminateTimestamps: [TimeInterval] = []
     private var editingExistingURL = false
     private static let allowedExternalSchemes: Set<String> = [
@@ -146,15 +148,22 @@ final class WebViewController: UIViewController {
         ripple.transfer = { [weak self] packet in
             guard let self, let url = self.webView.url,
                   RippleOrigin.matches(url, self.resolvedServerURL()) else { return false }
-            return await withCheckedContinuation { continuation in
+            guard !Task.isCancelled else { return false }
+            // AsyncStream finishes once, including when cancellation races the JS callback.
+            let stream = AsyncStream<Bool>(bufferingPolicy: .bufferingOldest(1)) { reply in
+                let timeout = Task { @MainActor in
+                    do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+                    reply.finish()
+                }
+                reply.onTermination = { _ in timeout.cancel() }
                 self.webView.callAsyncJavaScript("return await window.__rippleSceneAction?.(packet)",
                     arguments: ["packet":packet], in: nil, in: .page) { result in
-                    switch result {
-                    case .success(let value): continuation.resume(returning: value as? Bool == true)
-                    case .failure: continuation.resume(returning: false)
-                    }
+                    if case let .success(value) = result { reply.yield(value as? Bool == true) }
+                    reply.finish()
                 }
             }
+            for await ok in stream { return ok && !Task.isCancelled }
+            return false
         }
         ripple.input.field.output = { [weak self] packet in
             guard let self else { return }
@@ -753,7 +762,7 @@ final class WebViewController: UIViewController {
            !saved.isEmpty,
            let url = URL(string: saved),
            let scheme = url.scheme?.lowercased(),
-           scheme == "https" || scheme == "http" {
+           scheme == "https", RippleOrigin.matches(url, url) {
             return url
         }
         if let bundled = Bundle.main.object(forInfoDictionaryKey: "PocketAppURL") as? String {
@@ -762,7 +771,7 @@ final class WebViewController: UIViewController {
                !trimmed.contains("$("),
                let url = URL(string: trimmed),
                let scheme = url.scheme?.lowercased(),
-               scheme == "https" || scheme == "http" {
+               scheme == "https", RippleOrigin.matches(url, url) {
                 return url
             }
         }
@@ -874,6 +883,13 @@ final class WebViewController: UIViewController {
             }
             return
         }
+        if let saved = interruptedChat, let meta = ripple.meta {
+            interruptedChat = nil
+            if saved.url == resolvedServerURL(), saved.scope == meta.recoveryScope,
+               saved.account == meta.accountKey, !launchEntry.hasInput, launchEntry.ticket == nil {
+                ripple.send("recoverChat", saved.mode, saved.text, requestID: saved.id)
+            }
+        }
         guard chatHost == nil else { return }
         composer.reset()
         let host = UIHostingController(rootView: RippleChat(scene: ripple))
@@ -906,7 +922,43 @@ final class WebViewController: UIViewController {
         ripple.reset()
     }
 
+    private func prepareOrigin(_ url: URL, then: @escaping () -> Void) {
+        guard let host = url.host?.lowercased() else { return }
+        let key = "ripple.cookiePort." + host
+        let defaults = UserDefaults.standard
+        let previous = resolvedServerURL()
+        let port = url.port ?? 443
+        let known = defaults.object(forKey: key) as? Int
+        if known == port || (known == nil && RippleOrigin.matches(previous, url)) {
+            defaults.set(port, forKey: key)
+            then()
+            return
+        }
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let sequence = launchSequence
+        store.getAllCookies { [weak self] cookies in
+            guard let self, self.launchSequence == sequence else { return }
+            let deletes = DispatchGroup()
+            for cookie in cookies where ["pa_session", "pa_device"].contains(cookie.name) {
+                let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard domain == host || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain)) else { continue }
+                deletes.enter()
+                store.delete(cookie) { deletes.leave() }
+            }
+            deletes.notify(queue: .main) { [weak self] in
+                guard self?.launchSequence == sequence else { return }
+                defaults.set(port, forKey: key)
+                then()
+            }
+        }
+    }
+
     private func load(url: URL) {
+        guard url.scheme?.lowercased() == "https" else { return }
+        prepareOrigin(url) { [weak self] in self?.beginPageLoad(url: url) }
+    }
+
+    private func beginPageLoad(url: URL) {
         // A replacement page cannot finish the previous WebKit handoff.
         if launchEntry.handoff { launchEntry.retry(timedOut: true) }
         launchSequence += 1
@@ -985,57 +1037,30 @@ final class WebViewController: UIViewController {
         overlayView.isHidden = false
     }
 
-    private static func isLocalIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
-        if a == 127 || a == 10 { return true }
-        if a == 192 && b == 168 { return true }
-        if a == 172 && (16...31).contains(b) { return true }
-        if a == 169 && b == 254 { return true }
-        if a == 100 && (64...127).contains(b) { return true }
-        return false
-    }
-
-    private static func isLocalHost(_ host: String) -> Bool {
-        var lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("[") && lower.hasSuffix("]") && lower.count >= 2 {
-            lower = String(lower.dropFirst().dropLast())
-        }
-        if lower == "localhost" || lower.hasSuffix(".local") {
-            return true
-        }
-        if let v4 = IPv4Address(lower) {
-            let b = Array(v4.rawValue)
-            return b.count == 4 && isLocalIPv4(b[0], b[1], b[2], b[3])
-        }
-        if let v6 = IPv6Address(lower) {
-            let b = Array(v6.rawValue)
-            guard b.count == 16 else { return false }
-            if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 { return true } // ::1
-            if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return true } // fe80::/10
-            if (b[0] & 0xfe) == 0xfc { return true } // fc00::/7
-            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
-                return isLocalIPv4(b[12], b[13], b[14], b[15]) // ::ffff:a.b.c.d
-            }
-        }
-        return false
-    }
-
     @objc private func handlePrimaryAction() {
         if !urlField.isHidden {
             var raw = (urlField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if !raw.isEmpty && !raw.lowercased().hasPrefix("http://") && !raw.lowercased().hasPrefix("https://") {
                 raw = "https://" + raw
             }
-            guard let url = URL(string: raw), RippleOrigin.matches(url, url), let host = url.host else {
+            guard let url = URL(string: raw), RippleOrigin.matches(url, url) else {
                 overlaySubtitle.text = "地址格式不正确，请输入完整的 https:// 地址"
                 return
             }
-            if url.scheme?.lowercased() == "http" && !Self.isLocalHost(host) {
-                overlaySubtitle.text = "出于 iOS 安全限制，公网访问请使用 https://（仅局域网支持 http://）。"
+            guard url.scheme?.lowercased() == "https" else {
+                overlaySubtitle.text = "为保护登录信息，请使用 https:// 地址。"
                 return
             }
+            if !RippleOrigin.matches(url, resolvedServerURL()) { interruptedChat = nil }
             editingExistingURL = false
-            UserDefaults.standard.set(url.absoluteString, forKey: Self.savedURLKey)
-            load(url: url)
+            // Purge the destination's previous port before recording the new endpoint.
+            // A cancelled load or app exit must not skip the purge at next startup.
+            prepareOrigin(url) { [weak self] in
+                guard let self else { return }
+                UserDefaults.standard.set(url.absoluteString, forKey: Self.savedURLKey)
+                self.load(url: url)
+            }
+            return
         } else if let url = resolvedServerURL() {
             load(url: url)
         } else {
@@ -1411,8 +1436,11 @@ extension WebViewController: WKNavigationDelegate {
             guard let self, self.awaitingLaunch, navigation === self.launchNavigation else { return }
             // WebKit can finish the document even when the application script failed.
             let check = """
-            document.querySelector('script[src^="/ripple-client.js"]') && !window.__rippleFirstTurn
-              ? 'missing' : window.__rippleWaitForAuth === true ? 'waiting' : 'ready'
+            window.__rippleWaitForAuth === true ? 'waiting' :
+              document.getElementById('app-shell') && document.getElementById('auth-screen') &&
+              (typeof window.__rippleFirstTurn === 'function' ||
+               (typeof window.__rippleEditor === 'function' && typeof window.__onNativeForeground === 'function'))
+              ? 'ready' : 'missing'
             """
             self.webView.evaluateJavaScript(check) { [weak self] result, _ in
                 guard let self, self.awaitingLaunch, navigation === self.launchNavigation else { return }
@@ -1487,6 +1515,11 @@ extension WebViewController: WKNavigationDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         speech.interrupt(notify: false)
+        if let meta = ripple.meta, let url = resolvedServerURL(), let scope = meta.recoveryScope,
+           !scope.isEmpty, !ripple.local, ["dsh", "life"].contains(meta.mode) {
+            interruptedChat = (url, meta.accountKey ?? "", scope, meta.mode, meta.sessionId ?? "",
+                               meta.editing == true ? "" : ripple.input.field.recoverableText)
+        }
         if presentedViewController is UIAlertController {
             dismiss(animated: false)
         }

@@ -227,6 +227,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         super.willMove(toWindow: newWindow)
     }
 
+    var recoverableText: String { submitting ? "" : (editor.text ?? "") }
     var hasContent: Bool { attached || !editor.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var output: (([String: Any]) -> Void)?
 

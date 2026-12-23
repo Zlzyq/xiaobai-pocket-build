@@ -598,6 +598,8 @@ private struct RippleMemory: View {
     @State private var category = "用户偏好"
     @State private var note = ""
     @State private var pendingNote = ""
+    @State private var savingProfile = false
+    @State private var profileError = false
     @State private var draft = ""
     @State private var editing = false
     @State private var remove: RippleOption?
@@ -652,12 +654,23 @@ private struct RippleMemory: View {
         .sheet(isPresented: $editing) {
             NavigationStack {
                 TextEditor(text: $draft).padding().navigationTitle("核心档案")
+                    .disabled(savingProfile)
+                    .interactiveDismissDisabled(savingProfile)
+                    .alert("保存未确认，原文已保留", isPresented: $profileError) {
+                        Button("继续编辑", role: .cancel) {}
+                    }
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false } }
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { editing = false }.disabled(savingProfile) }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("保存") { scene.send("profile", draft); editing = false }
-                                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button(savingProfile ? "保存中…" : "保存") {
+                                savingProfile = true
+                                Task { @MainActor in
+                                    let saved = await scene.confirmed("profile", value: draft)
+                                    savingProfile = false
+                                    if saved { editing = false } else { profileError = true }
+                                }
+                            }.disabled(savingProfile || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
             }
@@ -666,6 +679,7 @@ private struct RippleMemory: View {
 }
 
 private struct RippleCropItem: Identifiable {
+    let owner: Int
     let id = UUID()
     let image: UIImage
 }
@@ -851,7 +865,7 @@ struct RippleAlbum: View {
             cropLoadTimeoutTask?.cancel(); cropLoadTimeoutTask = nil
             importing = false
             importProgress = ""
-            cropItem = RippleCropItem(image: ready.image)
+            cropItem = RippleCropItem(owner: scene.generation, image: ready.image)
             scene.clearCropPhoto()
         }
         .onValueChange(of: scene.album.map(\.id)) { ids in
@@ -873,7 +887,8 @@ struct RippleAlbum: View {
             RippleWallpaperCropper(image: item.image, previewOpacity: opacity) { cropped in
                 cropItem = nil
                 guard let cropped else { return }
-                let owner = scene.generation
+                let owner = item.owner
+                guard owner == scene.generation else { failed = true; return }
                 importing = true
                 importProgress = "正在保存壁纸…"
                 Task {
@@ -929,7 +944,8 @@ struct RippleAlbum: View {
                 failed = true
                 return
             }
-            cropItem = RippleCropItem(image: decoded)
+            guard owner == scene.generation else { return }
+            cropItem = RippleCropItem(owner: owner, image: decoded)
             return
         }
 

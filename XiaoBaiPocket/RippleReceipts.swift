@@ -39,7 +39,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     // Never attach the device token or the web view's cookie jar.
     func begin(_ items: [RippleWatch], url: URL) -> [RippleWatch] {
         guard let endpoint = URL(string: "/api/ripple/receipt", relativeTo: url)?.absoluteURL,
-              RippleOrigin.matches(endpoint, url) else { return items }
+              url.scheme?.lowercased() == "https", RippleOrigin.matches(endpoint, url) else { return items }
         let batch = UUID().uuidString
         stateLock.lock()
         transfers.removeAll { $0.state == .completed || $0.state == .canceling }
