@@ -26,7 +26,15 @@ final class WebViewController: UIViewController {
     private static let launchStyleKey = "pocket_launch_style_v1"
     private static let launchSkinKey = "pocket_launch_skin_v1"
     private static let launchCustomHexKey = "pocket_launch_custom_hex_v1"
-    private static let defaultBgHex = "#09090B"
+    static func themeBackground(mode: String, accent: String) -> UIColor {
+        if mode == "auto" {
+            return UIColor { traits in
+                let resolved = traits.userInterfaceStyle == .dark ? "dark" : "light"
+                return UIColor(pocketHex: RippleMeta.backgroundHex(mode: resolved, accent: accent))
+            }
+        }
+        return UIColor(pocketHex: RippleMeta.backgroundHex(mode: mode, accent: accent))
+    }
 
     private let composer = RippleComposer()
     private let ripple = RippleScene()
@@ -117,12 +125,14 @@ final class WebViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let savedMode = (UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String])?["mode"] ?? "dark"
+        let display = UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String]
+        let savedMode = display?["mode"] ?? "dark"
+        let accent = display?["accent"] ?? "deepseek"
         overrideUserInterfaceStyle = savedMode == "light" ? .light : (savedMode == "auto" ? .unspecified : .dark)
         currentStatusBarStyle = savedMode == "light" ? .darkContent : (savedMode == "auto" ? .default : .lightContent)
-        view.backgroundColor = savedMode == "light" ? .white : (savedMode == "auto" ? .systemBackground : UIColor(pocketHex: Self.defaultBgHex))
+        view.backgroundColor = Self.themeBackground(mode: savedMode, accent: accent)
 
-        setupWebView()
+        setupWebView(savedMode: savedMode, accent: accent)
         view.addSubview(composer)
         composer.output = { [weak self] packet in
             guard let self, let url = self.webView.url,
@@ -220,9 +230,8 @@ final class WebViewController: UIViewController {
         webView.evaluateJavaScript("window.__onNativeFrames?.(\(json))", completionHandler: nil)
     }
 
-    private func setupWebView() {
-        let savedMode = (UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String])?["mode"] ?? "dark"
-        let bootBgLine = savedMode == "auto" ? "" : "document.documentElement.style.backgroundColor = '\(savedMode == "light" ? "#FFFFFF" : "#09090B")';"
+    private func setupWebView(savedMode: String, accent: String) {
+        let bootBgLine = savedMode == "auto" ? "" : "document.documentElement.style.backgroundColor = '\(RippleMeta.backgroundHex(mode: savedMode, accent: accent))';"
         let userContent = WKUserContentController()
         let bootScript = WKUserScript(
             source: """
@@ -275,7 +284,7 @@ final class WebViewController: UIViewController {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         // Non-opaque WebView + adaptive underPageBackgroundColor + alpha=0 until first frame commits = zero flash.
-        let initialBg = view.backgroundColor ?? UIColor(pocketHex: Self.defaultBgHex)
+        let initialBg = view.backgroundColor
         webView.isOpaque = false
         webView.alpha = 0
         webView.backgroundColor = initialBg
@@ -1132,27 +1141,29 @@ extension WebViewController: WKScriptMessageHandler {
         switch type {
         case "theme":
             let mode = (body["mode"] as? String) ?? "dark"
-            let style: UIUserInterfaceStyle
-            let barStyle: UIStatusBarStyle
+            var display = UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String] ?? [:]
+            let accent = body["accent"] as? String ?? display["accent"] ?? "deepseek"
+            // Older bridges send only the resolved mode. Don't overwrite a cached auto preference.
+            if body["accent"] is String, display["mode"] != mode || display["accent"] != accent {
+                display["mode"] = mode
+                display["accent"] = accent
+                UserDefaults.standard.set(display, forKey: RippleMeta.displayKey)
+            }
+            let style: UIUserInterfaceStyle = mode == "light" ? .light : (mode == "auto" ? .unspecified : .dark)
+            let barStyle: UIStatusBarStyle = mode == "light" ? .darkContent : (mode == "auto" ? .default : .lightContent)
             let bgColor: UIColor
-            if mode == "light" {
-                style = .light
-                barStyle = .darkContent
-                bgColor = UIColor(pocketHex: (body["bg"] as? String) ?? "#FFFFFF")
-            } else if mode == "auto" {
-                style = .unspecified
-                barStyle = .default
-                bgColor = .systemBackground
+            if mode != "auto", let bg = body["bg"] as? String {
+                bgColor = UIColor(pocketHex: bg)
             } else {
-                style = .dark
-                barStyle = .lightContent
-                bgColor = UIColor(pocketHex: (body["bg"] as? String) ?? Self.defaultBgHex)
+                bgColor = Self.themeBackground(mode: mode, accent: accent)
             }
 
             overrideUserInterfaceStyle = style
             webView.overrideUserInterfaceStyle = style
             view.window?.overrideUserInterfaceStyle = style
+            view.window?.backgroundColor = bgColor
             view.backgroundColor = bgColor
+            launchOverlay.backgroundColor = bgColor
             webView.backgroundColor = bgColor
             webView.scrollView.backgroundColor = bgColor
             if #available(iOS 15.0, *) {

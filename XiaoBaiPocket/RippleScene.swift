@@ -45,6 +45,19 @@ struct RippleMeta: Decodable {
     // Older servers omit enabledModes and continue to offer all three modes.
     static let allModes = ["dsh", "life", "muse"]
     static let displayKey = "RippleCachedAppearance"
+    // Match THEME_TOP_COLORS in the phone bridge before WebKit paints its first frame.
+    static func backgroundHex(mode: String, accent: String) -> String {
+        let light = mode == "light"
+        switch accent {
+        case "deepseek": return light ? "#F6F6F8" : "#09090B"
+        case "mist": return light ? "#EBF1FE" : "#1D222C"
+        case "daiqing": return light ? "#E9F2F7" : "#1A2228"
+        case "dusk": return light ? "#F2EEF8" : "#221E29"
+        case "turquoise": return light ? "#EAF3F1" : "#1A2423"
+        case "amber": return light ? "#F6EFE6" : "#25201B"
+        default: return light ? "#FFFFFF" : "#161618"
+        }
+    }
     static let modesKey = "RippleEnabledModes"
     static let voiceCallEnabledKey = "ripple.voice.callEnabled"
     var enabledModes: [String]?

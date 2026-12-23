@@ -12,18 +12,10 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
 
         let window = UIWindow(windowScene: windowScene)
-        let savedMode = (UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String])?["mode"] ?? "dark"
-        switch savedMode {
-        case "light":
-            window.overrideUserInterfaceStyle = .light
-            window.backgroundColor = .white
-        case "auto":
-            window.overrideUserInterfaceStyle = .unspecified
-            window.backgroundColor = .systemBackground
-        default:
-            window.overrideUserInterfaceStyle = .dark
-            window.backgroundColor = UIColor(pocketHex: "#09090B")
-        }
+        let display = UserDefaults.standard.dictionary(forKey: RippleMeta.displayKey) as? [String: String]
+        let mode = display?["mode"] ?? "dark"
+        window.overrideUserInterfaceStyle = mode == "light" ? .light : (mode == "auto" ? .unspecified : .dark)
+        window.backgroundColor = WebViewController.themeBackground(mode: mode, accent: display?["accent"] ?? "deepseek")
         window.rootViewController = WebViewController()
         self.window = window
         window.makeKeyAndVisible()
