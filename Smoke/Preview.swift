@@ -561,9 +561,17 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             RippleTray(scene: scene) { _ in }
         }.margins(.all, 0).makeContentView()
         precondition(field.openTray(content: content, onDismiss: { dismissed += 1 }))
-        try? await Task.sleep(nanoseconds: 650_000_000)
+        // On a cold simulator, the keyboard may attach after the responder switch.
+        // Wait for the real tray and keyboard guide to settle, preserving all checks.
+        var stable = 0
+        for _ in 0..<120 {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let currentGap = parent.keyboardLayoutGuide.layoutFrame.minY - field.convert(field.bounds, to: parent).maxY
+            stable = content.window != nil && content.bounds.height > 0 && abs(currentGap - 14) <= 1 ? stable + 1 : 0
+            if stable >= 6 { break }
+        }
         precondition(field.isFirstResponder && !editor.isFirstResponder)
-        precondition(field.inputView is UIInputView && content.bounds.height > 0)
+        precondition(field.inputView is UIInputView && content.bounds.height > 0, "Tray height \(content.bounds.height)")
         let gap = parent.keyboardLayoutGuide.layoutFrame.minY - field.convert(field.bounds, to: parent).maxY
         precondition(abs(gap - 14) <= 1, "The tray and keyboard must have the same inset")
         await traceFocus(editor, "tray-to-editor")
@@ -614,11 +622,22 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         load(true)
         apply(0)
         await capture("dsh-home")
+        // Snapshot the actual call UI without requesting microphone access or starting a live task.
+        if let hostWindow = self.window {
+            let voice = RippleCallCoordinator()
+            let overlay = UIHostingController(rootView: RippleVoiceCallView(call: voice))
+            overlay.view.frame = hostWindow.bounds
+            overlay.overrideUserInterfaceStyle = .dark
+            hostWindow.addSubview(overlay.view)
+            await capture("dsh-call")
+            voice.showCaptions = true
+            await capture("dsh-transcript")
+            overlay.view.removeFromSuperview()
+        }
         guard let editor = field.subviews.compactMap({ $0 as? UITextView }).first else { fatalError("Missing DSH editor") }
         let width = editor.bounds.width
         precondition(width > 120 && !visible("ripple.send") && field.voice != nil)
         await traceFocus(editor, "home")
-        await checkTray(editor)
         for draft in ["我", "我在", "我在测试输入"] {
             editor.text = draft
             field.textViewDidChange(editor)
@@ -641,6 +660,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         input.receive(["scene":true, "owner":"dsh", "text":"", "revision":sent,
                        "ack":true, "rect":[0.0,0.0,280.0,44.0]])
         precondition(send.isEnabled && editor.text.isEmpty)
+        await checkTray(editor)
         editor.text = ""
         field.textViewDidChange(editor)
         precondition(!input.hasText && !visible("ripple.send"))
@@ -749,11 +769,6 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         window.rootViewController = UIHostingController(rootView: RippleArchiveList(scene: scene))
         await capture("dsh-archive")
         precondition(scene.archive?.items.count == 2)
-        let voice = RippleCallCoordinator()
-        window.rootViewController = UIHostingController(rootView: RippleVoiceCallView(call: voice))
-        await capture("dsh-call")
-        voice.showCaptions = true
-        await capture("dsh-transcript")
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
 
