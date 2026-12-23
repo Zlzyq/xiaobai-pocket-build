@@ -50,10 +50,15 @@ import WebKit
             config.httpCookieStorage = nil
             let client = URLSession(configuration: config, delegate: DirectDownload(), delegateQueue: nil)
             defer { client.invalidateAndCancel() }
-            for attempt in 0..<7 {
+            // Only the fallback path polls. Respect the OS budget even when the
+            // system reports unlimited time during the transition to background.
+            let deadline = ProcessInfo.processInfo.systemUptime + 90
+            var attempt = 0
+            while ProcessInfo.processInfo.systemUptime < deadline {
                 guard !Task.isCancelled, !pending.isEmpty,
                       UIApplication.shared.backgroundTimeRemaining > 8 else { return }
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
+                attempt += 1
                 guard !Task.isCancelled, UIApplication.shared.applicationState == .background,
                       UIApplication.shared.backgroundTimeRemaining > 5 else { return }
                 do {
@@ -61,9 +66,12 @@ import WebKit
                         ["mode":$0.mode, "id":$0.id, "run":$0.run]
                     }])
                     let (data, response) = try await client.data(for: req)
-                    guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200,
-                          let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let done = reply["done"] as? [String], let ended = reply["ended"] as? [String] else { return }
+                    guard !Task.isCancelled else { return }
+                    guard let code = (response as? HTTPURLResponse)?.statusCode else { continue }
+                    if code == 429 || code == 408 || (500...599).contains(code) { continue }
+                    guard code == 200 else { return }
+                    guard let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let done = reply["done"] as? [String], let ended = reply["ended"] as? [String] else { continue }
                     let completed = pending.filter { done.contains($0.mode + ":" + $0.id) }
                     pending.removeAll { ended.contains($0.mode + ":" + $0.id) || done.contains($0.mode + ":" + $0.id) }
                     guard UIApplication.shared.applicationState == .background else { return }

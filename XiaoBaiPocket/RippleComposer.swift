@@ -148,6 +148,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
     private var streaming = false
     private var submitting = false
     private var awaitingRevision = -1
+    private var submitID: String?
     private var accentName = "deepseek"
     var focusChanged: ((Bool) -> Void)?
     var trayChanged: ((Bool) -> Void)?
@@ -445,7 +446,14 @@ final class RippleComposer: UIView, UITextViewDelegate {
             lastSentText = editor.text ?? ""
             packet["text"] = lastSentText
         }
-        if event == "submit" { packet["stop"] = stopping }
+        if event == "edit" { submitID = nil }
+        if event == "submit" {
+            packet["stop"] = stopping
+            if !stopping {
+                if submitID == nil { submitID = UUID().uuidString }
+                packet["turnID"] = submitID
+            }
+        }
         if event == "height" { packet["height"] = height }
         output?(packet)
     }
@@ -497,8 +505,14 @@ final class RippleComposer: UIView, UITextViewDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, self.owner == sentOwner, self.submitting,
                   self.awaitingRevision == sentRevision else { return }
-            self.submitting = false
-            self.refresh()
+            // Request the current editor snapshot before making manual retry available.
+            self.emit("sync")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.owner == sentOwner, self.awaitingRevision == sentRevision,
+                      self.submitting else { return }
+                self.submitting = false
+                self.refresh()
+            }
         }
     }
 
@@ -512,6 +526,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         stopping = false
         display(.hidden)
         owner = ""
+        submitID = nil
         isHidden = true
         editor.resignFirstResponder()
         editor.text = ""
@@ -537,6 +552,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
             delayedStop = nil
             display(.hidden)
             lastHeight = 0
+            submitID = nil
             owner = newOwner
             revision = state["revision"] as? Int ?? 0
             submitting = false
@@ -547,6 +563,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         isHidden = false
         if state["ack"] as? Bool == true, (state["revision"] as? Int ?? -1) >= awaitingRevision {
             submitting = false
+            submitID = nil
             action.isEnabled = true
         }
         guard changed || (state["revision"] as? Int ?? 0) >= revision else { return }
@@ -555,8 +572,9 @@ final class RippleComposer: UIView, UITextViewDelegate {
         editor.accessibilityCustomActions = voice == nil ? nil : [
             UIAccessibilityCustomAction(name: "语音输入", target: self, selector: #selector(voiceFromAccessibility))
         ]
+        if editor.markedTextRange == nil { revision = state["revision"] as? Int ?? revision }
         if changed || (editor.text != value && editor.markedTextRange == nil) {
-            revision = state["revision"] as? Int ?? revision
+            submitID = nil
             lastSentText = value
             textSize = nil
             editor.text = value

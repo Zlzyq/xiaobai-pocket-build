@@ -8,6 +8,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     static let shared = RippleReceipts()
     static let identifier = "com.xiaobai.pocket.completion-receipts"
     private let activeKey = "ripple.receipt.batch"
+    private let retryKey = "ripple.receipt.retryIDs"
     private let noticesKey = "ripple.receipt.notices"
     private let stateLock = NSLock()
     private var pendingFinishes: [() -> Void] = []
@@ -78,6 +79,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let batch = UserDefaults.standard.string(forKey: activeKey) else { return }
         UserDefaults.standard.removeObject(forKey: activeKey)
         UserDefaults.standard.removeObject(forKey: noticesKey)
+        UserDefaults.standard.removeObject(forKey: retryKey)
         stateLock.lock()
         let active = transfers
         transfers.removeAll()
@@ -116,6 +118,10 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let noticeData = UserDefaults.standard.dictionary(forKey: noticesKey)?[key] as? Data,
               let notice = try? JSONDecoder().decode(RippleTaskNotice.self, from: noticeData),
               UIApplication.shared.applicationState != .active else { return }
+        // Consume the notice before scheduling so a late failure cannot notify twice.
+        var remaining = UserDefaults.standard.dictionary(forKey: noticesKey) ?? [:]
+        remaining.removeValue(forKey: key)
+        UserDefaults.standard.set(remaining, forKey: noticesKey)
         notifications.enter()
         let request = UNNotificationRequest(identifier: "ripple-done-\(batch)-\(downloadTask.taskIdentifier)",
                                             content: notice.content(), trigger: nil)
@@ -128,7 +134,32 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         stateLock.unlock()
         guard let batch = task.taskDescription, batch == UserDefaults.standard.string(forKey: activeKey) else { return }
         var notices = UserDefaults.standard.dictionary(forKey: noticesKey) ?? [:]
-        notices.removeValue(forKey: String(task.taskIdentifier))
+        let key = String(task.taskIdentifier)
+        let prior = notices.removeValue(forKey: key)
+        var retries = Set(UserDefaults.standard.stringArray(forKey: retryKey) ?? [])
+        let retried = retries.remove(key) != nil
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        let networkFailure = (error as? URLError).map {
+            [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains($0.code)
+        } ?? false
+        if !retried, let prior, let original = task.originalRequest,
+           original.url?.scheme?.lowercased() == "https",
+           original.value(forHTTPHeaderField: "Authorization")?.hasPrefix("RippleReceipt ") == true,
+           networkFailure || status == 429 || (500...599).contains(status) {
+            let replacement = session.downloadTask(with: original)
+            replacement.taskDescription = batch
+            let next = String(replacement.taskIdentifier)
+            notices[next] = prior
+            retries.insert(next)
+            stateLock.lock()
+            transfers.append(replacement)
+            stateLock.unlock()
+            UserDefaults.standard.set(notices, forKey: noticesKey)
+            UserDefaults.standard.set(Array(retries), forKey: retryKey)
+            replacement.resume()
+            return
+        }
+        UserDefaults.standard.set(Array(retries), forKey: retryKey)
         if notices.isEmpty {
             UserDefaults.standard.removeObject(forKey: noticesKey)
         } else {
