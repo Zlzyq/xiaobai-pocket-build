@@ -273,11 +273,13 @@ private struct MarkdownPart: View, Equatable {
     // and keep the caret's width even during the off half of its cycle.
     @ViewBuilder private func tail(_ text: Text, enabled: Bool = true) -> some View {
         if partial && enabled && reduceMotion {
-            text + Text(verbatim: "▏").foregroundStyle(.secondary)
+            text + Text(verbatim: "▏").foregroundColor(.secondary)
         } else if partial && enabled {
             TimelineView(.periodic(from: .now, by: 0.55)) { tick in
                 let visible = Int(tick.date.timeIntervalSinceReferenceDate / 0.55).isMultiple(of: 2)
-                text + Text(verbatim: "▏").foregroundStyle(visible ? .secondary : .clear)
+                // Keep both branches as Color and the inline caret as Text on iOS 16.
+                let color: Color = visible ? .secondary : .clear
+                text + Text(verbatim: "▏").foregroundColor(color)
             }
         } else { text }
     }

@@ -795,50 +795,53 @@ struct RippleAlbum: View {
             guard !items.isEmpty else { return }
             importing = true
             let owner = scene.generation
-            if items.count == 1, let single = items.first {
-                importProgress = "正在打开裁剪…"
-                Task {
-                    defer { selection = []; importing = false; importProgress = "" }
-                    let data: Data? = try? await single.loadTransferable(type: Data.self)
-                    guard let data else {
-                        failed = true
-                        return
-                    }
-                    let decoded: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                        Self.decodeImage(data, maxPixel: 2400)
-                    }.value
-                    guard let decoded else {
-                        failed = true
-                        return
-                    }
-                    cropItem = RippleCropItem(image: decoded)
-                }
+            Task { await importWallpapers(items, owner: owner) }
+        }
+    }
+
+    // Type-check image loading separately from the SwiftUI view builder.
+    @MainActor private func importWallpapers(_ items: [PhotosPickerItem], owner: Int) async {
+        defer {
+            selection = []
+            importing = false
+            importProgress = ""
+        }
+        if items.count == 1, let single = items.first {
+            importProgress = "正在打开裁剪…"
+            let data: Data? = try? await single.loadTransferable(type: Data.self)
+            guard let data else {
+                failed = true
                 return
             }
-            Task {
-                for (index, item) in items.enumerated() {
-                    importProgress = "正在添加 \(index + 1) / \(items.count)…"
-                    let data: Data? = try? await item.loadTransferable(type: Data.self)
-                    guard let data else {
-                        failed = true
-                        continue
-                    }
-                    let jpeg: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
-                        Self.jpeg(data)
-                    }.value
-                    guard let jpeg else {
-                        failed = true
-                        continue
-                    }
-                    let saved: Bool = await scene.asset("wallpaper", data: jpeg, owner: owner)
-                    if !saved {
-                        failed = true
-                        continue
-                    }
-                }
-                selection = []
-                importing = false
-                importProgress = ""
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                Self.decodeImage(data, maxPixel: 2400)
+            }.value
+            guard let decoded else {
+                failed = true
+                return
+            }
+            cropItem = RippleCropItem(image: decoded)
+            return
+        }
+
+        for (index, item) in items.enumerated() {
+            importProgress = "正在添加 \(index + 1) / \(items.count)…"
+            let data: Data? = try? await item.loadTransferable(type: Data.self)
+            guard let data else {
+                failed = true
+                continue
+            }
+            let jpeg: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
+                Self.jpeg(data)
+            }.value
+            guard let jpeg else {
+                failed = true
+                continue
+            }
+            let saved: Bool = await scene.asset("wallpaper", data: jpeg, owner: owner)
+            if !saved {
+                failed = true
+                continue
             }
         }
     }

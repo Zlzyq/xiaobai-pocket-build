@@ -119,7 +119,13 @@ struct RipplePress: ButtonStyle {
 struct RippleEmptyState: View {
     let title: String
     let systemImage: String
-    var description: String? = nil
+    let description: String?
+
+    init(_ title: String, systemImage: String, description: String? = nil) {
+        self.title = title
+        self.systemImage = systemImage
+        self.description = description
+    }
 
     var body: some View {
         if #available(iOS 17.0, *) {

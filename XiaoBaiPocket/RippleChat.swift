@@ -477,7 +477,8 @@ private struct RippleStatusButton: View {
                 }
             }
             .padding(.horizontal, active > 0 || done > 0 ? 8 : 0)
-            .frame(minWidth: 44, height: 44)
+            .frame(minWidth: 44)
+            .frame(height: 44)
             .rippleGlassCapsule(interactive: true, clear: meta.photo == true)
             .contentShape(Capsule())
         }.accessibilityLabel("任务记录，运行中 \(active) 项，已完成未读 \(done) 项")
