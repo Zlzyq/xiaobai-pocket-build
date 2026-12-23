@@ -27,6 +27,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             precondition(call.transition(event), "Unexpected voice transition: \(event)")
         }
         precondition(call.turn == 3 && call.state == .ended && !call.transition("ready"))
+        precondition(catalog.voices.map(\.name) == ["少萝", "少女", "少御", "御姐", "清冷", "温柔"])
         let speech = RippleSentenceChunker()
         precondition(speech.push("Hello ").isEmpty)
         precondition(speech.push("**world**!").first?.text == "Hello world!")
@@ -630,6 +631,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         guard let send = field.subviews.first(where: { $0.accessibilityIdentifier == "ripple.send" }) as? UIButton else {
             fatalError("Missing send button")
         }
+        precondition(send.currentImage?.renderingMode == .alwaysOriginal && send.currentImage?.size.width == 34)
         send.sendActions(for: .touchUpInside)
         precondition(!send.isEnabled && sentRevisions.count == 1)
         guard let sent = sentRevisions.first else { fatalError("No submission") }
@@ -747,6 +749,11 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         window.rootViewController = UIHostingController(rootView: RippleArchiveList(scene: scene))
         await capture("dsh-archive")
         precondition(scene.archive?.items.count == 2)
+        let voice = RippleCallCoordinator()
+        window.rootViewController = UIHostingController(rootView: RippleVoiceCallView(call: voice))
+        await capture("dsh-call")
+        voice.showCaptions = true
+        await capture("dsh-transcript")
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
 

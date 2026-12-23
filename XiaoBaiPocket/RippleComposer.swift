@@ -20,6 +20,27 @@ private final class MessageTextView: UITextView {
 }
 
 private final class SendButton: UIButton {
+    // Draw foreground and background together. A hosting view's inherited tint
+    // cannot turn a template arrow into an invisible white-on-white symbol.
+    static let sendArtwork: UIImage = {
+        let size = CGSize(width: 34, height: 34)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            let g = context.cgContext
+            g.setFillColor(UIColor(red: 0.16, green: 0.40, blue: 0.94, alpha: 1).cgColor)
+            g.fillEllipse(in: CGRect(origin: .zero, size: size))
+            g.setStrokeColor(UIColor.white.cgColor)
+            g.setLineWidth(2.5)
+            g.setLineCap(.round)
+            g.setLineJoin(.round)
+            g.move(to: CGPoint(x: 17, y: 25))
+            g.addLine(to: CGPoint(x: 17, y: 9))
+            g.move(to: CGPoint(x: 10, y: 16))
+            g.addLine(to: CGPoint(x: 17, y: 9))
+            g.addLine(to: CGPoint(x: 24, y: 16))
+            g.strokePath()
+        }.withRenderingMode(.alwaysOriginal)
+    }()
+
     override var isHighlighted: Bool {
         didSet {
             guard oldValue != isHighlighted else { return }
@@ -281,11 +302,10 @@ final class RippleComposer: UIView, UITextViewDelegate {
             action.isHidden = next == .hidden
             guard next != .hidden else { return }
             let stop = next == .stop
-            let glyph: RippleGlyph = stop ? .stop : .send
-            action.setImage(glyph.template(size: 22), for: .normal)
+            action.setImage(stop ? RippleGlyph.stop.template(size: 22) : SendButton.sendArtwork, for: .normal)
             action.accessibilityIdentifier = stop ? "ripple.stop" : "ripple.send"
-            action.backgroundColor = stop ? .tertiarySystemFill : .label
-            action.tintColor = stop ? .label : .systemBackground
+            action.backgroundColor = stop ? .tertiarySystemFill : .clear
+            action.tintColor = .label
         }
         setNeedsLayout()
     }

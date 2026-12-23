@@ -16,7 +16,7 @@ cat > "$APP/Info.plist" <<'EOF'
 <key>CFBundleName</key><string>Preview</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>65</string>
+<key>CFBundleVersion</key><string>66</string>
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
 <key>MinimumOSVersion</key><string>16.0</string>
 <key>UILaunchScreen</key><dict/>
@@ -29,7 +29,7 @@ xcrun --sdk iphonesimulator swiftc -whole-module-optimization -Onone -parse-as-l
     -target "$(uname -m)-apple-ios16.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     XiaoBaiPocket/Ripple{History,Controls,Scene,Composer,Chat,Timeline,Library,Settings,Picker,Markdown,Activity,LaunchEntry,Drawing,TaskNotice}.swift \
     XiaoBaiPocket/RippleUsage.swift XiaoBaiPocket/RippleVoiceBackdrop.swift \
-    XiaoBaiPocket/RippleVoiceKit.swift XiaoBaiPocket/RippleVoiceEngine.swift \
+    XiaoBaiPocket/RippleVoiceKit.swift XiaoBaiPocket/RippleVoiceEngine.swift XiaoBaiPocket/DirectDownload.swift \
     XiaoBaiPocket/LaunchAnimationView.swift Smoke/Preview.swift -o "$APP/Preview"
 cp XiaoBaiPocket/voices.json "$APP/voices.json"
 codesign --force -s - "$APP"

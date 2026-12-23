@@ -831,8 +831,8 @@ private struct RippleDock: View {
                         Button(action: openCall) {
                             Image(systemName: "waveform")
                                 .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .frame(width: 38, height: 38).background(Color.primary, in: Circle())
+                                .foregroundStyle(Color.primary)
+                                .frame(width: 38, height: 38).background(Color.secondary.opacity(0.16), in: Circle())
                                 .frame(width: 44, height: 44).contentShape(Rectangle())
                         }
                         .disabled(meta.recording || meta.streaming || !scene.attachments.isEmpty)
