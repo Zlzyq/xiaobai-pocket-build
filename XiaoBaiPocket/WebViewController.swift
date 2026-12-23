@@ -738,7 +738,7 @@ final class WebViewController: UIViewController {
 
     // MARK: - Boot & URL Management
 
-    private func resolvedServerURL() -> URL? {
+    func resolvedServerURL() -> URL? {
         if let saved = UserDefaults.standard.string(forKey: Self.savedURLKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !saved.isEmpty,
@@ -1171,7 +1171,7 @@ extension WebViewController: WKScriptMessageHandler {
             Task.detached(priority: .userInitiated) { [weak self] in
                 guard let data = Data(base64Encoded: base64),
                       let image = RippleScene.displayImage(data, maxPixel: 2400) else { return }
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, let presenter = self.topPresenter else { return }
                     let activity = UIActivityViewController(activityItems: [image], applicationActivities: nil)
                     if let popover = activity.popoverPresentationController {

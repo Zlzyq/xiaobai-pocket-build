@@ -712,6 +712,39 @@ struct RippleAlbum: View {
         }
     }
 
+    private func requestCrop(_ photo: RippleOption) {
+        guard !importing else { return }
+        importing = true
+        importProgress = "正在读取原图…"
+        cropLoadTimeoutTask?.cancel()
+        cropLoadTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled else { return }
+            if importing && importProgress == "正在读取原图…" {
+                importing = false
+                importProgress = ""
+            }
+        }
+        scene.send("fullPhoto", photo.id)
+    }
+
+    private func currentWallpaper(_ photo: RippleOption) -> some View {
+        Section("当前壁纸 · 不透明度 \(Int(opacity))%") {
+            Slider(value: $opacity, in: 8...85, step: 1) { editing in
+                if !editing { scene.send("opacity", String(Int(opacity))) }
+            }
+            .accessibilityLabel("壁纸不透明度")
+            .accessibilityValue("\(Int(opacity))%")
+            if scene.meta?.albumCrop == true {
+                Button("重新框选位置") {
+                    requestCrop(photo)
+                }
+            }
+            Button("使用纯色背景") { scene.send("tap", "wallpaper-clear-btn") }
+            Button("移除当前壁纸", role: .destructive) { singleRemove = photo }
+        }
+    }
+
     var body: some View {
         List {
             Section {
@@ -752,31 +785,7 @@ struct RippleAlbum: View {
                 }
             }
             if !selecting, let photo = current {
-                Section("当前壁纸 · 不透明度 \(Int(opacity))%") {
-                    Slider(value: $opacity, in: 8...85, step: 1) {
-                        Text("壁纸不透明度")
-                    } onEditingChanged: { editing in
-                        if !editing { scene.send("opacity", String(Int(opacity))) }
-                    }
-                    if scene.meta?.albumCrop == true {
-                        Button("重新框选位置") {
-                            importing = true
-                            importProgress = "正在读取原图…"
-                            cropLoadTimeoutTask?.cancel()
-                            cropLoadTimeoutTask = Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                                guard !Task.isCancelled else { return }
-                                if importing && importProgress == "正在读取原图…" {
-                                    importing = false
-                                    importProgress = ""
-                                }
-                            }
-                            scene.send("fullPhoto", photo.id)
-                        }
-                    }
-                    Button("使用纯色背景") { scene.send("tap", "wallpaper-clear-btn") }
-                    Button("移除当前壁纸", role: .destructive) { singleRemove = photo }
-                }
+                currentWallpaper(photo)
             }
         }
         .rippleScrollEdge()
@@ -994,18 +1003,7 @@ struct RippleAlbum: View {
                 }
                 if scene.meta?.albumCrop == true {
                     Button {
-                        importing = true
-                        importProgress = "正在读取原图…"
-                        cropLoadTimeoutTask?.cancel()
-                        cropLoadTimeoutTask = Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 15_000_000_000)
-                            guard !Task.isCancelled else { return }
-                            if importing && importProgress == "正在读取原图…" {
-                                importing = false
-                                importProgress = ""
-                            }
-                        }
-                        scene.send("fullPhoto", photo.id)
+                        requestCrop(photo)
                     } label: {
                         Label("重新框选位置", systemImage: "crop")
                     }

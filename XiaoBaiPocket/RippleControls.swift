@@ -94,7 +94,7 @@ enum RippleGlyph: String, CaseIterable {
 struct RippleIcon: View {
     let glyph: RippleGlyph
     let size: CGFloat
-    @ScaledMetric(relativeTo: .body) private var scaledSize: CGFloat
+    @ScaledMetric private var scaledSize: CGFloat
     init(_ glyph: RippleGlyph, _ size: CGFloat = 22) {
         self.glyph = glyph
         self.size = size

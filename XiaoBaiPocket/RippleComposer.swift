@@ -147,7 +147,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
     }
 
     func closeTray() {
-        if isFirstResponder { resignFirstResponder() }
+        if isFirstResponder { _ = resignFirstResponder() }
     }
 
     override func resignFirstResponder() -> Bool {

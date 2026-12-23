@@ -494,7 +494,7 @@ struct RippleCropPayload: Identifiable {
                           let data = Data(base64Encoded: encoded),
                           !Task.isCancelled,
                           let image = Self.displayImage(data, maxPixel: 1800) else { return }
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
                               self.previewID == targetID else { return }
                         self.objectWillChange.send()
@@ -516,7 +516,7 @@ struct RippleCropPayload: Identifiable {
                     guard !Task.isCancelled,
                           let data = Data(base64Encoded: encoded),
                           let image = Self.displayImage(data, maxPixel: 224) else { return }
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard let self, self.token == ownerToken, self.generation == ownerGen,
                               self.attachments.contains(where: { $0.id == targetID }) else { return }
                         if self.attachmentImages.count >= 24 && self.attachmentImages[targetID] == nil,
@@ -538,7 +538,7 @@ struct RippleCropPayload: Identifiable {
                           let data = Data(base64Encoded: encoded),
                           !Task.isCancelled,
                           let image = Self.displayImage(data, maxPixel: 1800) else { return }
-                    await MainActor.run {
+                    await MainActor.run { [weak self] in
                         guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
                               self.previewID == targetID else { return }
                         self.objectWillChange.send()
@@ -587,7 +587,7 @@ struct RippleCropPayload: Identifiable {
                       let data = Data(base64Encoded: encoded),
                       !Task.isCancelled,
                       let image = Self.displayImage(data, maxPixel: 2400) else { return }
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen else { return }
                     self.cropPhoto = RippleCropPayload(id: id, image: image)
                 }
@@ -618,7 +618,7 @@ struct RippleCropPayload: Identifiable {
                             decoded[id] = photo
                         }
                     }
-                    await MainActor.run {
+                    await MainActor.run { [weak self, decoded] in
                         guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
                               self.recentBatchID == currentBatch else { return }
                         self.objectWillChange.send()
