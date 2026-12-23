@@ -78,7 +78,7 @@ if [[ "${DSH_ONLY:-false}" == true ]]; then
   exit 0
 fi
 test "$(ls "$RESULTS"/*.png | wc -l)" -ge 25
-for screen in home home-running home-unread chat desktop small small-tasks small-unread tasks activity collapsed summary-light summary-narrow bottom-typing sent-photo file-loading file-retry photos-aspect voice voice-cancel chat-light chat-ipad chat-landscape chat-xxl wallpaper-album; do
+for screen in home home-running home-unread chat desktop small small-tasks small-unread tasks activity collapsed summary-light summary-narrow bottom-before-keyboard bottom-keyboard-reopened bottom-typing sent-photo file-loading file-retry photos-aspect voice voice-cancel chat-light chat-ipad chat-landscape chat-xxl wallpaper-album; do
   test -s "$RESULTS/$screen.png"
 done
 echo NATIVE_SMOKE_OK

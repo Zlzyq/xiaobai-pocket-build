@@ -375,7 +375,44 @@ struct RippleCropPayload: Identifiable {
     private var recentDecodeTask: Task<Void, Never>?
     private var thumbDecodeTasks: [String: Task<Void, Never>] = [:]
 
+    private var smallDecodes: [String: Task<Void, Never>] = [:]
+    private func decodeThumbnail(_ pair: [String], albumPhoto: Bool) {
+        let id = pair[0], encoded = pair[1], owner = generation, source = token
+        let key = (albumPhoto ? "album:" : "chat:") + id
+        smallDecodes[key]?.cancel()
+        smallDecodes[key] = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let image = Data(base64Encoded: encoded).flatMap { data -> UIImage? in
+                guard !Task.isCancelled, data.count <= 150_000 else { return nil }
+                return Self.displayImage(data, maxPixel: albumPhoto ? 320 : 560)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, !Task.isCancelled, self.token == source, self.generation == owner else { return }
+                self.smallDecodes[key] = nil
+                if albumPhoto {
+                    guard let image, self.album.contains(where: { $0.id == id }) else { return }
+                    self.objectWillChange.send()
+                    self.thumbs[id] = image
+                    self.thumbOrder.removeAll { $0 == id }
+                    self.thumbOrder.append(id)
+                    if self.thumbOrder.count > 40 { self.thumbs.removeValue(forKey: self.thumbOrder.removeFirst()) }
+                } else {
+                    guard self.mediaIDs.contains(id) else { return }
+                    self.objectWillChange.send()
+                    guard let image else { self.missingImages.insert(id); return }
+                    self.messageImages[id] = image
+                    self.missingImages.remove(id)
+                    self.imageOrder.removeAll { $0 == id }
+                    self.imageOrder.append(id)
+                    if self.imageOrder.count > 32 { self.messageImages.removeValue(forKey: self.imageOrder.removeFirst()) }
+                }
+            }
+        }
+    }
+
     private func cancelThumbDecodes() {
+        for task in smallDecodes.values { task.cancel() }
+        smallDecodes.removeAll()
         for task in thumbDecodeTasks.values { task.cancel() }
         thumbDecodeTasks.removeAll()
     }
@@ -564,17 +601,8 @@ struct RippleCropPayload: Identifiable {
         if let pair = patch.messageThumb ?? patch.messagePreview, pair.count == 2, mediaIDs.contains(pair[0]) {
             let large = patch.messagePreview != nil
             if !large {
-                if pair[1].utf8.count <= 200_000,
-                   let data = Data(base64Encoded: pair[1]), let image = Self.displayImage(data, maxPixel: 560) {
-                    messageImages[pair[0]] = image
-                    missingImages.remove(pair[0])
-                    // A long photo history should not pin every decoded bitmap.
-                    imageOrder.removeAll { $0 == pair[0] }
-                    imageOrder.append(pair[0])
-                    if imageOrder.count > 32 { messageImages.removeValue(forKey: imageOrder.removeFirst()) }
-                } else {
-                    missingImages.insert(pair[0])
-                }
+                if pair[1].utf8.count <= 200_000 { decodeThumbnail(pair, albumPhoto: false) }
+                else { missingImages.insert(pair[0]) }
             } else if previewID == pair[0], pair[1].utf8.count <= 6_000_000 {
                 // Decode full-size previews off the main thread to avoid tap hitches.
                 let encoded = pair[1]
@@ -664,14 +692,8 @@ struct RippleCropPayload: Identifiable {
             thumbOrder.removeAll { !kept.contains($0) }
         }
         if let pair = patch.thumbnail, pair.count == 2, pair[1].utf8.count <= 200_000,
-           album.contains(where: { $0.id == pair[0] }), let data = Data(base64Encoded: pair[1]),
-           data.count <= 150_000, let image = Self.displayImage(data, maxPixel: 320) {
-            thumbs[pair[0]] = image
-            thumbOrder.removeAll { $0 == pair[0] }
-            thumbOrder.append(pair[0])
-            if thumbOrder.count > 40 {
-                thumbs.removeValue(forKey: thumbOrder.removeFirst())
-            }
+           album.contains(where: { $0.id == pair[0] }) {
+            decodeThumbnail(pair, albumPhoto: true)
         }
         if let pair = patch.wallpaperFull, pair.count == 2, pair[1].utf8.count <= 10_000_000,
            album.contains(where: { $0.id == pair[0] }) {

@@ -118,7 +118,7 @@ struct RippleChat: View {
     @State private var drawer = false
     @State private var settings = false
     @State private var pendingTavern = false
-    @State private var pendingStartCall = false
+    @State private var pendingStartCall: RippleVoiceBinding?
     @State private var voiceStudio = false
     @State private var confirmRemoveCurrent = false
     @StateObject private var call = RippleCallCoordinator()
@@ -285,7 +285,7 @@ struct RippleChat: View {
                 .onValueChange(of: voiceCallEnabled) { enabled in
                     if !enabled {
                         voiceStudio = false
-                        pendingStartCall = false
+                        pendingStartCall = nil
                         if call.isActive { call.hangup() }
                     }
                 }
@@ -329,8 +329,8 @@ struct RippleChat: View {
                     owner: importOwner
                 ))
                 .sheet(isPresented: $voiceStudio, onDismiss: {
-                    if pendingStartCall {
-                        pendingStartCall = false
+                    if let selection = pendingStartCall {
+                        pendingStartCall = nil
                         if RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) {
                             call.start(
                                 scene: scene,
@@ -338,7 +338,7 @@ struct RippleChat: View {
                                 title: meta.title,
                                 sessionID: currentSessionID(meta) ?? "",
                                 serverOrigin: meta.serverOrigin ?? "",
-                                accountKey: meta.accountKey ?? "default"
+                                accountKey: meta.accountKey ?? "default", temporary: selection
                             )
                         }
                     }
@@ -348,8 +348,8 @@ struct RippleChat: View {
                         serverOrigin: meta.serverOrigin ?? "",
                         characterID: currentSessionID(meta) ?? "",
                         characterName: meta.title.isEmpty || meta.title == "新对话" ? "Ripple 助手" : meta.title,
-                        onStartCall: RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) ? {
-                            pendingStartCall = true
+                        onStartCall: RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) ? { selected in
+                            pendingStartCall = selected
                         } : nil,
                         blockPreview: call.isActive
                     )
@@ -956,7 +956,7 @@ private struct RippleDock: View {
                 HStack(alignment: .bottom, spacing: 8) {
                     if meta.mode == "muse" {
                         Button { scene.send("tap", "action-photo") } label: {
-                            RippleIcon(.photo, 21).target
+                            RippleIcon(.photo, 21).target.foregroundStyle(RippleInk.subdued)
                                 .rippleGlassCircle(interactive: true, clear: meta.photo == true)
                         }
                         .accessibilityLabel("添加图片")
@@ -1064,6 +1064,7 @@ private struct RippleDock: View {
                 if reading { RippleSkeleton.small }
                 else {
                     RippleIcon(.add, 22)
+                        .foregroundStyle(RippleInk.subdued)
                         .rotationEffect(.degrees(tray ? 45 : 0))
                         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: tray)
                 }
@@ -1312,8 +1313,10 @@ struct RipplePhotoPreview: View {
     }
 
     private func clampedOffset(_ raw: CGSize, zoom: CGFloat, in size: CGSize) -> CGSize {
-        let maxX = max(0, (size.width * (zoom - 1)) / 2)
-        let maxY = max(0, (size.height * (zoom - 1)) / 2)
+        guard let image = activeImage, image.size.width > 0, image.size.height > 0 else { return .zero }
+        let fit = min(size.width / image.size.width, size.height / image.size.height)
+        let maxX = max(0, (image.size.width * fit * zoom - size.width) / 2)
+        let maxY = max(0, (image.size.height * fit * zoom - size.height) / 2)
         return CGSize(width: min(maxX, max(-maxX, raw.width)),
                       height: min(maxY, max(-maxY, raw.height)))
     }

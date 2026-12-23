@@ -29,6 +29,26 @@ private struct TimelineViewport: UIViewRepresentable {
         private weak var blankTap: UITapGestureRecognizer?
         private var observations: [NSKeyValueObservation] = []
         private var pending = false
+        private var deferredAnchor = false
+        private var settling = false
+        private var lastVisible: CGFloat = 0
+
+        // Inertia may finish without another size observation. Keep the system delegate.
+        @objc private func panChanged(_ gesture: UIPanGestureRecognizer) {
+            if [.ended, .failed, .cancelled].contains(gesture.state) { settle() }
+        }
+
+        private func settle() {
+            guard !settling else { return }
+            settling = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                guard let self else { return }
+                self.settling = false
+                guard let view = self.scroll, self.window != nil else { return }
+                self.measure()
+                if view.isDecelerating || view.isDragging { self.settle() }
+            }
+        }
 
         private func detachScroll() {
             if let tap = blankTap {
@@ -36,6 +56,9 @@ private struct TimelineViewport: UIViewRepresentable {
                 scroll?.removeGestureRecognizer(tap)
                 blankTap = nil
             }
+            scroll?.panGestureRecognizer.removeTarget(self, action: #selector(panChanged(_:)))
+            deferredAnchor = false
+            lastVisible = 0
             observations.removeAll()
             scroll = nil
         }
@@ -80,15 +103,6 @@ private struct TimelineViewport: UIViewRepresentable {
             }
         }
 
-        private func anchorResize(_ view: UIScrollView) {
-            guard let follow, follow.pinned, !follow.dragging, !view.isDragging,
-                  !view.isDecelerating, view.bounds.height > 0 else { return }
-            let minOffset = -view.adjustedContentInset.top
-            let end = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
-            guard end > minOffset, end > view.contentOffset.y + 1 else { return }
-            view.contentOffset.y = end
-        }
-
         private func measure() {
             guard window != nil, let follow else { return }
             if scroll == nil {
@@ -105,19 +119,15 @@ private struct TimelineViewport: UIViewRepresentable {
                 tap.delegate = self
                 viewport.addGestureRecognizer(tap)
                 blankTap = tap
+                viewport.panGestureRecognizer.addTarget(self, action: #selector(panChanged(_:)))
                 observations = [
                     viewport.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
-                    // Only react to viewport size changes; ignore per-frame scroll origin shifts.
+                    viewport.observe(\.contentInset) { [weak self] _, _ in self?.schedule() },
                     viewport.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
-                        guard let self, change.oldValue?.size != change.newValue?.size else { return }
-                        if change.oldValue?.height != change.newValue?.height {
-                            // iOS 18 anchors during layout. Older scroll views need
-                            // the same adjustment inside UIKit's resize transaction.
-                            if #unavailable(iOS 18.0) {
-                                self.anchorResize(view)
-                            }
+                        if change.oldValue?.size != change.newValue?.size ||
+                            view.isTracking || view.isDecelerating || self?.follow?.pinned == false {
+                            self?.schedule()
                         }
-                        self.schedule()
                     }
                 ]
             }
@@ -125,13 +135,24 @@ private struct TimelineViewport: UIViewRepresentable {
             let top = scroll.adjustedContentInset.top
             let visible = scroll.bounds.height - top - scroll.adjustedContentInset.bottom
             let content = CGRect(origin: CGPoint(x: 0, y: -(scroll.contentOffset.y + top)), size: scroll.contentSize)
-            let contentChanged = content.height != follow.contentHeight
-            // Resize-only corrections are already handled in the layout pass.
-            // Never jump a second time on the following run-loop iteration.
-            guard follow.needsAnchor(frame: content, viewport: visible), contentChanged,
-                  !scroll.isDragging, !scroll.isDecelerating else { return }
-            let end = CGPoint(x: scroll.contentOffset.x, y: scroll.contentSize.height - visible - top)
-            scroll.setContentOffset(end, animated: false)
+            guard visible > 1, content.height > 0 else { return }
+            let resized = abs(lastVisible - visible) > 0.5 || abs(content.height - follow.contentHeight) > 0.5
+            lastVisible = visible
+            _ = follow.needsAnchor(frame: content, viewport: visible)
+            let end = max(-top, content.height - visible - top)
+            let gap = end - scroll.contentOffset.y
+            if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || follow.dragging {
+                deferredAnchor = follow.pinned && (deferredAnchor || resized)
+                if resized { settle() }
+                return
+            }
+            // Use a single bottom anchor. Overshooting the last lazy row during
+            // a keyboard resize can otherwise leave the visible region blank.
+            let correction = (follow.pinned && (resized || deferredAnchor)) || gap < -1
+            deferredAnchor = false
+            guard correction, abs(gap) > 1 else { return }
+            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: end), animated: false)
+            follow.measure(0)
         }
     }
 }
@@ -205,18 +226,6 @@ final class TimelineFollow: ObservableObject {
     }
 }
 
-private extension View {
-    @ViewBuilder func trackKeyboard(pinned: Bool) -> some View {
-        // Anchor the content in the same layout pass as the keyboard resize.
-        // Changing initialOffset or alignment would also move short messages.
-        if #available(iOS 18.0, *) {
-            self.defaultScrollAnchor(pinned ? .bottom : nil, for: .sizeChanges)
-        } else {
-            self
-        }
-    }
-}
-
 extension RippleLine {
     var offersToolbar: Bool {
         !user && !live && !pending && !text.isEmpty && (museKind ?? "text") == "text" &&
@@ -285,9 +294,7 @@ struct RippleTimeline: View {
                     scene.input.field.endEditing(true)
                 }.allowsHitTesting(false))
             }
-            .trackKeyboard(pinned: follow.pinned && focus == nil)
             .scrollDismissesKeyboard(.interactively)
-            .rippleScrollEdge()
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Color.clear.frame(height: dockInset).allowsHitTesting(false)
             }
@@ -308,7 +315,8 @@ struct RippleTimeline: View {
                 if let target = focus, lines.contains(where: { $0.id == target }) {
                     follow.pause()
                     proxy.scrollTo(target, anchor: .center)
-                } else if let anchor = paging {
+                } else if let anchor = paging, lines.first?.id != anchor {
+                    // Tail deltas must not consume a history request's anchor.
                     paging = nil
                     guard lines.contains(where: { $0.id == anchor }) else { return }
                     proxy.scrollTo(anchor, anchor: .top)

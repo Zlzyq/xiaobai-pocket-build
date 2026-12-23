@@ -93,10 +93,14 @@ struct RipplePersonalityProfile: Identifiable, Equatable {
 
 final class RippleSentenceChunker {
     private var buffer = ""
+    private var spokenTail = ""
+    private var skippingCode = false
     private(set) var nextSeq = 1
 
     func reset() {
         buffer = ""
+        spokenTail = ""
+        skippingCode = false
         nextSeq = 1
     }
 
@@ -112,8 +116,11 @@ final class RippleSentenceChunker {
 
     private func drain(force: Bool) -> [(seq: Int, text: String)] {
         // Parse fences and inline paired *action* spans locally so stray '*' (bullets/math) never mute remaining speech.
-        var spoken = ""
-        var insideCodeFence = false
+        // Only retain a possible delimiter or unfinished action between deltas.
+        // Completed speech must not wait for an entire code block to arrive.
+        var spoken = spokenTail
+        spokenTail = ""
+        var insideCodeFence = skippingCode
         var i = buffer.startIndex
         while i < buffer.endIndex {
             if buffer[i...].hasPrefix("```") {
@@ -121,6 +128,7 @@ final class RippleSentenceChunker {
                 i = buffer.index(i, offsetBy: 3)
                 continue
             }
+            if !force && buffer[i].asciiValue == 96 && buffer.distance(from: i, to: buffer.endIndex) < 3 { break }
             if insideCodeFence {
                 i = buffer.index(after: i)
                 continue
@@ -140,8 +148,7 @@ final class RippleSentenceChunker {
                     continue
                 }
                 if !force && buffer[nextIdx..<lineEnd].count < 80 && lineEnd == buffer.endIndex {
-                    // Hold short trailing segment briefly in case closing '*' arrives in next chunk.
-                    return []
+                    break
                 }
                 spoken.append(ch)
                 i = nextIdx
@@ -150,10 +157,8 @@ final class RippleSentenceChunker {
             spoken.append(ch)
             i = buffer.index(after: i)
         }
-        if insideCodeFence && !force {
-            return []
-        }
-        buffer = ""
+        skippingCode = insideCodeFence && !force
+        buffer = String(buffer[i...])
         let boundaries: Set<Character> = ["。", "！", "？", "；", "\n", "!", "?", ";"]
         var out: [(Int, String)] = []
         var chunk = ""
@@ -181,7 +186,7 @@ final class RippleSentenceChunker {
                     nextSeq += 1
                 }
             } else {
-                buffer = remainder
+                spokenTail = remainder
             }
         }
         return out

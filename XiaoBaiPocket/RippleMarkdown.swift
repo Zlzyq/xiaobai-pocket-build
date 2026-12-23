@@ -87,17 +87,23 @@ enum RippleBlock: Equatable {
                 }) {
                     flush()
                     let width = header.count
+                    let start = i - 1
                     var rows = [header]
+                    var overflow = width > 32
                     i += 1
                     while i < lines.count {
                         let candidate = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !candidate.isEmpty, candidate.contains("|") else { break }
-                        var parsed = cells(candidate)
-                        if parsed.count < width { parsed.append(contentsOf: Array(repeating: "", count: width - parsed.count)) }
-                        rows.append(Array(parsed.prefix(width)))
+                        // Bound the grid before allocating any padded cells.
+                        if overflow || (rows.count + 1) * width > 600 {
+                            overflow = true
+                        } else {
+                            rows.append(Array(cells(candidate).prefix(width)))
+                        }
                         i += 1
                     }
-                    result.append(.table(rows))
+                    if overflow { result.append(.code("表格原文", lines[start..<i].joined(separator: "\n"))) }
+                    else { result.append(.table(rows)) }
                     continue
                 }
             }

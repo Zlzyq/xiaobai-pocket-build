@@ -411,7 +411,22 @@ final class RippleComposer: UIView, UITextViewDelegate {
         } else if let cached = textSize, cached.width == w, cached.lineHeight == lineHeight {
             needed = cached.height
         } else {
-            needed = editor.sizeThatFits(CGSize(width: w, height: CGFloat.greatestFiniteMagnitude)).height
+            // Bound layout to a prefix once the draft already fills the editor.
+            // Do not truncate the text itself, including a marked IME range.
+            if editor.textStorage.length > 2048 {
+                let probe = NSTextStorage(attributedString: editor.textStorage.attributedSubstring(from: NSRange(location: 0, length: 2048)))
+                let manager = NSLayoutManager()
+                let container = NSTextContainer(size: CGSize(width: max(1, w - 10), height: 160))
+                container.lineFragmentPadding = editor.textContainer.lineFragmentPadding
+                probe.addLayoutManager(manager)
+                manager.addTextContainer(container)
+                manager.ensureLayout(for: container)
+                let range = manager.glyphRange(for: container)
+                let clipped = NSMaxRange(range) < manager.numberOfGlyphs
+                needed = clipped ? 160 : editor.sizeThatFits(CGSize(width: w, height: 160)).height
+            } else {
+                needed = editor.sizeThatFits(CGSize(width: w, height: 160)).height
+            }
             textSize = (w, lineHeight, needed)
         }
         // UITextView can keep the previous row's vertical offset after

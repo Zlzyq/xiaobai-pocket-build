@@ -34,6 +34,13 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(speech.push("**world**!").first?.text == "Hello world!")
         precondition(speech.push("*微笑*你好。").first?.text == "你好。")
         precondition(speech.finish().isEmpty)
+        let fence = String(repeating: "\u{60}", count: 3)
+        precondition(speech.push("先播完这句。" + fence + "swift\n").first?.text == "先播完这句。")
+        precondition(speech.push("let hidden = 1\n").isEmpty)
+        precondition(speech.push(fence + "第二句。").first?.text == "第二句。")
+        precondition(speech.finish().isEmpty)
+        let huge = String(repeating: "A|", count: 100) + "\n" + String(repeating: "---|", count: 100) + "\n|内容|"
+        precondition(RippleBlock.parse(huge) == [.code("表格原文", huge)])
         let window = UIWindow(frame: UIScreen.main.bounds)
         self.window = window
         window.overrideUserInterfaceStyle = .dark
@@ -207,7 +214,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard scene.input.field.window != nil, scene.input.field.bounds.width > 120 else { fatalError("Input is offscreen") }
             guard let editor = scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { fatalError("Missing chat editor") }
-            let draft = editor.text
+            let draft = "再帮我规划一下路线吧"
+            precondition(editor.text == draft)
             await checkTray(editor)
             precondition(editor.text == draft)
             let history = (0..<14).map { line("history-\($0)", "沿海步道的第 \($0 + 1) 个观景点", $0.isMultiple(of: 2)) }
@@ -235,7 +243,22 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 if stableFrames >= 6 { break }
             }
             recordViewport("initial")
-            let resting = list.contentOffset.y
+            // Reopen the keyboard at the end of a long list. Capture the actual
+            // viewport after the list has scrolled away and returned.
+            editor.resignFirstResponder()
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            list.setContentOffset(CGPoint(x: 0, y: max(-list.adjustedContentInset.top,
+                list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.height)), animated: false)
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            await capture("bottom-before-keyboard")
+            await traceFocus(editor, "reopen-at-bottom")
+            recordViewport("reopened")
+            await capture("bottom-keyboard-reopened")
+            precondition(editor.isFirstResponder && list.window != nil && list.bounds.height > 100)
+            precondition(scene.lines.count == history.count && abs(distanceToEnd()) <= 1)
+            let resting = list.bounds.maxY - list.adjustedContentInset.bottom
             let bottomVisible = abs(distanceToEnd()) <= 1
             let initialHeight = scene.input.height
             for draft in ["我", "我在", "我在海边", "我在海边🌊"] {
@@ -244,7 +267,9 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 precondition(abs(scene.input.height - initialHeight) <= 1)
                 recordViewport("single-line")
-                precondition(abs(list.contentOffset.y - resting) <= 1, "Typing moved timeline by \(list.contentOffset.y - resting)")
+                // The Chinese suggestion strip may legitimately resize the viewport.
+                let bottom = list.bounds.maxY - list.adjustedContentInset.bottom
+                precondition(abs(bottom - resting) <= 1 && abs(distanceToEnd()) <= 1, "Typing displaced the bottom row")
             }
             editor.text = "第一行\n第二行"
             editor.selectedRange = NSRange(location: editor.text.utf16.count, length: 0)
@@ -1025,7 +1050,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         let data = UIGraphicsImageRenderer(bounds: surface.bounds, format: format).pngData { _ in
             surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
         }
-        try? data.write(to: directory.appendingPathComponent(name + ".png"))
+        do { try data.write(to: directory.appendingPathComponent(name + ".png")) }
+        catch { fatalError("Could not write preview: " + name) }
     }
 
     private func line(_ id: String, _ text: String, _ user: Bool) -> [String:Any] {

@@ -591,7 +591,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         !local && (mode == "life" || mode == "dsh")
     }
 
-    func start(scene: RippleScene, mode: String, title: String, sessionID: String, serverOrigin: String, accountKey: String) {
+    func start(scene: RippleScene, mode: String, title: String, sessionID: String, serverOrigin: String, accountKey: String, temporary: RippleVoiceBinding? = nil) {
         guard let catalog = RippleVoiceCatalog.bundled else {
             statusHint = "声线配置暂不可用"
             return
@@ -620,7 +620,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         self.characterID = sessionID
         self.createdSessionAdopted = false
         self.targetTitle = title.isEmpty || title == "新对话" ? (mode == "dsh" ? "电脑 DSH" : "Ripple 助手") : title
-        self.binding = RippleVoiceStore.shared.load(
+        self.binding = temporary ?? RippleVoiceStore.shared.load(
             account: self.accountKey, server: self.serverOrigin, characterID: sessionID, catalog: catalog
         ).binding
         self.nextBinding = nil
@@ -1236,7 +1236,7 @@ struct RippleVoiceStudioView: View {
     let characterID: String
     let characterName: String
     var onApplied: ((RippleVoiceBinding) -> Void)? = nil
-    var onStartCall: (() -> Void)? = nil
+    var onStartCall: ((RippleVoiceBinding) -> Void)? = nil
     var blockPreview: Bool = false
 
     @Environment(\.dismiss) private var dismiss
@@ -1300,7 +1300,7 @@ struct RippleVoiceStudioView: View {
                         Button {
                             synthesizer.stop()
                             playingID = nil
-                            onStartCall()
+                            onStartCall(draftBinding)
                             dismiss()
                         } label: {
                             Label("开始通话", systemImage: "phone")
