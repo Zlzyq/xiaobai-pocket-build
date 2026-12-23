@@ -19,6 +19,9 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         // Exercise the bundled catalog and call state without requesting microphone access.
         guard let catalog = RippleVoiceCatalog.bundled else { fatalError("Missing voice catalog") }
         precondition(catalog.voice(id: catalog.defaultVoice) != nil)
+        precondition(RippleCallCoordinator.canStartLiveCall(mode: "dsh", local: false))
+        precondition(!RippleCallCoordinator.canStartLiveCall(mode: "dsh", local: true))
+        precondition(!RippleCallCoordinator.canStartLiveCall(mode: "muse", local: false))
         let call = RippleVoiceCallStateMachine()
         for event in ["start", "ready", "final", "play", "interrupt", "mute", "resume", "end"] {
             precondition(call.transition(event), "Unexpected voice transition: \(event)")

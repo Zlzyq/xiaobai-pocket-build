@@ -294,7 +294,11 @@ struct RippleChat: View {
                 .environment(\.rippleDockInset, dockHeight)
                 .tint(tint)
                 .ignoresSafeArea(.keyboard),
-            dock: RippleDock(scene: scene, input: scene.input, meta: meta)
+            dock: RippleDock(scene: scene, input: scene.input, meta: meta, openCall: {
+                call.start(scene: scene, mode: meta.mode, title: meta.title,
+                           sessionID: currentSessionID(meta) ?? "", serverOrigin: meta.serverOrigin ?? "",
+                           accountKey: meta.accountKey ?? "default")
+            })
                 .tint(tint).ignoresSafeArea(.keyboard).accessibilityIdentifier("ripple.dock"),
             onDockHeight: { height in
                 if abs(height - dockHeight) > 0.5 { dockHeight = height }
@@ -742,6 +746,7 @@ private struct RippleDock: View {
     @ObservedObject var scene: RippleScene
     @ObservedObject var input: RippleInput
     let meta: RippleMeta
+    let openCall: () -> Void
     @State private var tray = false
     @State private var camera = false
     @State private var importer = false
@@ -814,13 +819,27 @@ private struct RippleDock: View {
                         // The UIKit editor already reserves the trailing 44 pt
                         // for Send/Stop. Reuse it for the mic button in both modes
                         // so typing never shifts the text view width.
-                        if !input.hasText && !meta.streaming { microphone }
+                        if !input.hasText && !meta.streaming && scene.attachments.isEmpty { microphone }
                     }
                 if meta.mode == "muse" {
                     Button { scene.send("tap", "action-photo") } label: {
                         RippleIcon(.photo).target
                     }.accessibilityLabel("添加图片")
-                } else { additions }
+                } else {
+                    if !input.hasText && !meta.streaming && scene.attachments.isEmpty &&
+                        RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) {
+                        Button(action: openCall) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .frame(width: 38, height: 38).background(Color.primary, in: Circle())
+                                .frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .accessibilityLabel(meta.desktop ? "与电脑 DSH 通话" : "开始语音通话")
+                        .accessibilityIdentifier("ripple.dockCall")
+                    }
+                    additions
+                }
             }
             .padding(6)
             .rippleSurface(27)

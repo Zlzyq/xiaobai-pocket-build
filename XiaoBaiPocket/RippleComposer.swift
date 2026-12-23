@@ -114,6 +114,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
     private var attached = false
     private var streaming = false
     private var submitting = false
+    private var awaitingRevision = -1
     var focusChanged: ((Bool) -> Void)?
 
     // The composer and its text view are separate responders. UIKit exchanges
@@ -426,7 +427,19 @@ final class RippleComposer: UIView, UITextViewDelegate {
         RippleHaptic.light()
         submitting = true
         action.isEnabled = false
+        // A submit is a distinct event even when the last keystroke already reached WebKit.
+        revision += 1
+        let sentOwner = owner
+        let sentRevision = revision
+        awaitingRevision = sentRevision
         emit("submit")
+        // Recover the control after a lost acknowledgement. Never resend on a timer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.owner == sentOwner, self.submitting,
+                  self.awaitingRevision == sentRevision else { return }
+            self.submitting = false
+            self.refresh()
+        }
     }
 
     func reset() {
@@ -472,7 +485,10 @@ final class RippleComposer: UIView, UITextViewDelegate {
         // The native host follows the keyboard. Ignore the hidden HTML field geometry.
         if state["scene"] as? Bool != true { frame = box }
         isHidden = false
-        if state["ack"] as? Bool == true { submitting = false; action.isEnabled = true }
+        if state["ack"] as? Bool == true, (state["revision"] as? Int ?? -1) >= awaitingRevision {
+            submitting = false
+            action.isEnabled = true
+        }
         guard changed || (state["revision"] as? Int ?? 0) >= revision else { return }
         let value = state["text"] as? String ?? ""
         hint.text = voice == nil ? (state["placeholder"] as? String ?? "发消息…") : "发消息或按住说话"

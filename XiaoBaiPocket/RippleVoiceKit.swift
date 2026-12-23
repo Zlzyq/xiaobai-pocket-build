@@ -221,11 +221,15 @@ final class RippleVoiceStore {
         }
         let utterance = AVSpeechUtterance(string: cleaned)
         utterance.voice = Self.pickSystemVoice(for: voice, locale: locale)
-        let emotionRateBias: Float = emotion == .cheerful ? 0.03 : emotion == .soft ? -0.04 : 0
-        let scaledRate = AVSpeechUtteranceDefaultSpeechRate * Float(max(0.85, min(1.15, voice.rate))) + emotionRateBias
+        let stored = UserDefaults.standard.double(forKey: "ripple.speech.speed")
+        let speed = Float(stored == 0 ? 1 : min(1.25, max(0.75, stored)))
+        let emotionRateBias: Float = emotion == .cheerful ? 0.012 : emotion == .soft ? -0.015 : 0
+        let scaledRate = AVSpeechUtteranceDefaultSpeechRate * speed * Float(max(0.94, min(1.04, voice.rate))) + emotionRateBias
         utterance.rate = max(AVSpeechUtteranceMinimumSpeechRate, min(AVSpeechUtteranceMaximumSpeechRate, scaledRate))
-        let emotionPitchBias: Float = emotion == .cheerful ? 0.05 : emotion == .calm ? -0.03 : 0
-        utterance.pitchMultiplier = max(0.5, min(2.0, voice.previewPitch + emotionPitchBias))
+        let emotionPitchBias: Float = emotion == .cheerful ? 0.012 : emotion == .calm ? -0.01 : 0
+        // Keep the recorded timbre close to its native pitch instead of shifting it by a large interval.
+        utterance.pitchMultiplier = 1 + (voice.previewPitch - 1) * 0.22 + emotionPitchBias
+        utterance.postUtteranceDelay = cleaned.hasSuffix("，") ? 0.04 : 0.10
         activeToken = token
         activeUtterance = utterance
         synthesizer.speak(utterance)
@@ -269,8 +273,9 @@ final class RippleVoiceStore {
             if lhs.quality != rhs.quality { return lhs.quality.rawValue > rhs.quality.rawValue }
             return lhs.identifier < rhs.identifier
         }
-        let female = sorted.filter { $0.gender == .female }
-        let pool = female.isEmpty ? sorted : female
+        let top = sorted.filter { $0.quality == sorted.first?.quality }
+        let female = top.filter { $0.gender == .female }
+        let pool = female.isEmpty ? top : female
         cachedPool = pool
         return pool
     }
@@ -278,14 +283,13 @@ final class RippleVoiceStore {
     static func availabilitySummary(refresh: Bool = false) -> String {
         if !refresh, let cachedSummary { return cachedSummary }
         let pool = systemVoicePool(refresh: refresh)
-        let distinct = Set(pool.map(\.identifier)).count
         let summary: String
-        if distinct == 0 {
-            summary = "当前设备未检测到中文系统音色，仅显示预览文案。"
-        } else if distinct < 6 {
-            summary = "当前设备可用中文系统音色仅 \(distinct) 种，6 组试听可能复用同一音色并仅做语速/音高微调。"
+        if let best = pool.first {
+            let quality = best.quality == .premium ? "优质" : (best.quality == .enhanced ? "增强" : "标准")
+            summary = "普通话 · \(quality)音质，当前可选 \(pool.count) 种系统声音。"
+                + (best.quality == .default ? "可在 iPhone 辅助功能的朗读声音设置中下载增强音质。" : "")
         } else {
-            summary = "已检测到 \(distinct) 种可用中文系统音色（试听预览，非最终定制声线模型）。"
+            summary = "没有找到中文系统声音，请先在系统设置中下载普通话声音。"
         }
         cachedSummary = summary
         return summary
@@ -451,7 +455,6 @@ final class RippleVoiceCallStateMachine: ObservableObject {
     private var ttsWatchdog: DispatchWorkItem?
     private var routePaused = false
     private weak var boundScene: RippleScene?
-    private var nextCallSeq = 1
     private var sessionBridgeID = "c1"
     private var pendingUserText = ""
     private var nextBinding: RippleVoiceBinding?
@@ -468,7 +471,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
     }
 
     static func canStartLiveCall(mode: String, local: Bool) -> Bool {
-        !local && mode == "life"
+        !local && (mode == "life" || mode == "dsh")
     }
 
     func start(scene: RippleScene, mode: String, title: String, sessionID: String, serverOrigin: String, accountKey: String) {
@@ -493,7 +496,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         self.serverOrigin = serverOrigin
         self.characterID = sessionID
         self.createdSessionAdopted = false
-        self.targetTitle = title.isEmpty || title == "新对话" ? "Ripple 助手" : title
+        self.targetTitle = title.isEmpty || title == "新对话" ? (mode == "dsh" ? "电脑 DSH" : "Ripple 助手") : title
         self.binding = RippleVoiceStore.shared.load(
             account: self.accountKey, server: self.serverOrigin, characterID: sessionID, catalog: catalog
         ).binding
@@ -514,8 +517,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         self.chunker.reset()
         self.vad.reset()
 
-        let anonymousID = "c\(nextCallSeq)"
-        nextCallSeq += 1
+        let anonymousID = "c" + UUID().uuidString
         sessionBridgeID = anonymousID
         machine.reset(callID: anonymousID)
         _ = machine.transition("start")
@@ -877,6 +879,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
             return
         }
         var payload: [String: Any] = [
+            "mode": boundMode,
             "callId": sessionBridgeID,
             "turnId": turnID,
             "text": text,
@@ -1008,7 +1011,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
 private struct RippleRoutePicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
-        view.tintColor = .white
+        view.tintColor = .label
         view.activeTintColor = .systemBlue
         view.prioritizesVideoDevices = false
         view.accessibilityLabel = "切换音频输出设备"
@@ -1126,6 +1129,7 @@ struct RippleVoiceStudioView: View {
     @State private var playingID: String?
     @State private var unknownWarning = false
     @State private var statusMessage = ""
+    @AppStorage("ripple.speech.speed") private var speechSpeed = 1.0
     @State private var voiceSummary = ""
     @State private var loadedOnce = false
     @StateObject private var synthesizer = RippleSystemVoiceSynthesizer()
@@ -1176,9 +1180,7 @@ struct RippleVoiceStudioView: View {
         .presentationDragIndicator(.visible)
         .onAppear {
             synthesizer.onFinished = { token in if playingID == token { playingID = nil } }
-            if voiceSummary.isEmpty {
-                voiceSummary = RippleSystemVoiceSynthesizer.availabilitySummary()
-            }
+            voiceSummary = RippleSystemVoiceSynthesizer.availabilitySummary(refresh: true)
             if !loadedOnce {
                 loadedOnce = true
                 scope = characterID.isEmpty ? .global : .session
@@ -1224,14 +1226,24 @@ struct RippleVoiceStudioView: View {
                     }
                     .pickerStyle(.segmented)
                 } footer: {
-                    Text(scope == .global ? "所有未单独设置的日常会话都会使用全局默认声线。" : "仅对「\(characterName)」生效，可随时恢复跟随全局默认。")
+                    Text(scope == .global ? "所有未单独设置的日常和电脑会话都会使用全局默认声线。" : "仅对「\(characterName)」生效，可随时恢复跟随全局默认。")
                 }
+            }
+
+            Section {
+                HStack {
+                    Text("朗读速度")
+                    Spacer()
+                    Text(String(format: "%.2f×", speechSpeed)).monospacedDigit()
+                }
+                Slider(value: $speechSpeed, in: 0.75...1.25, step: 0.05)
+                    .accessibilityLabel("朗读速度")
             }
 
             Section {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)
-                    Text((voiceSummary.isEmpty ? "正在检查设备中文系统音色…" : voiceSummary) + " 语音服务与聊天模型独立，可随时更换。" + (blockPreview ? "通话中已暂停试听，避免声音串入麦克风。" : ""))
+                    Text((voiceSummary.isEmpty ? "正在检查设备中文系统音色…" : voiceSummary) + "" + (blockPreview ? "通话中已暂停试听，避免声音串入麦克风。" : ""))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if unknownWarning {
@@ -1411,138 +1423,114 @@ struct RippleVoiceCallView: View {
         self._audioDevices = ObservedObject(wrappedValue: call.audioDevices)
     }
 
-    var body: some View {
-        let tone: Color = call.callState == .muted ? RippleInk.voiceRed :
-            (call.callState == .speaking ? Color.cyan : RippleInk.voiceBlue)
-        let ringScale = 1.0 + CGFloat(min(1.0, max(0.0, call.audioLevel))) * 0.42
+    private var muted: Bool { call.callState == .muted || call.pendingMute }
+    private var responding: Bool { call.callState == .thinking || call.callState == .speaking }
 
-        ZStack {
-            Color(white: 0.04).ignoresSafeArea()
-            RippleVoiceBackdrop(
-                tone: tone,
-                cancelling: call.callState == .muted,
-                level: call.audioLevel
-            )
-            .ignoresSafeArea()
-            .opacity(0.68)
+    private var header: some View {
+        HStack(spacing: 4) {
+            Button(action: call.minimize) {
+                Image(systemName: "chevron.down").frame(width: 44, height: 44)
+            }.accessibilityLabel("最小化通话")
+            VStack(alignment: .leading, spacing: 3) {
+                Text(call.targetTitle).font(.headline).lineLimit(1)
+                Text(call.boundMode == "dsh" ? "电脑 DSH" : "日常助手")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button { call.showCaptions.toggle() } label: {
+                Image(systemName: call.showCaptions ? "captions.bubble.fill" : "captions.bubble")
+                    .frame(width: 44, height: 44)
+            }.accessibilityLabel(call.showCaptions ? "隐藏字幕" : "显示字幕")
+            Button { showingVoiceSwitch = true } label: {
+                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+            }.accessibilityLabel("声线和语速")
+            #if DEBUG
+            Button {
+                UIPasteboard.general.string = call.machine.encodedTrace()
+                traceCopied = true
+            } label: {
+                Image(systemName: traceCopied ? "checkmark" : "doc.text").frame(width: 44, height: 44)
+            }.accessibilityLabel("复制匿名通话记录")
+            #endif
+        }
+        .foregroundStyle(.primary).padding(.horizontal, 12)
+    }
 
-            VStack(spacing: 14) {
-                HStack {
-                    Button { call.minimize() } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(.white.opacity(0.14), in: Circle())
-                    }
-                    .accessibilityLabel("最小化通话")
-                    Spacer()
-                    Text(call.isOnDeviceASR ? "实时通话 · 离线识别" : "实时通话")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(.white.opacity(0.14), in: Capsule())
-                    Spacer()
-                    #if DEBUG
-                    Button {
-                        UIPasteboard.general.string = call.machine.encodedTrace()
-                        traceCopied = true
-                        RippleHaptic.light()
-                    } label: {
-                        Image(systemName: traceCopied ? "checkmark" : "doc.text")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 44, height: 44)
-                            .background(.white.opacity(0.14), in: Circle())
-                    }
-                    .accessibilityLabel("复制匿名通话记录")
-                    #else
-                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
-                    #endif
-                }
-                .padding(.horizontal, 16)
-
-                ScrollView(showsIndicators: false) {
-                    VStack(spacing: 16) {
-                        ZStack {
-                            Circle()
-                                .strokeBorder(.white.opacity(0.22), lineWidth: 1.5)
-                                .frame(width: 140, height: 140)
-                                .scaleEffect(reduceMotion ? 1.0 : ringScale)
-                                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: ringScale)
-                            Circle()
-                                .fill(.white.opacity(0.14))
-                                .frame(width: 104, height: 104)
-                            Text(String(call.targetTitle.prefix(1)))
-                                .font(.system(size: 44, weight: .semibold))
-                                .foregroundStyle(.white)
-                        }
-                        .padding(.top, 12)
-
-                        VStack(spacing: 6) {
-                            Text(call.targetTitle).font(.title2.bold()).foregroundStyle(.white)
-                                .accessibilityAddTraits(.isHeader)
-                            if let voice = call.activeVoiceProfile {
-                                let pLabel = call.binding.styleMode == .off ? "只换声音" : (call.activePersonalityProfile?.title ?? "轻微")
-                                Text("\(voice.name) · \(voice.nickname)（\(pLabel)）")
-                                    .font(.footnote).foregroundStyle(.white.opacity(0.84))
-                            }
-                            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                                Text(call.callState == .connecting ? call.callState.label : "\(call.callState.label) · \(elapsed(call.readyDate))")
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(.white.opacity(0.92))
-                            }
-                        }
-
-                        if call.showCaptions {
-                            VStack(spacing: 8) {
-                                if !call.liveUserCaption.isEmpty {
-                                    Text("你：\(call.liveUserCaption)")
-                                        .font(.footnote)
-                                        .foregroundStyle(.white.opacity(0.85))
-                                }
-                                Text(call.liveAssistantCaption.isEmpty ? call.statusHint : call.liveAssistantCaption)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: 420)
-                            .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .padding(.horizontal, 16)
+    private var voiceIndicator: some View {
+        let level = CGFloat(min(1, max(0, call.audioLevel)))
+        let palette: [Color] = muted ? [.white, .gray, .secondary] :
+            [.white, Color(red: 0.68, green: 0.96, blue: 1), .cyan, Color.indigo]
+        return VStack(spacing: 18) {
+            ZStack {
+                Circle().fill(RadialGradient(colors: palette, center: .topLeading, startRadius: 6, endRadius: 184))
+                    .shadow(color: Color.cyan.opacity(muted ? 0 : 0.16), radius: 25, y: 12)
+                if muted {
+                    Image(systemName: "mic.slash.fill").font(.largeTitle).foregroundStyle(.white)
+                } else {
+                    HStack(spacing: 5) {
+                        ForEach(0..<5, id: \.self) { index in
+                            Capsule().fill(.white)
+                                .frame(width: 6, height: (index == 2 ? 36 : (index.isMultiple(of: 2) ? 14 : 26)) + level * 24)
                         }
                     }
-                    .frame(maxWidth: .infinity)
                 }
-
-                VStack(spacing: 12) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { callPrimaryPills }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) { callPrimaryPills }
-                            .padding(.horizontal, 16)
-                    }
-
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 8) { callControlButtons }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 10)], spacing: 10) { callControlButtons }
-                            .padding(.horizontal, 12)
-                    }
-                    .padding(.horizontal, 12)
-
-                    Button {
-                        withAnimation(reduceMotion ? nil : .default) { call.showCaptions.toggle() }
-                    } label: {
-                        Text(call.showCaptions ? "隐藏字幕" : "显示字幕")
-                            .font(.caption).foregroundStyle(.white.opacity(0.85))
-                            .frame(minHeight: 44)
-                            .padding(.horizontal, 16)
-                    }
-                }
-                .padding(.bottom, 12)
+            }
+            .frame(width: 146, height: 146)
+            .scaleEffect(reduceMotion || muted ? 1 : 1 + level * 0.10)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: level)
+            .accessibilityHidden(true)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text("\(call.callState.label) · \(elapsed(call.readyDate))")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
             }
         }
+    }
+
+    private var transcript: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if call.showCaptions && !call.liveUserCaption.isEmpty {
+                Text(call.liveUserCaption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .accessibilityLabel("你说，" + call.liveUserCaption)
+            }
+            if call.showCaptions && !call.liveAssistantCaption.isEmpty {
+                Text(call.liveAssistantCaption).font(.title3).lineSpacing(5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !call.statusHint.isEmpty && (call.liveAssistantCaption.isEmpty || !responding) {
+                Text(call.statusHint).font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).multilineTextAlignment(.center)
+            }
+            Color.clear.frame(height: 1).id("caption-end")
+        }.frame(maxWidth: 520).padding(.horizontal, 24)
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            header
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 28) {
+                        voiceIndicator.padding(.top, 42)
+                        transcript
+                    }.frame(maxWidth: .infinity)
+                }
+                .onValueChange(of: call.liveAssistantCaption) { _ in
+                    if call.showCaptions { proxy.scrollTo("caption-end", anchor: .bottom) }
+                }
+            }
+            if responding || call.callState == .listening {
+                Button {
+                    if responding { call.interrupt() } else { call.commitCurrentUtterance() }
+                } label: {
+                    Label(responding ? "打断" : "说完了", systemImage: responding ? "hand.raised" : "arrow.up")
+                        .font(.subheadline.weight(.medium)).padding(.horizontal, 18).frame(minHeight: 44)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
+                }.foregroundStyle(.primary)
+            }
+            controls.padding(.bottom, 12)
+        }
+        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
         .sheet(isPresented: $showingVoiceSwitch) {
             RippleVoiceStudioView(
                 accountKey: call.accountKey,
@@ -1558,73 +1546,26 @@ struct RippleVoiceCallView: View {
         }
     }
 
-    @ViewBuilder private var callPrimaryPills: some View {
-        Button {
-            call.commitCurrentUtterance()
-        } label: {
-            Label("说完了", systemImage: "arrow.up.circle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .background(.white.opacity(0.18), in: Capsule())
+    private var controls: some View {
+        HStack(spacing: 18) {
+            Button(action: call.toggleSpeaker) {
+                Image(systemName: audioDevices.speakerEnabled ? "speaker.wave.3.fill" : "speaker.wave.1")
+                    .frame(width: 46, height: 46)
+            }.accessibilityLabel(audioDevices.speakerEnabled ? "关闭免提" : "开启免提")
+            Button(action: call.toggleMute) {
+                Image(systemName: muted ? "mic.slash.fill" : "mic.fill")
+                    .foregroundStyle(muted ? Color.red : Color.primary)
+                    .frame(width: 62, height: 62)
+                    .background(Color.secondary.opacity(0.16), in: Circle())
+            }.accessibilityLabel(muted ? "打开麦克风" : "静音")
+            Button(action: call.hangup) {
+                Image(systemName: "xmark").foregroundStyle(.white)
+                    .frame(width: 62, height: 62).background(Color.red, in: Circle())
+            }.accessibilityLabel("挂断")
+            RippleRoutePicker().frame(width: 46, height: 46)
+                .accessibilityLabel("音频设备，" + audioDevices.routeName)
         }
-        .disabled(call.callState != .listening)
-
-        Button {
-            call.interrupt()
-        } label: {
-            Label("打断", systemImage: "hand.raised")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 44)
-                .background(.white.opacity(0.18), in: Capsule())
-        }
-        .disabled(call.callState != .thinking && call.callState != .speaking)
-    }
-
-    @ViewBuilder private var callControlButtons: some View {
-        roundButton(
-            title: (call.callState == .muted || call.pendingMute) ? "开麦" : "静音",
-            icon: (call.callState == .muted || call.pendingMute) ? "mic.slash.fill" : "mic.fill",
-            bg: (call.callState == .muted || call.pendingMute) ? .orange : .white.opacity(0.18)
-        ) { call.toggleMute() }
-
-        roundButton(
-            title: audioDevices.speakerEnabled ? "免提" : "路由",
-            icon: audioDevices.speakerEnabled ? "speaker.wave.2.fill" : "ear.fill",
-            bg: audioDevices.speakerEnabled ? .white.opacity(0.32) : .white.opacity(0.14)
-        ) { call.toggleSpeaker() }
-
-        roundButton(title: "声线", icon: "waveform", bg: .white.opacity(0.18)) {
-            showingVoiceSwitch = true
-        }
-
-        VStack(spacing: 4) {
-            RippleRoutePicker()
-                .frame(width: 48, height: 48)
-                .background(.white.opacity(0.18), in: Circle())
-            Text("设备").font(.caption2).foregroundStyle(.white.opacity(0.88))
-        }
-
-        roundButton(title: "挂断", icon: "phone.down.fill", bg: .red) {
-            call.hangup()
-        }
-    }
-
-    private func roundButton(title: String, icon: String, bg: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(bg, in: Circle())
-                Text(title).font(.caption2).foregroundStyle(.white.opacity(0.82)).lineLimit(1)
-            }
-        }
-        .buttonStyle(RipplePress())
+        .foregroundStyle(.primary).font(.title3.weight(.semibold))
     }
 
     private func elapsed(_ date: Date?) -> String {
