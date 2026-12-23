@@ -101,7 +101,9 @@ final class WebViewController: UIViewController {
     private var launchNavigation: WKNavigation?
     private var launchSequence = 0
     private var launchDismissed = false
-    private var suppressLaunchMotion = false
+    private var suppressLaunchMotion: Bool {
+        resolvedLaunchStyle() == "none" || UIAccessibility.isReduceMotionEnabled
+    }
     var pickerRequestID: String?
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
@@ -432,9 +434,13 @@ final class WebViewController: UIViewController {
         return valid.contains(raw) ? raw : "mono"
     }
 
+    private static func validLaunchHex(_ value: String) -> Bool {
+        value.utf8.count == 7 && value.first == "#" && value.dropFirst().allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
     private func resolvedLaunchCustomHex() -> String {
         let raw = (UserDefaults.standard.string(forKey: Self.launchCustomHexKey) ?? "#4D6BFE").trimmingCharacters(in: .whitespacesAndNewlines)
-        return raw.count == 7 && raw.hasPrefix("#") ? raw : "#4D6BFE"
+        return Self.validLaunchHex(raw) ? raw : "#4D6BFE"
     }
 
     private func setupLaunchTransition() {
@@ -493,7 +499,6 @@ final class WebViewController: UIViewController {
         launchCanvas.styleId = style
         launchCanvas.skinId = resolvedLaunchSkin()
         launchCanvas.customHex = resolvedLaunchCustomHex()
-        suppressLaunchMotion = style == "none" || UIAccessibility.isReduceMotionEnabled
         // The local chat already covers the loading page. No hidden display link.
         launchCanvas.isHidden = true
         launchOverlay.isHidden = false
@@ -1302,7 +1307,7 @@ extension WebViewController: WKScriptMessageHandler {
                 UserDefaults.standard.set(skin, forKey: Self.launchSkinKey)
                 launchCanvas.skinId = skin
             }
-            if let rawHex = body["customHex"] as? String, rawHex.hasPrefix("#"), rawHex.count == 7 {
+            if let rawHex = body["customHex"] as? String, Self.validLaunchHex(rawHex) {
                 UserDefaults.standard.set(rawHex, forKey: Self.launchCustomHexKey)
                 launchCanvas.customHex = rawHex
             }

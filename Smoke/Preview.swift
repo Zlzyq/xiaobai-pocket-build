@@ -16,6 +16,19 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        // Exercise the bundled catalog and call state without requesting microphone access.
+        guard let catalog = RippleVoiceCatalog.bundled else { fatalError("Missing voice catalog") }
+        precondition(catalog.voice(id: catalog.defaultVoice) != nil)
+        let call = RippleVoiceCallStateMachine()
+        for event in ["start", "ready", "final", "play", "interrupt", "mute", "resume", "end"] {
+            precondition(call.transition(event), "Unexpected voice transition: \(event)")
+        }
+        precondition(call.turn == 3 && call.state == .ended && !call.transition("ready"))
+        let speech = RippleSentenceChunker()
+        precondition(speech.push("Hello ").isEmpty)
+        precondition(speech.push("**world**!").first?.text == "Hello world!")
+        precondition(speech.push("*微笑*你好。").first?.text == "你好。")
+        precondition(speech.finish().isEmpty)
         let window = UIWindow(frame: UIScreen.main.bounds)
         self.window = window
         window.overrideUserInterfaceStyle = .dark
@@ -138,7 +151,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             precondition(launch.scene.meta?.mode == "life")
             precondition(launch.scene.meta?.retry == true)
             await capture("offline")
-            guard let local = launch.scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+            guard let local = launch.scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { fatalError("Missing offline editor") }
             local.text = "先在这里写点东西"
             launch.scene.input.field.textViewDidChange(local)
             launch.scene.send("tap","new-chat-btn")
@@ -159,12 +172,12 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             // Fresh entry retains only the selected mode and never sends old drafts.
             launch.startFresh()
             precondition(launch.scene.meta?.mode == "dsh" && local.text.isEmpty)
-            guard let packet = launch.beginHandoff() else { return }
+            guard let packet = launch.beginHandoff() else { fatalError("No launch handoff") }
             precondition(packet["draftOnly"] as? Bool == true && (packet["drafts"] as? [[String:Any]])?.count == 1)
             launch.reset()
             window.rootViewController = chatParent
             launch.removeFromSuperview()
-            guard scene.meta?.mode == "life", scene.lines.isEmpty, !scene.input.field.isHidden else { return }
+            guard scene.meta?.mode == "life", scene.lines.isEmpty, !scene.input.field.isHidden else { fatalError("Unexpected chat state") }
             load(true)
             await capture("work")
             load()
@@ -179,15 +192,15 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             // Let simctl capture the separate system keyboard window too.
             try? Data("yes".utf8).write(to: directory.appendingPathComponent("typing"))
             try? await Task.sleep(nanoseconds: 3_500_000_000)
-            guard scene.input.field.window != nil, scene.input.field.bounds.width > 120 else { return }
-            guard let editor = scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+            guard scene.input.field.window != nil, scene.input.field.bounds.width > 120 else { fatalError("Input is offscreen") }
+            guard let editor = scene.input.field.subviews.compactMap({ $0 as? UITextView }).first else { fatalError("Missing chat editor") }
             let draft = editor.text
             await checkTray(editor)
             precondition(editor.text == draft)
             let history = (0..<14).map { line("history-\($0)", "沿海步道的第 \($0 + 1) 个观景点", $0.isMultiple(of: 2)) }
             update(["order":history.map { $0["id"] as! String }, "lines":history])
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let list = timeline(in: host.view) else { return }
+            guard let list = timeline(in: host.view) else { fatalError("Missing timeline") }
             @MainActor func distanceToEnd() -> CGFloat {
                 list.contentSize.height + list.adjustedContentInset.bottom - list.bounds.maxY
             }
@@ -256,7 +269,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             let images = ["partial","stream","rich","code"].compactMap { name in
                 try? Data(contentsOf: directory.appendingPathComponent(name + ".png"))
             }
-            guard Set(images).count == 4 else { return }
+            guard Set(images).count == 4 else { fatalError("Stream snapshots did not change") }
             let cache = RippleMarkdownPrefix()
             let prefix = String(repeating: rich + "\n\n", count: 10)
             for tail in ["一", "一段话", "一段话\n\n- [x] 完成", code, "\r\n新段落", "改写"] {
@@ -277,7 +290,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             await showActivity(question)
             guard scene.input.field.subviews.contains(where: {
                 $0.accessibilityIdentifier == "ripple.stop" && !$0.isHidden
-            }) else { return }
+            }) else { fatalError("Missing stop action") }
             // A short turn must never flash a stop icon, even after a
             // delayed work item from the previous turn would have fired.
             let field = scene.input.field
@@ -288,7 +301,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             try? await Task.sleep(nanoseconds: 450_000_000)
             guard !field.subviews.contains(where: {
                 $0.accessibilityIdentifier == "ripple.stop" && !$0.isHidden
-            }) else { return }
+            }) else { fatalError("Stale stop action") }
             load(true, recording: true)
             update(["order":["1","2"], "lines":[question,answer]])
             scene.meter.level = 0.62
@@ -507,7 +520,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         startTime = CACurrentMediaTime()
         measuredScroll = window.flatMap { timeline(in: $0) }
         let link = CADisplayLink(target: self, selector: #selector(sampleKeyboard))
-        link.preferredFramesPerSecond = window?.screen.maximumFramesPerSecond ?? 60
+        let fps = Float(window?.screen.maximumFramesPerSecond ?? 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
         link.add(to: .main, forMode: .common)
         sampleKeyboard()
         editor.becomeFirstResponder()
@@ -518,8 +532,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         let guide = parent.keyboardLayoutGuide.layoutFrame
         let field = scene.input.field
         let gap = guide.minY - field.convert(field.bounds, to: parent).maxY
-        precondition(abs(gap - 14) <= 1, "Incorrect keyboard gap: \(gap)")
         try? trace.write(to: directory.appendingPathComponent("keyboard.csv"), atomically: true, encoding: .utf8)
+        precondition(abs(gap - 14) <= 1, "Incorrect keyboard gap: \(gap)")
     }
 
     // Exercise the actual responder exchange, including repeated close requests.
@@ -580,7 +594,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         load(true)
         apply(0)
         await capture("dsh-home")
-        guard let editor = field.subviews.compactMap({ $0 as? UITextView }).first else { return }
+        guard let editor = field.subviews.compactMap({ $0 as? UITextView }).first else { fatalError("Missing DSH editor") }
         let width = editor.bounds.width
         precondition(width > 120 && !visible("ripple.send") && field.voice != nil)
         await traceFocus(editor, "home")
@@ -688,7 +702,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         }
         precondition(!field.keyboardTiming.isEmpty, "No keyboard refresh sample")
         load(true)
-        guard let window, let meta = scene.meta else { return }
+        guard let window, let meta = scene.meta else { fatalError("Missing DSH window or metadata") }
         window.rootViewController = UIHostingController(rootView:
             RippleSidebar(scene: scene, meta: meta, close: {}, settings: {})
                 .frame(maxWidth: 340).background(RippleInk.canvas))
@@ -789,10 +803,10 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         window?.overrideUserInterfaceStyle = .dark
         window?.rootViewController = UIHostingController(rootView:
             RippleChat(scene: scene).frame(width: 768, height: 1024).background(RippleInk.canvas))
-        await capture("chat-ipad")
+        await capture("chat-ipad", size: CGSize(width: 768, height: 1024))
         window?.rootViewController = UIHostingController(rootView:
             RippleChat(scene: scene).frame(width: 844, height: 390).background(RippleInk.canvas))
-        await capture("chat-landscape")
+        await capture("chat-landscape", size: CGSize(width: 844, height: 390))
         window?.rootViewController = UIHostingController(rootView:
             RippleChat(scene: scene).environment(\.dynamicTypeSize, .accessibilityExtraExtraLarge).background(RippleInk.canvas))
         await capture("chat-xxl")
@@ -834,15 +848,24 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         return nil
     }
 
-    private func capture(_ name: String) async {
+    private func capture(_ name: String, size: CGSize? = nil) async {
         try? Data(name.utf8).write(to: directory.appendingPathComponent("step"))
         try? await Task.sleep(nanoseconds: 1_250_000_000)
-        guard let window else { return }
+        guard let window else { fatalError("No preview window") }
         window.layoutIfNeeded()
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.5
-        let data = UIGraphicsImageRenderer(bounds: window.bounds, format: format).pngData { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        // A simulated large layout must render from its host, outside the phone's clipping bounds.
+        let surface: UIView = size == nil ? window : (window.rootViewController?.view ?? window)
+        let originalBounds = surface.bounds
+        defer { surface.bounds = originalBounds }
+        if let size {
+            surface.bounds = CGRect(origin: .zero, size: size)
+            surface.setNeedsLayout()
+            surface.layoutIfNeeded()
+        }
+        let data = UIGraphicsImageRenderer(bounds: surface.bounds, format: format).pngData { _ in
+            surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
         }
         try? data.write(to: directory.appendingPathComponent(name + ".png"))
     }

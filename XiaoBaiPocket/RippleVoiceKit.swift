@@ -683,8 +683,15 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         let snapTurn = activeTurnID
         let snapNonce = activeNonce
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isActive, self.callState == .thinking,
+            // The stream may stall after playback starts. Let queued audio finish first.
+            guard let self, self.isActive, !self.streamFinished,
+                  self.callState == .thinking || self.callState == .speaking,
                   self.activeTurnID == snapTurn, self.activeNonce == snapNonce else { return }
+            if self.speakingChunk || !self.speechQueue.isEmpty {
+                self.armTurnWatchdog()
+                return
+            }
+            self.boundScene?.send("callCancel", self.sessionBridgeID, String(snapTurn))
             self.statusHint = "回复超时，已保留当前对话"
             self.completeTurnOrFallback(fallback: true)
         }

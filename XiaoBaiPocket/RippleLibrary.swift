@@ -480,7 +480,7 @@ struct RipplePanel: View {
                 } else {
                     List { RippleChoices(scene: scene, rows: scene.options) }
                 }
-            }.navigationTitle(scene.meta?.panel == "tasks" ? "" : (scene.meta?.panelTitle ?? ""))
+            }.navigationTitle(scene.meta?.panel == "tasks" ? "任务记录" : (scene.meta?.panelTitle ?? ""))
                 .navigationBarTitleDisplayMode(.inline)
                 .overlay(alignment: .top) {
                     if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }

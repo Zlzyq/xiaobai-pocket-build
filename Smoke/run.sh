@@ -40,11 +40,11 @@ DATA=$(xcrun simctl get_app_container "$UDID" com.ripple.preview data)
 export SIMCTL_CHILD_RIPPLE_PREVIEW_RUN="$(uuidgen)"
 RESULTS="$DATA/Documents/$SIMCTL_CHILD_RIPPLE_PREVIEW_RUN"
 mkdir -p "$RESULTS"
-if [[ "${DSH_ONLY:-false}" == true ]]; then
-  xcrun simctl launch "$UDID" com.ripple.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN -dshOnly
-else
-  xcrun simctl launch "$UDID" com.ripple.preview -AppleLanguages '(zh-Hans)' -AppleLocale zh_CN
-fi
+launch_args=(-AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
+if [[ "${DSH_ONLY:-false}" == true ]]; then launch_args+=(-dshOnly); fi
+launch=$(xcrun simctl launch --stderr="$PWD/preview-stderr.log" "$UDID" com.ripple.preview "${launch_args[@]}")
+pid="${launch##*: }"
+echo "$launch"
 for i in {1..150}; do
   if test -f "$RESULTS/typing" && ! test -f previews/keyboard.png; then
     xcrun simctl io "$UDID" screenshot previews/keyboard.png
@@ -54,10 +54,12 @@ for i in {1..150}; do
     STEP=$(cat "$RESULTS/step")
     if [[ "$STEP" != "${LAST_STEP:-}" ]]; then echo "Rendering $STEP"; LAST_STEP=$STEP; fi
   fi
+  if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then break; fi
   sleep 1
 done
 if test -s "$RESULTS/viewport.txt"; then cat "$RESULTS/viewport.txt"; fi
 if ! test -f "$RESULTS/ready"; then
+  tail -40 preview-stderr.log || true
   xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Preview" AND (messageType == error OR messageType == fault)' --style compact | tail -30 || true
   exit 1
 fi
@@ -72,7 +74,7 @@ if [[ "${DSH_ONLY:-false}" == true ]]; then
   exit 0
 fi
 test "$(ls "$RESULTS"/*.png | wc -l)" -ge 25
-for screen in home home-running home-unread chat desktop small small-tasks small-unread tasks activity collapsed summary-light summary-narrow bottom-typing sent-photo file-loading file-retry photos-aspect; do
+for screen in home home-running home-unread chat desktop small small-tasks small-unread tasks activity collapsed summary-light summary-narrow bottom-typing sent-photo file-loading file-retry photos-aspect voice voice-cancel chat-light chat-ipad chat-landscape chat-xxl wallpaper-album; do
   test -s "$RESULTS/$screen.png"
 done
 echo NATIVE_SMOKE_OK

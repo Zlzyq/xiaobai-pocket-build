@@ -269,6 +269,8 @@ final class SpeechCapture {
             try engine.start()
             output("__onNativeSpeechReady", true, turn.id)
         } catch {
+            // Activation can throw before dispose() sees an owned audio session.
+            if !turn.ownsSession { _ = RippleAudioSessionCoordinator.release("dictation") }
             fail(turn, "启动录音失败，请检查麦克风或音频设备")
         }
     }

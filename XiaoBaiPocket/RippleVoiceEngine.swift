@@ -128,6 +128,11 @@ final class RippleSentenceChunker {
             let ch = buffer[i]
             if ch == "*" {
                 let nextIdx = buffer.index(after: i)
+                // Markdown emphasis is spoken text. A single *action* remains silent.
+                if nextIdx < buffer.endIndex, buffer[nextIdx] == "*" {
+                    i = buffer.index(after: nextIdx)
+                    continue
+                }
                 // Only treat *...* as an action span when a closing '*' exists on the same line.
                 let lineEnd = buffer[nextIdx...].firstIndex(of: "\n") ?? buffer.endIndex
                 if let closeIdx = buffer[nextIdx..<lineEnd].firstIndex(of: "*"), closeIdx > nextIdx {
@@ -165,7 +170,8 @@ final class RippleSentenceChunker {
                 }
             }
         }
-        let remainder = chunk.trimmingCharacters(in: .whitespaces)
+        // Preserve word boundaries until all deltas for this sentence arrive.
+        let remainder = chunk
         if !remainder.isEmpty {
             if force {
                 let cleaned = RippleSystemVoiceSynthesizer.stripForSpeech(remainder)
@@ -581,12 +587,15 @@ final class RippleAppleASREngine: NSObject, RippleASREngining {
             node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
                 guard let self, buffer.frameLength > 0 else { return }
                 self.gate.lock()
-                let target = self.tapRequest
-                let curStream = self.activeStreamID
+                // A previous tap can still be draining as the next microphone stream opens.
+                guard self.activeStreamID == streamID, let target = self.tapRequest else {
+                    self.gate.unlock()
+                    return
+                }
                 let now = ProcessInfo.processInfo.systemUptime
-                let shouldMeter = target != nil && curStream == streamID && (now - self.lastMeterTime >= 0.06)
+                let shouldMeter = now - self.lastMeterTime >= 0.06
                 if shouldMeter { self.lastMeterTime = now }
-                target?.append(buffer)
+                target.append(buffer)
                 self.gate.unlock()
                 guard shouldMeter else { return }
                 let count = Int(buffer.frameLength)
@@ -645,7 +654,9 @@ final class RippleAppleASREngine: NSObject, RippleASREngining {
                             DispatchQueue.main.async { [weak self] in self?.onFinal?(tid, hadText) }
                         } else if error.code == 1110 {
                             DispatchQueue.main.async { [weak self] in self?.onEmpty?(tid) }
-                        } else if error.code != 216 {
+                        } else {
+                            // Explicit cancellations already invalidated the stream above.
+                            // An unexpected cancellation still needs to restart listening.
                             DispatchQueue.main.async { [weak self] in self?.onError?(tid, "语音识别中断，请重试", false) }
                         }
                     }
