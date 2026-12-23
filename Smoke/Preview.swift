@@ -256,6 +256,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             await traceFocus(editor, "reopen-at-bottom")
             recordViewport("reopened")
             await capture("bottom-keyboard-reopened")
+            recordViewport("reopened-settled")
             precondition(editor.isFirstResponder && list.window != nil && list.bounds.height > 100)
             precondition(scene.lines.count == history.count && abs(distanceToEnd()) <= 1)
             let resting = list.bounds.maxY - list.adjustedContentInset.bottom
@@ -475,7 +476,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             sentPhoto["media"] = [["id":"sent", "title":"海边", "source":"image"]]
             sentPhoto["documents"] = [["id":"doc","title":"散步路线.pdf","detail":"PDF · 420 KB"]]
             update(["order":["1","2"],"lines":[sentPhoto,answer],"messageThumb":["sent",art.base64EncodedString()]])
-            precondition(scene.messageImages["sent"] != nil)
+            await requireMessageImages(["sent"])
             // Reopening the conversation must also work when the thumbnail
             // arrives in a separate patch, after all text has rendered.
             update(["order":[String]()])
@@ -484,7 +485,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             window.rootViewController = UIHostingController(rootView: RippleChat(scene: scene))
             try? await Task.sleep(nanoseconds: 250_000_000)
             update(["messageThumb":["sent",art.base64EncodedString()]])
-            precondition(scene.messageImages["sent"] != nil)
+            await requireMessageImages(["sent"])
             await capture("sent-photo")
             let doc = scene.lines[0].documents![0]
             var taps = 0
@@ -521,6 +522,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 }
                 update(["messageThumb":[id,bytes.base64EncodedString()]])
             }
+            await requireMessageImages(["wide-img", "tall-img"])
             await capture("photos-aspect")
             update(["recent": (1...3).map { ["id":String($0),"title":"照片","detail":art.base64EncodedString()] }])
             window.rootViewController = UIHostingController(rootView: RippleTray(scene:scene) { _ in })
@@ -539,6 +541,16 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
         }
         return true
+    }
+
+    // Decoding runs off the main actor. Yield so the result can be published
+    // and still fail the fixture if any requested thumbnail never arrives.
+    private func requireMessageImages(_ ids: [String]) async {
+        for _ in 0..<200 {
+            if ids.allSatisfy({ scene.messageImages[$0] != nil }) { return }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(ids.allSatisfy { scene.messageImages[$0] != nil }, "Missing thumbnails: \(ids)")
     }
 
     private var trace = "phase,ms,editorBottom,contentBottom,keyboardTop,gapError\n"
@@ -959,6 +971,10 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         window?.rootViewController = UIHostingController(rootView: NavigationStack {
             RippleAlbum(scene: scene, rotation: .constant("random"))
         })
+        for _ in 0..<200 where scene.thumbs.count < albumItems.count {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        precondition(albumItems.allSatisfy { scene.thumbs[$0["id"] as! String] != nil }, "Incomplete wallpaper album")
         await capture("wallpaper-album")
         if let cropSample = scene.thumbs["w1"] {
             window?.rootViewController = UIHostingController(rootView:

@@ -48,7 +48,7 @@ if [[ "${DSH_ONLY:-false}" == true ]]; then launch_args+=(-dshOnly); fi
 launch=$(xcrun simctl launch --stderr="$PWD/preview-stderr.log" "$UDID" com.ripple.preview "${launch_args[@]}")
 pid="${launch##*: }"
 echo "$launch"
-for i in {1..150}; do
+for i in {1..240}; do
   if test -f "$RESULTS/typing" && ! test -f previews/keyboard.png; then
     xcrun simctl io "$UDID" screenshot previews/keyboard.png
   fi
@@ -63,6 +63,7 @@ done
 if test -s "$RESULTS/viewport.txt"; then cat "$RESULTS/viewport.txt"; fi
 if ! test -f "$RESULTS/ready"; then
   tail -40 preview-stderr.log || true
+  if test -s "$RESULTS/keyboard.csv"; then cp "$RESULTS/keyboard.csv" previews/keyboard.csv; fi
   if compgen -G "$RESULTS/*.png" > /dev/null; then cp "$RESULTS/"*.png previews/; fi
   xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Preview" AND (messageType == error OR messageType == fault)' --style compact | tail -30 || true
   exit 1
