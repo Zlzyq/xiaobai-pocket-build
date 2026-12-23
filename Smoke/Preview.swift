@@ -360,10 +360,23 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 UIColor.systemOrange.setFill()
                 ctx.cgContext.fillEllipse(in: CGRect(x:15,y:20,width:45,height:45))
             }
-            update(["order":["1","2"],"lines":[question,answer],
-                    "attachments":[["id":"pic","title":"图片 1","source":"image"]],
-                    "attachmentThumb":["pic",art.base64EncodedString()]])
-            precondition(scene.attachmentImages.count == 1)
+            let photos = ["pic", "pic2"].map { ["id":$0,"title":$0,"source":"image"] }
+            update(["order":["1","2"],"lines":[question,answer],"attachments":photos])
+            let thumb = art.base64EncodedString()
+            update(["attachmentThumb":["pic",thumb]])
+            scene.trimPreviews()
+            update(["attachmentThumb":["pic2",thumb]])
+            for _ in 0..<100 where scene.attachmentImages["pic2"] == nil {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            precondition(scene.attachmentImages["pic"] == nil && scene.attachmentImages["pic2"] != nil)
+            scene.trimPreviews()
+            for id in ["pic2","pic"] { update(["attachmentThumb":[id,thumb]]) }
+            for _ in 0..<100 where scene.attachmentImages.count < 2 {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            precondition(scene.attachmentImages.count == 2)
+            update(["attachments":[photos[0]]])
             await capture("attachment")
             update(["attachments":[]])
             precondition(scene.attachmentImages.isEmpty)

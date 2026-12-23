@@ -372,7 +372,12 @@ struct RippleCropPayload: Identifiable {
     private var previewDecodeTask: Task<Void, Never>?
     private var wallpaperDecodeTask: Task<Void, Never>?
     private var recentDecodeTask: Task<Void, Never>?
-    private var thumbDecodeTask: Task<Void, Never>?
+    private var thumbDecodeTasks: [String: Task<Void, Never>] = [:]
+
+    private func cancelThumbDecodes() {
+        for task in thumbDecodeTasks.values { task.cancel() }
+        thumbDecodeTasks.removeAll()
+    }
 
     // Bind imports to the chat that opened the picker. Do not silently
     // deliver late attachment reads to another conversation.
@@ -424,7 +429,7 @@ struct RippleCropPayload: Identifiable {
         previewDecodeTask?.cancel(); previewDecodeTask = nil
         wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
         recentDecodeTask?.cancel(); recentDecodeTask = nil
-        thumbDecodeTask?.cancel(); thumbDecodeTask = nil
+        cancelThumbDecodes()
         // Preserve only the currently viewed photo and recent thumbnails under memory pressure.
         let keep = Set(imageOrder.suffix(6)).union([previewID].compactMap { $0 })
         imageOrder.removeAll { !keep.contains($0) }
@@ -476,7 +481,7 @@ struct RippleCropPayload: Identifiable {
             previewDecodeTask?.cancel(); previewDecodeTask = nil
             wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
             recentDecodeTask?.cancel(); recentDecodeTask = nil
-            thumbDecodeTask?.cancel(); thumbDecodeTask = nil
+            cancelThumbDecodes()
             document.cancel()
             mediaIDs.removeAll()
             imageOrder.removeAll()
@@ -541,6 +546,9 @@ struct RippleCropPayload: Identifiable {
         if let rows = patch.attachments {
             attachments = rows
             let kept = Set(rows.map(\.id))
+            for id in thumbDecodeTasks.keys where !kept.contains(id) {
+                thumbDecodeTasks.removeValue(forKey: id)?.cancel()
+            }
             attachmentImages = attachmentImages.filter { kept.contains($0.key) }
             if let preview = attachmentPreview, !kept.contains(preview.id), !mediaIDs.contains(preview.id) { closePhoto() }
         }
@@ -588,12 +596,17 @@ struct RippleCropPayload: Identifiable {
                 let targetID = pair[0]
                 let ownerToken = token
                 let ownerGen = generation
-                Task.detached(priority: .userInitiated) { [weak self] in
-                    guard !Task.isCancelled,
-                          let data = Data(base64Encoded: encoded),
-                          let image = Self.displayImage(data, maxPixel: 224) else { return }
+                // Different attachments can arrive together. Replace only a duplicate ID.
+                thumbDecodeTasks[targetID]?.cancel()
+                thumbDecodeTasks[targetID] = Task.detached(priority: .userInitiated) { [weak self] in
+                    guard !Task.isCancelled else { return }
+                    let image = Data(base64Encoded: encoded).flatMap {
+                        Task.isCancelled ? nil : Self.displayImage($0, maxPixel: 224)
+                    }
                     await MainActor.run { [weak self] in
-                        guard let self, self.token == ownerToken, self.generation == ownerGen,
+                        guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen else { return }
+                        self.thumbDecodeTasks[targetID] = nil
+                        guard let image,
                               self.attachments.contains(where: { $0.id == targetID }) else { return }
                         if self.attachmentImages.count >= 24 && self.attachmentImages[targetID] == nil,
                            let oldest = self.attachmentImages.keys.first {
@@ -713,7 +726,7 @@ struct RippleCropPayload: Identifiable {
         previewDecodeTask?.cancel(); previewDecodeTask = nil
         wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
         recentDecodeTask?.cancel(); recentDecodeTask = nil
-        thumbDecodeTask?.cancel(); thumbDecodeTask = nil
+        cancelThumbDecodes()
         token = ""
         generation = 0
         revision = 0
