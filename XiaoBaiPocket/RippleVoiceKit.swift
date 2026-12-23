@@ -273,9 +273,7 @@ final class RippleVoiceStore {
             if lhs.quality != rhs.quality { return lhs.quality.rawValue > rhs.quality.rawValue }
             return lhs.identifier < rhs.identifier
         }
-        let top = sorted.filter { $0.quality == sorted.first?.quality }
-        let female = top.filter { $0.gender == .female }
-        let pool = female.isEmpty ? top : female
+        let pool = sorted
         cachedPool = pool
         return pool
     }
@@ -296,8 +294,14 @@ final class RippleVoiceStore {
     }
 
     private static func pickSystemVoice(for profile: RippleVoiceProfile, locale: String) -> AVSpeechSynthesisVoice? {
-        let pool = systemVoicePool()
-        guard !pool.isEmpty else { return AVSpeechSynthesisVoice(language: locale) }
+        let installed = systemVoicePool()
+        guard let best = installed.first else { return AVSpeechSynthesisVoice(language: locale) }
+        // The listener can prefer an actual installed voice over automatic profile mapping.
+        if let selected = UserDefaults.standard.string(forKey: "ripple.speech.voice"),
+           let match = installed.first(where: { $0.identifier == selected }) { return match }
+        let top = installed.filter { $0.quality == best.quality }
+        let female = top.filter { $0.gender == .female }
+        let pool = female.isEmpty ? top : female
         let order = ["shaoluo", "shaonv", "shaoyu", "yujie", "qingleng", "wenrou"]
         let idx = order.firstIndex(of: profile.id) ?? 0
         return pool[idx % pool.count]
@@ -1137,6 +1141,8 @@ struct RippleVoiceStudioView: View {
     @State private var playingID: String?
     @State private var unknownWarning = false
     @State private var statusMessage = ""
+    @AppStorage("ripple.speech.voice") private var preferredVoice = ""
+    @State private var installedVoices: [AVSpeechSynthesisVoice] = []
     @AppStorage("ripple.speech.speed") private var speechSpeed = 1.0
     @State private var voiceSummary = ""
     @State private var loadedOnce = false
@@ -1188,7 +1194,7 @@ struct RippleVoiceStudioView: View {
         .presentationDragIndicator(.visible)
         .onAppear {
             synthesizer.onFinished = { token in if playingID == token { playingID = nil } }
-            voiceSummary = RippleSystemVoiceSynthesizer.availabilitySummary(refresh: true)
+            refreshVoices()
             if !loadedOnce {
                 loadedOnce = true
                 scope = characterID.isEmpty ? .global : .session
@@ -1199,6 +1205,33 @@ struct RippleVoiceStudioView: View {
         .onDisappear { synthesizer.stop(); playingID = nil }
         .onValueChange(of: scenePhase) { phase in
             if phase == .background { synthesizer.stop(); playingID = nil }
+            if phase == .active { refreshVoices() }
+        }
+    }
+
+    private func refreshVoices() {
+        voiceSummary = RippleSystemVoiceSynthesizer.availabilitySummary(refresh: true)
+        installedVoices = RippleSystemVoiceSynthesizer.systemVoicePool()
+    }
+
+    private var deviceSettings: some View {
+        Section("设备声音") {
+            Picker("普通话音色", selection: $preferredVoice) {
+                Text("自动 · 优先高品质").tag("")
+                ForEach(installedVoices, id: \.identifier) { voice in
+                    let quality = voice.quality == .premium ? "优质" : (voice.quality == .enhanced ? "增强" : "标准")
+                    Text(voice.name + " · " + quality).tag(voice.identifier)
+                }
+                if !preferredVoice.isEmpty && !installedVoices.contains(where: { $0.identifier == preferredVoice }) {
+                    Text("原音色不可用，暂用自动").tag(preferredVoice)
+                }
+            }
+            HStack {
+                Text("朗读速度")
+                Spacer()
+                Text(String(format: "%.2f×", speechSpeed)).monospacedDigit()
+            }
+            Slider(value: $speechSpeed, in: 0.75...1.25, step: 0.05).accessibilityLabel("朗读速度")
         }
     }
 
@@ -1238,15 +1271,7 @@ struct RippleVoiceStudioView: View {
                 }
             }
 
-            Section {
-                HStack {
-                    Text("朗读速度")
-                    Spacer()
-                    Text(String(format: "%.2f×", speechSpeed)).monospacedDigit()
-                }
-                Slider(value: $speechSpeed, in: 0.75...1.25, step: 0.05)
-                    .accessibilityLabel("朗读速度")
-            }
+            deviceSettings
 
             Section {
                 HStack(alignment: .top, spacing: 10) {
@@ -1464,6 +1489,11 @@ struct RippleVoiceCallView: View {
         .foregroundStyle(.primary).padding(.horizontal, 12)
     }
 
+    private func barHeight(_ index: Int, _ level: CGFloat) -> CGFloat {
+        let base: CGFloat = index == 2 ? 36 : (index.isMultiple(of: 2) ? 14 : 26)
+        return base + level * 24
+    }
+
     private var voiceIndicator: some View {
         let level = CGFloat(min(1, max(0, call.audioLevel)))
         let palette: [Color] = muted ? [.white, .gray, .secondary] :
@@ -1478,7 +1508,7 @@ struct RippleVoiceCallView: View {
                     HStack(spacing: 5) {
                         ForEach(0..<5, id: \.self) { index in
                             Capsule().fill(.white)
-                                .frame(width: 6, height: (index == 2 ? 36 : (index.isMultiple(of: 2) ? 14 : 26)) + level * 24)
+                                .frame(width: 6, height: barHeight(index, level))
                         }
                     }
                 }
