@@ -159,7 +159,8 @@ final class RippleSentenceChunker {
         var chunk = ""
         for ch in spoken {
             chunk.append(ch)
-            if boundaries.contains(ch) {
+            // Give long Mandarin sentences a breath at a natural clause boundary.
+            if boundaries.contains(ch) || (chunk.count >= 32 && "，：".contains(ch)) {
                 let cleaned = RippleSystemVoiceSynthesizer.stripForSpeech(chunk)
                 if cleaned.count >= 2 {
                     out.append((nextSeq, cleaned))

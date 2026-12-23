@@ -16,7 +16,7 @@ cat > "$APP/Info.plist" <<'EOF'
 <key>CFBundleName</key><string>Preview</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>64</string>
+<key>CFBundleVersion</key><string>65</string>
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
 <key>MinimumOSVersion</key><string>16.0</string>
 <key>UILaunchScreen</key><dict/>
