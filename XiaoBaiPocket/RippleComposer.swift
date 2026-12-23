@@ -284,8 +284,8 @@ final class RippleComposer: UIView, UITextViewDelegate {
             let glyph: RippleGlyph = stop ? .stop : .send
             action.setImage(glyph.template(size: 22), for: .normal)
             action.accessibilityIdentifier = stop ? "ripple.stop" : "ripple.send"
-            action.backgroundColor = stop ? .tertiarySystemFill : .secondarySystemFill
-            action.tintColor = UIColor.label.withAlphaComponent(0.60)
+            action.backgroundColor = stop ? .tertiarySystemFill : .label
+            action.tintColor = stop ? .label : .systemBackground
         }
         setNeedsLayout()
     }

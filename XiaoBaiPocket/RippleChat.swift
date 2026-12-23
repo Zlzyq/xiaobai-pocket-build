@@ -826,8 +826,8 @@ private struct RippleDock: View {
                         RippleIcon(.photo).target
                     }.accessibilityLabel("添加图片")
                 } else {
-                    if !input.hasText && !meta.streaming && scene.attachments.isEmpty &&
-                        RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) {
+                    // Preserve the field width while typing so the first character cannot reflow the draft.
+                    if RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) {
                         Button(action: openCall) {
                             Image(systemName: "waveform")
                                 .font(.system(size: 18, weight: .semibold))
@@ -835,6 +835,7 @@ private struct RippleDock: View {
                                 .frame(width: 38, height: 38).background(Color.primary, in: Circle())
                                 .frame(width: 44, height: 44).contentShape(Rectangle())
                         }
+                        .disabled(meta.recording || meta.streaming || !scene.attachments.isEmpty)
                         .accessibilityLabel(meta.desktop ? "与电脑 DSH 通话" : "开始语音通话")
                         .accessibilityIdentifier("ripple.dockCall")
                     }

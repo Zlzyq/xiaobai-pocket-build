@@ -488,6 +488,7 @@ final class RippleVoiceCallStateMachine: ObservableObject {
             return
         }
         boundScene = scene
+        initialGeneration = scene.generation
         boundScene?.onCallEvent = { [weak self] event in
             self?.handleBridgeEvent(event)
         }
@@ -545,12 +546,17 @@ final class RippleVoiceCallStateMachine: ObservableObject {
             hangup()
             return
         }
-        if !characterID.isEmpty && !sessionID.isEmpty && sessionID != characterID {
+        if !characterID.isEmpty && sessionID != characterID {
             hangup()
             return
         }
         if characterID.isEmpty && !sessionID.isEmpty && !createdSessionAdopted {
-            hangup()
+            // DSH allocates a server id for the empty draft while the microphone starts.
+            // Only adopt it when the original notebook is still on screen.
+            if boundMode == "dsh", boundScene?.generation == initialGeneration {
+                characterID = sessionID
+                createdSessionAdopted = true
+            } else { hangup() }
         }
     }
 
@@ -665,6 +671,8 @@ final class RippleVoiceCallStateMachine: ObservableObject {
     func handleBackground() {
         if isActive { hangup() }
     }
+
+    private var initialGeneration = -1
 
     private func promotePendingBinding() {
         if let pending = nextBinding {

@@ -213,6 +213,17 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
                 try? (previous + line).write(to: file, atomically: true, encoding: .utf8)
             }
+            // The input tray and lazy rows can finish layout on separate frames.
+            // Wait for a stationary viewport before checking the effect of keystrokes.
+            var previousOffset = list.contentOffset.y
+            var stableFrames = 0
+            for _ in 0..<40 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                let current = list.contentOffset.y
+                stableFrames = abs(previousOffset - current) < 0.5 && abs(distanceToEnd()) <= 1 ? stableFrames + 1 : 0
+                previousOffset = current
+                if stableFrames >= 6 { break }
+            }
             recordViewport("initial")
             let resting = list.contentOffset.y
             let bottomVisible = abs(distanceToEnd()) <= 1
@@ -222,7 +233,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 scene.input.field.textViewDidChange(editor)
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 precondition(abs(scene.input.height - initialHeight) <= 1)
-                precondition(abs(list.contentOffset.y - resting) <= 1)
+                recordViewport("single-line")
+                precondition(abs(list.contentOffset.y - resting) <= 1, "Typing moved timeline by \(list.contentOffset.y - resting)")
             }
             editor.text = "第一行\n第二行"
             editor.selectedRange = NSRange(location: editor.text.utf16.count, length: 0)
@@ -578,7 +590,11 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
     private func previewDesktop() async {
         let input = scene.input
         let field = input.field
+        var sentRevisions = [Int]()
         field.output = { [weak input] event in
+            if event["event"] as? String == "submit", let rev = event["revision"] as? Int {
+                sentRevisions.append(rev)
+            }
             guard let input else { return }
             if event["event"] as? String == "edit" { input.hasText = input.field.hasContent }
             if let height = event["height"] as? CGFloat {
@@ -611,13 +627,25 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         }
         try? Data("yes".utf8).write(to: directory.appendingPathComponent("typing"))
         await capture("dsh-typing")
+        guard let send = field.subviews.first(where: { $0.accessibilityIdentifier == "ripple.send" }) as? UIButton else {
+            fatalError("Missing send button")
+        }
+        send.sendActions(for: .touchUpInside)
+        precondition(!send.isEnabled && sentRevisions.count == 1)
+        guard let sent = sentRevisions.first else { fatalError("No submission") }
+        input.receive(["scene":true, "owner":"dsh", "text":editor.text ?? "", "revision":sent-1,
+                       "ack":true, "rect":[0.0,0.0,280.0,44.0]])
+        precondition(!send.isEnabled)
+        input.receive(["scene":true, "owner":"dsh", "text":"", "revision":sent,
+                       "ack":true, "rect":[0.0,0.0,280.0,44.0]])
+        precondition(send.isEnabled && editor.text.isEmpty)
         editor.text = ""
         field.textViewDidChange(editor)
         precondition(!input.hasText && !visible("ripple.send"))
         field.endEditing(true)
-        apply(5, attached: true)
+        apply(max(sent + 1, 5), attached: true)
         precondition(visible("ripple.send"))
-        apply(6)
+        apply(max(sent + 2, 6))
         load(true, narrow: true)
         window?.overrideUserInterfaceStyle = .light
         await capture("dsh-long")
