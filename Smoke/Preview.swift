@@ -596,7 +596,9 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         let guide = parent.keyboardLayoutGuide.layoutFrame
         let field = scene.input.field
         let gap = guide.minY - field.convert(field.bounds, to: parent).maxY
-        try? trace.write(to: directory.appendingPathComponent("keyboard.csv"), atomically: true, encoding: .utf8)
+        precondition(trace.contains("\n" + label + ","), "No keyboard frames recorded for \(label)")
+        do { try trace.write(to: directory.appendingPathComponent("keyboard.csv"), atomically: true, encoding: .utf8) }
+        catch { fatalError("Unable to write keyboard trace: \(error)") }
         precondition(abs(gap - 14) <= 1, "Incorrect keyboard gap: \(gap)")
     }
 

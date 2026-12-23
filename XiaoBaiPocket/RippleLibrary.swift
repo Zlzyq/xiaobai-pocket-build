@@ -1,5 +1,73 @@
 import SwiftUI
 
+// Capture a stable identifier before presenting a dialog. A refreshed list
+// or another session becoming active must never redirect a confirmed action.
+struct RippleSessionTarget: Identifiable {
+    let id: String
+    let mode: String
+    let title: String
+    let generation: Int
+}
+
+struct RippleRenameSheet: View {
+    @ObservedObject var scene: RippleScene
+    let target: RippleSessionTarget
+    @Environment(\.dismiss) private var dismiss
+    @State private var title: String
+    @State private var saving = false
+    @State private var failed = false
+    @FocusState private var focused: Bool
+
+    init(scene: RippleScene, target: RippleSessionTarget) {
+        self.scene = scene
+        self.target = target
+        _title = State(initialValue: target.title)
+    }
+
+    private var trimmed: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var valid: Bool { !trimmed.isEmpty && trimmed.utf16.count <= 60 && !saving }
+    private func save() {
+        guard valid else { return }
+        guard scene.meta?.mode == target.mode, scene.generation == target.generation else { failed = true; return }
+        if trimmed == target.title { dismiss(); return }
+        let name = trimmed
+        saving = true
+        Task { @MainActor in
+            let ok = await scene.confirmed("renameSession", value: name, extra: target.id)
+            saving = false
+            if ok { dismiss() } else { failed = true }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("对话标题", text: $title)
+                        .focused($focused).disabled(saving).submitLabel(.done).onSubmit(save)
+                        .accessibilityIdentifier("ripple.title")
+                } footer: {
+                    if trimmed.utf16.count > 60 { Text("标题太长，请缩短后保存").foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("重命名对话")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(saving) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "保存中…" : "保存", action: save).disabled(!valid)
+                }
+            }
+            .onAppear { focused = true }
+            .alert("标题未能确认保存", isPresented: $failed) {
+                Button("继续编辑", role: .cancel) {}
+            } message: { Text("请检查连接和当前对话后再试。输入内容已保留。") }
+        }
+        .interactiveDismissDisabled(saving)
+        .presentationDetents([.medium, .large])
+    }
+}
+
 struct RippleSidebar: View {
     @ObservedObject var scene: RippleScene
     let meta: RippleMeta
@@ -9,14 +77,20 @@ struct RippleSidebar: View {
     @State private var selected = Set<String>()
     @State private var confirming = false
     @State private var single: RippleOption?
+    @State private var renaming: RippleSessionTarget?
     @State private var showingArchive = false
 
-    private func confirmArchive(_ item: RippleOption) {
+    private func confirmRemoval(_ item: RippleOption) {
         // Use a stable session ID. The list can refresh under an open menu.
-        guard meta.desktop, !editing, let key = item.family, available.contains(key),
+        guard !editing, let key = item.family, available.contains(key),
               let data = try? JSONEncoder().encode([key]) else { return }
-        scene.send("removeMany", "dsh", String(decoding: data, as: UTF8.self))
+        scene.send("removeMany", meta.mode, String(decoding: data, as: UTF8.self))
     }
+    private func rename(_ item: RippleOption) {
+        guard let key = item.family, item.source != "local", !editing else { return }
+        renaming = RippleSessionTarget(id: key, mode: meta.mode, title: item.title, generation: scene.generation)
+    }
+
     private var available: Set<String> {
         Set(scene.sessions.filter { $0.remove != nil && $0.note != "运行中" }.compactMap(\.family))
     }
@@ -154,9 +228,12 @@ struct RippleSidebar: View {
                                         Label(isPinned ? "取消置顶" : "置顶对话", systemImage: isPinned ? "pin.slash" : "pin")
                                     }
                                 }
-                                if meta.desktop, !editing, let id = item.family, available.contains(id) {
-                                    Button { single = item } label: {
-                                        RippleLabel("归档对话", .archive)
+                                if !editing, item.source != "local", item.family != nil, meta.canRename == true {
+                                    Button { rename(item) } label: { Label("重命名", systemImage: "pencil") }
+                                }
+                                if !editing, let id = item.family, available.contains(id) {
+                                    Button(role: .destructive) { single = item } label: {
+                                        RippleLabel(meta.desktop ? "归档对话" : "删除对话", meta.desktop ? .archive : .trash)
                                     }
                                 }
                             }
@@ -173,13 +250,14 @@ struct RippleSidebar: View {
                                 }
                             }
                             .swipeActions(allowsFullSwipe: false) {
-                                if !editing, item.note != "运行中", let key = item.remove {
-                                    Button(role: .destructive) {
-                                        if meta.desktop { single = item }
-                                        else { scene.send("select", key) }
-                                    } label: {
-                                        RippleLabel(meta.desktop ? "归档" : "移除", meta.desktop ? .archive : .trash)
+                                if !editing, let id = item.family, available.contains(id) {
+                                    Button(role: .destructive) { single = item } label: {
+                                        RippleLabel(verb, meta.desktop ? .archive : .trash)
                                     }
+                                }
+                                if !editing, item.source != "local", item.family != nil, meta.canRename == true {
+                                    Button { rename(item) } label: { Label("重命名", systemImage: "pencil") }
+                                        .tint(.indigo)
                                 }
                             }
                         }
@@ -218,15 +296,17 @@ struct RippleSidebar: View {
             }.font(.title3).padding(.horizontal, 8).padding(.bottom, 5)
         }
         .buttonStyle(RipplePress())
-        .alert("归档这条对话？", isPresented: Binding(get: { single != nil }, set: { if !$0 { single = nil } }),
+        .sheet(item: $renaming) { RippleRenameSheet(scene: scene, target: $0) }
+        .alert(meta.desktop ? "归档这条对话？" : "删除这条对话？", isPresented: Binding(get: { single != nil }, set: { if !$0 { single = nil } }),
                presenting: single) { item in
             Button("取消", role: .cancel) {}
-            Button("归档") { confirmArchive(item) }
+            Button(verb, role: .destructive) { confirmRemoval(item) }
         } message: { item in
-            Text("「\(item.title)」会移到“已归档”，可随时恢复。")
+            Text(meta.desktop ? "「\(item.title)」会移到“已归档”，可随时恢复。" :
+                 "将删除「\(item.title)」及其聊天记录，记忆和资料库副本保留。")
         }
         .sheet(isPresented: $showingArchive) { RippleArchiveList(scene: scene) }
-        .onValueChange(of: meta.mode) { _ in single = nil; showingArchive = false; finishSelection() }
+        .onValueChange(of: meta.mode) { _ in single = nil; renaming = nil; showingArchive = false; finishSelection() }
         .onValueChange(of: available) { ids in selected.formIntersection(ids) }
     }
 }

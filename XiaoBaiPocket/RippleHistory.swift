@@ -113,6 +113,14 @@ final class RippleHistory: Sendable {
                 let title = String((packet["title"] as? String ?? "新对话").prefix(90))
                 do { try save(folder, mode: mode, title: title, lines: lines) }
                 catch { replyEmpty() }
+            case "rename":
+                // Reuse the existing pages, including those not currently loaded by WebKit.
+                guard let book = index(folder), let title = packet["title"] as? String, !title.isEmpty else { return }
+                let renamed = Book(id: book.id, title: String(title.prefix(90)), mode: book.mode,
+                                   pages: book.pages, bytes: book.bytes, updated: book.updated)
+                if let data = try? JSONEncoder().encode(renamed) {
+                    try? data.write(to: folder.appendingPathComponent("index.json"), options: [.atomic, .completeFileProtection])
+                }
             case "remove":
                 try? files.removeItem(at: folder)
             case "open":
@@ -226,6 +234,7 @@ private struct OfflinePages: View {
     let book: RippleHistory.Book
     @State private var page: Int?
     @State private var lines: [RippleHistory.Line] = []
+    @State private var loadedPage: Int?
     private struct Selection: Identifiable {
         let id = UUID()
         let text: String
@@ -254,8 +263,9 @@ private struct OfflinePages: View {
             }.padding(.horizontal)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
+                    if loadedPage != current { ProgressView("正在读取…").frame(maxWidth: .infinity) }
                     // Lazy cells can outlive the page that created them.
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    ForEach(Array((loadedPage == current ? lines : []).enumerated()), id: \.offset) { _, line in
                         let text = line.text
                         Text(verbatim: text)
                             .padding(10).background(line.user ? Color.accentColor.opacity(0.12) : Color.clear,
@@ -275,7 +285,7 @@ private struct OfflinePages: View {
         .task(id: current) {
             let requested = current
             let batch = await RippleHistory.shared.lines(server, book, page: requested)
-            if !Task.isCancelled && requested == current { lines = batch }
+            if !Task.isCancelled && requested == current { lines = batch; loadedPage = requested }
         }
     }
 }

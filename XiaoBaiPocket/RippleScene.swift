@@ -43,6 +43,9 @@ struct RippleMeta: Decodable {
     var serverOrigin: String?
     var accountKey: String?
     var recoveryScope: String?
+    var canRename: Bool?
+    var retryLabel: String?
+    var checkingDelivery: Bool?
     // Older servers omit enabledModes and continue to offer all three modes.
     static let allModes = ["dsh", "life", "muse"]
     static let displayKey = "RippleCachedAppearance"

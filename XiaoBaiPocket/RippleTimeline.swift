@@ -357,12 +357,13 @@ struct RippleTimeline: View {
         }
         if !meta.wait.isEmpty {
             HStack {
-                if !meta.retry { RippleSkeleton.small }
+                if !meta.retry && meta.checkingDelivery != true { RippleSkeleton.small }
                 Text(meta.wait).foregroundStyle(.secondary)
                 if meta.retry {
                     Spacer(minLength: 12)
                     Button { scene.send("retry") } label: {
-                        RippleLabel("重试", .refresh).frame(minHeight: 44).contentShape(Rectangle())
+                        Text(meta.retryLabel ?? "重试")
+                                .frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(RipplePress())
                 }
             }.font(.subheadline)

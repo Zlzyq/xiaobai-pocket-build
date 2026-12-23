@@ -120,7 +120,8 @@ struct RippleChat: View {
     @State private var pendingTavern = false
     @State private var pendingStartCall: RippleVoiceBinding?
     @State private var voiceStudio = false
-    @State private var confirmRemoveCurrent = false
+    @State private var removal: RippleSessionTarget?
+    @State private var renaming: RippleSessionTarget?
     @StateObject private var call = RippleCallCoordinator()
     @State private var sheet = ""
     @State private var dockHeight: CGFloat = 0
@@ -387,19 +388,21 @@ struct RippleChat: View {
                 } message: {
                     Text(call.fatalMessage ?? "")
                 }
+                .sheet(item: $renaming) { RippleRenameSheet(scene: scene, target: $0) }
                 .confirmationDialog(
                     meta.desktop ? "归档当前对话？" : "删除当前对话？",
-                    isPresented: $confirmRemoveCurrent,
-                    titleVisibility: .visible
-                ) {
+                    isPresented: Binding(get: { removal != nil }, set: { if !$0 { removal = nil } }),
+                    titleVisibility: .visible, presenting: removal
+                ) { target in
                     Button(meta.desktop ? "归档" : "删除", role: .destructive) {
-                        if let id = currentSessionID(meta) {
-                            scene.send("removeCurrent", meta.mode, id)
-                        }
+                        guard target.mode == meta.mode, target.generation == scene.generation,
+                              currentSessionID(meta) == target.id else { return }
+                        scene.send("removeCurrent", target.mode, target.id)
                     }
                     Button("取消", role: .cancel) {}
-                } message: {
-                    Text(meta.desktop ? "将移至「已归档」，工作区文件保留，可随时恢复。" : "对话将被删除，记忆与资料库副本保留。")
+                } message: { target in
+                    Text(meta.desktop ? "「\(target.title)」将移至已归档，可随时恢复。工作区文件保留。" :
+                         "将删除「\(target.title)」及其聊天记录，记忆和资料库副本保留。")
                 }
                 .sheet(item: $sharePayload) { item in
                     RippleTextShareSheet(text: item.text)
@@ -600,7 +603,13 @@ struct RippleChat: View {
                             }
                         }
                         if canManage, let id = sessionID {
+                            let target = RippleSessionTarget(id: id, mode: meta.mode, title: meta.title, generation: scene.generation)
                             Divider()
+                            if meta.canRename == true {
+                                Button { dismissInput(); renaming = target } label: {
+                                    Label("编辑标题", systemImage: "pencil")
+                                }
+                            }
                             Button {
                                 RippleHaptic.selection()
                                 scene.send("pinSession", meta.mode, id)
@@ -614,7 +623,7 @@ struct RippleChat: View {
                                 Label("分享对话", systemImage: "square.and.arrow.up")
                             }
                             Button(role: .destructive) {
-                                confirmRemoveCurrent = true
+                                removal = target
                             } label: {
                                 Label(meta.desktop ? "归档对话" : "删除对话",
                                       systemImage: meta.desktop ? "archivebox" : "trash")

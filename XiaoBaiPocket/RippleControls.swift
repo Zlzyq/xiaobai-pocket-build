@@ -325,7 +325,8 @@ struct RippleCopyButton: View {
         }
         .buttonStyle(RipplePress())
         .accessibilityLabel(copied ? "已复制" : "复制")
-        .onDisappear { resetTask?.cancel() }
+        .onDisappear { resetTask?.cancel(); copied = false }
+        .onValueChange(of: text) { _ in resetTask?.cancel(); copied = false }
     }
 }
 
