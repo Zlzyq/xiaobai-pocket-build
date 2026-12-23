@@ -334,7 +334,7 @@ struct RippleLaunchClock {
         else { render() }
     }
 
-    func beginHandoff() -> [String: Any]? {
+    func beginHandoff(timeout: TimeInterval = RippleLaunchClock.scriptTimeout) -> [String: Any]? {
         guard !handoff, !busy else { return nil }
         if let openedAt, ticket != nil, Date().timeIntervalSince(openedAt) > 300 {
             ticket = nil
@@ -348,14 +348,21 @@ struct RippleLaunchClock {
         packet["drafts"] = drafts.filter { $0 !== active && $0.filled }.map { $0.payload }
         handoff = true
         isUserInteractionEnabled = false
+        // The page deadline ends at appReady. A JS promise can still hang after that.
+        // Reset and retry both invalidate this ticket, including any late JS result.
+        let pending = ticket
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            guard let self, self.handoff, self.ticket == pending else { return }
+            self.retry(timedOut: true)
+        }
         return packet
     }
 
-    func retry() {
+    func retry(timedOut: Bool = false) {
         isUserInteractionEnabled = true
         handoff = false
         ticket = nil
-        toast("未发送，已保留草稿")
+        toast(timedOut ? "连接超时，草稿已保留，请先核对再发送" : "未发送，已保留草稿")
     }
 
     func reset() {

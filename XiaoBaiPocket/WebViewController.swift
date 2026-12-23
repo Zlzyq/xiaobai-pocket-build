@@ -907,6 +907,8 @@ final class WebViewController: UIViewController {
     }
 
     private func load(url: URL) {
+        // A replacement page cannot finish the previous WebKit handoff.
+        if launchEntry.handoff { launchEntry.retry(timedOut: true) }
         launchSequence += 1
         let sequence = launchSequence
         launchNavigation = nil

@@ -171,6 +171,13 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             precondition(launch.ticket == originalTicket && launch.scene.meta?.mode == "life")
             launch.connection(ready: false, failed: true)
             await capture("offline-pending")
+            // Simulate WebKit never replying to the first-turn request.
+            precondition(launch.beginHandoff(timeout: 0.05) != nil && !launch.isUserInteractionEnabled)
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            precondition(!launch.handoff && launch.ticket == nil && launch.isUserInteractionEnabled)
+            precondition(local.text == "先在这里写点东西" && launch.scene.input.field.isUserInteractionEnabled)
+            _ = launch.scene.input.field.textView(local, shouldChangeTextIn: NSRange(location:0,length:0), replacementText:"\n")
+            precondition(launch.ticket != nil && launch.ticket != originalTicket)
             launch.scene.send("message", old, "undo")
             precondition(launch.ticket == nil && local.text == "先在这里写点东西")
             launch.scene.send("switch", "dsh")
