@@ -76,8 +76,12 @@ final class RippleHistory: Sendable {
         let parent = folder.deletingLastPathComponent()
         var used = 0
         for row in books(parent) {
-            used += row.bytes
-            if used > limit { try? files.removeItem(at: parent.appendingPathComponent(row.id)) }
+            // An evicted book must not consume the budget for smaller books.
+            if (0...(limit - used)).contains(row.bytes) {
+                used += row.bytes
+            } else {
+                try? files.removeItem(at: parent.appendingPathComponent(row.id))
+            }
         }
     }
 
@@ -90,31 +94,36 @@ final class RippleHistory: Sendable {
     // The caller already verifies the main frame and the exact server origin.
     func handle(_ packet: [String: Any], server: URL, reply: @escaping ([String: Any]) -> Void) {
         io.async { [self] in
-            guard let root = try? self.root(server), let op = packet["op"] as? String else { return }
+            func replyEmpty() {
+                let tag = packet["tag"] as? String ?? ""
+                DispatchQueue.main.async { reply(["tag": tag, "lines": []]) }
+            }
+            guard let root = try? self.root(server), let op = packet["op"] as? String else { return replyEmpty() }
             if op == "clear" {
                 if files.fileExists(atPath: root.path) { try? files.removeItem(at: root) }
                 return
             }
             guard let mode = packet["mode"] as? String, ["life", "dsh"].contains(mode),
-                  let id = packet["id"] as? String, !id.isEmpty else { return }
+                  let id = packet["id"] as? String, !id.isEmpty else { return replyEmpty() }
             let folder = root.appendingPathComponent(digest(Data((mode + ":" + id).utf8)))
             switch op {
             case "save":
                 guard let raw = packet["lines"] as? String, raw.utf8.count <= maxSingleSaveBytes,
-                      let lines = try? JSONDecoder().decode([Line].self, from: Data(raw.utf8)), !lines.isEmpty else { return }
+                      let lines = try? JSONDecoder().decode([Line].self, from: Data(raw.utf8)), !lines.isEmpty else { return replyEmpty() }
                 let title = String((packet["title"] as? String ?? "新对话").prefix(90))
-                try? save(folder, mode: mode, title: title, lines: lines)
+                do { try save(folder, mode: mode, title: title, lines: lines) }
+                catch { replyEmpty() }
             case "remove":
                 try? files.removeItem(at: folder)
             case "open":
-                guard let tag = packet["tag"] as? String, let book = index(folder) else { return }
+                guard let tag = packet["tag"] as? String, let book = index(folder) else { return replyEmpty() }
                 var result = read(folder, book: book, page: book.pages.count - 1)
                 if result.count < 50 {
                     result = read(folder, book: book, page: book.pages.count - 2) + result
                 }
                 let rows: [[String: Any]] = result.suffix(50).map { ["user": $0.user, "text": $0.text] }
                 DispatchQueue.main.async { reply(["tag": tag, "lines": rows]) }
-            default: break
+            default: replyEmpty()
             }
         }
     }

@@ -231,14 +231,24 @@ extension WebViewController: PHPickerViewControllerDelegate {
                 return
             }
             let provider = providers[index]
-            let callback: (String?) -> Void = { [weak self] value in
-                DispatchQueue.main.async {
-                    guard self != nil else { return }
-                    if let value { encoded.append(value) }
-                    next(index + 1)
-                }
+            // Both representations share one deadline. Only the main queue can
+            // consume the continuation, so a late callback cannot advance twice.
+            var progress: Progress?
+            var pending: ((String?) -> Void)? = { value in
+                if let value { encoded.append(value) }
+                next(index + 1)
             }
-            provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+            func finish(_ value: String?) {
+                guard let resume = pending else { return }
+                pending = nil
+                progress = nil
+                resume(value)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+                progress?.cancel()
+                finish(nil)
+            }
+            progress = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak provider] url, _ in
                 let result: String? = autoreleasepool {
                     let sourceOpts = [kCGImageSourceShouldCache: false] as CFDictionary
                     guard let url, let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts) else { return nil }
@@ -251,8 +261,15 @@ extension WebViewController: PHPickerViewControllerDelegate {
                           let data = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.8) else { return nil }
                     return "data:image/jpeg;base64," + data.base64EncodedString()
                 }
-                if let result { callback(result); return }
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                DispatchQueue.main.async {
+                    if let result { finish(result) }
+                    else if let provider { loadData(provider) }
+                    else { finish(nil) }
+                }
+            }
+            func loadData(_ provider: NSItemProvider) {
+                guard pending != nil else { return }
+                progress = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     let encoded: String? = data.flatMap { raw in
                         autoreleasepool {
                             let sourceOpts = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -267,7 +284,7 @@ extension WebViewController: PHPickerViewControllerDelegate {
                             return "data:image/jpeg;base64," + jpeg.base64EncodedString()
                         }
                     }
-                    callback(encoded)
+                    DispatchQueue.main.async { finish(encoded) }
                 }
             }
         }

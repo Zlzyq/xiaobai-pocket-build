@@ -202,8 +202,9 @@ final class SpeechCapture {
                 let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetooth]
                 #endif
                 try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
-                try session.setActive(true)
+                // dispose must restore the category even if activation fails.
                 turn.ownsSession = true
+                try session.setActive(true)
             }
             let engine = AVAudioEngine()
             let node = engine.inputNode
@@ -269,7 +270,7 @@ final class SpeechCapture {
             try engine.start()
             output("__onNativeSpeechReady", true, turn.id)
         } catch {
-            // Activation can throw before dispose() sees an owned audio session.
+            // A failed category change leaves only the coordinator to release.
             if !turn.ownsSession { _ = RippleAudioSessionCoordinator.release("dictation") }
             fail(turn, "启动录音失败，请检查麦克风或音频设备")
         }
@@ -308,6 +309,7 @@ final class SpeechCapture {
             }
             // A release may land between two throttled recognition updates.
             if !turn.latest.isEmpty && turn.latest != turn.published {
+                turn.published = turn.latest
                 self.output("__onNativeSpeechPartial", turn.latest, turn.id)
             }
             turn.ending = true

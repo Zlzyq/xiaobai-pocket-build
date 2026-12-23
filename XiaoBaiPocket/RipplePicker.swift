@@ -128,7 +128,8 @@ struct RipplePicker: View {
                 }
             }.frame(minHeight: 44).contentShape(Rectangle())
         }
-        .modifier(PickerPress(settings: fromSettings)).disabled(row.disabled == true || scene.meta?.saving == true)
+        .modifier(PickerPress(settings: fromSettings))
+        .disabled(row.unavailable == true || row.disabled == true || scene.meta?.saving == true)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -165,7 +166,7 @@ struct RipplePicker: View {
                     .background(level.selected == true ? Color.primary : Color.primary.opacity(0.065), in: Capsule())
                     .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
-            .modifier(PickerPress(settings: fromSettings)).disabled(level.disabled == true)
+            .modifier(PickerPress(settings: fromSettings)).disabled(level.disabled == true || scene.meta?.saving == true)
             .accessibilityLabel(model.name + "，" + level.title)
             .accessibilityAddTraits(level.selected == true ? [.isSelected] : [])
         }
@@ -194,7 +195,7 @@ struct RipplePicker: View {
                             }
                         }.frame(minHeight: 44).contentShape(Rectangle())
                     }.modifier(PickerPress(settings: fromSettings))
-                        .disabled(model.levels.allSatisfy { $0.disabled == true })
+                        .disabled(scene.meta?.saving == true || model.levels.allSatisfy { $0.disabled == true })
                         .accessibilityAddTraits(selected != nil ? [.isSelected] : [])
                     if model.levels.count > 1 || model.levels.first?.title != model.name {
                         ViewThatFits(in: .horizontal) {

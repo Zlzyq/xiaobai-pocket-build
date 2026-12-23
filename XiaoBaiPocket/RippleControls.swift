@@ -300,11 +300,10 @@ struct RippleCopyButton: View {
             if compact {
                 Group {
                     if copied {
-                        Image(systemName: "checkmark")
-                            .font(.body.weight(.semibold))
+                        RippleIcon(.check, 22)
                             .rippleSymbolBounce(value: copied)
                     } else {
-                        RippleIcon(.copy, 16)
+                        RippleIcon(.copy, 22)
                     }
                 }
                 .foregroundStyle(copied ? RippleInk.done : Color.secondary)

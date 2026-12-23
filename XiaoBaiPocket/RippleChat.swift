@@ -951,8 +951,7 @@ private struct RippleDock: View {
                 }.transition(.opacity)
             }
             if home && meta.mode == "life" { shortcuts.transition(.opacity) }
-            // Follow Apple Messages HIG: floating circular "+" on the leading edge,
-            // rounded text capsule with trailing mic / theme-matched send button.
+            // Keep Add and the trailing action inside the same focus border.
             RippleGlassGroup(spacing: 8) {
                 HStack(alignment: .bottom, spacing: 8) {
                     if meta.mode == "muse" {
@@ -962,11 +961,9 @@ private struct RippleDock: View {
                         }
                         .accessibilityLabel("添加图片")
                         .padding(.bottom, 6)
-                    } else {
-                        additions
-                            .padding(.bottom, 6)
                     }
                     HStack(alignment: .bottom, spacing: 0) {
+                        if meta.mode != "muse" { additions }
                         RippleField(input: input, accent: meta.accent).frame(height: input.height)
                             .overlay(alignment: .bottomTrailing) {
                                 // The UIKit editor already reserves the trailing 44 pt
@@ -976,7 +973,7 @@ private struct RippleDock: View {
                             }
                     }
                     .padding(.vertical, 6)
-                    .padding(.leading, 10)
+                    .padding(.leading, meta.mode == "muse" ? 10 : 6)
                     .padding(.trailing, 6)
                     .rippleSurface(27)
                     .overlay {
@@ -1072,8 +1069,7 @@ private struct RippleDock: View {
                 }
             }
             .frame(width: 44, height: 44)
-            .rippleGlassCircle(interactive: true, clear: meta.photo == true)
-            .contentShape(Circle())
+            .contentShape(Rectangle())
         }.disabled(reading)
             .accessibilityIdentifier("ripple.add")
             .accessibilityLabel(reading ? "正在添加附件" : (tray ? "收起附件" : "添加附件和工具"))

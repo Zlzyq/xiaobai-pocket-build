@@ -1,5 +1,6 @@
 import SwiftUI
 import Combine
+import CryptoKit
 import UIKit
 import UserNotifications
 
@@ -635,7 +636,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             }
         }
         func apply(_ revision: Int, attached: Bool = false, busy: Bool = false) {
-            input.receive(["scene":true, "owner":"dsh", "text":"", "revision":revision,
+            input.receive(["scene":true, "owner":"dsh", "text":"", "revision":revision, "placeholder":"给电脑发消息",
                            "attached":attached, "streaming":busy, "rect":[0.0,0.0,280.0,44.0]])
         }
         func visible(_ id: String) -> Bool {
@@ -644,6 +645,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         load(true)
         apply(0)
         await capture("dsh-home")
+        precondition(!field.subviews.contains { ($0 as? UILabel)?.text == "给电脑发消息" && !$0.isHidden })
         // Snapshot the actual call UI without requesting microphone access or starting a live task.
         if let hostWindow = self.window {
             let voice = RippleCallCoordinator()
@@ -798,6 +800,16 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
     private func checkHistoryPages(_ server: URL) async {
         let store = RippleHistory.shared
         store.handle(["op": "clear"], server: server) { _ in }
+        for packet in [
+            ["op":"open", "mode":"dsh", "id":"missing", "tag":"miss"],
+            ["op":"open", "mode":"invalid", "id":"pages", "tag":"invalid"],
+            ["op":"save", "mode":"life", "id":"pages", "lines":"{", "tag":"malformed"]
+        ] {
+            let reply: [String: Any] = await withCheckedContinuation { continuation in
+                store.handle(packet, server: server) { continuation.resume(returning: $0) }
+            }
+            precondition(reply["tag"] as? String == packet["tag"] && (reply["lines"] as? [Any])?.isEmpty == true)
+        }
         for count in [1, 49, 50, 51, 100, 101] {
             let rows = (0..<count).map { RippleHistory.Line(user: $0 % 2 == 0, text: "行 \($0)") }
             let raw = String(decoding: try! JSONEncoder().encode(rows), as: UTF8.self)
@@ -812,6 +824,22 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             }
             precondition(loaded.map(\.text) == rows.map(\.text) && loaded.map(\.user) == rows.map(\.user))
         }
+        // Simulate the cache boundary in the fixture server without writing 300 MB of pages.
+        let key = SHA256.hash(data: Data(server.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+        let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("RippleHistory-v1").appendingPathComponent(key)
+        for (i, size) in [301, 295, 10, 2].enumerated() {
+            let id = "fixture-\(size)"
+            let folder = root.appendingPathComponent(id)
+            try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let book = RippleHistory.Book(id: id, title: id, mode: "dsh", pages: [], bytes: size * 1024 * 1024,
+                                          updated: Date(timeIntervalSince1970: Double(100 - i)))
+            try! JSONEncoder().encode(book).write(to: folder.appendingPathComponent("index.json"))
+        }
+        store.handle(["op":"save", "mode":"dsh", "id":"pages", "lines":#"[{"user":true,"text":"test"}]"#],
+                     server: server) { _ in }
+        let remaining = await store.list(server)
+        precondition(remaining.count == 3 && remaining.map(\.title).suffix(2) == ["fixture-295", "fixture-2"])
         store.handle(["op": "clear"], server: server) { _ in }
         let cleared = await store.list(server)
         precondition(cleared.isEmpty)

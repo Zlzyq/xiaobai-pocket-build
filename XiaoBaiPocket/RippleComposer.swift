@@ -131,7 +131,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
     private let keyboardFrames = KeyboardFrames()
     var keyboardTiming: String { keyboardFrames.summary }
     private var textSize: (width: CGFloat, lineHeight: CGFloat, height: CGFloat)?
-    private let hint = UILabel()
     private enum Action { case hidden, send, stop }
     private var displayed: Action = .hidden
     private let action = SendButton(type: .custom)
@@ -261,14 +260,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
         editor.contentInsetAdjustmentBehavior = .never
         editor.delegate = self
         addSubview(editor)
-        hint.text = "发消息…"
-        hint.textColor = .secondaryLabel
-        hint.font = editor.font
-        hint.adjustsFontForContentSizeCategory = true
-        hint.adjustsFontSizeToFitWidth = true
-        hint.minimumScaleFactor = 0.78
-        hint.isAccessibilityElement = false
-        addSubview(hint)
         // Only cover empty text. A draft keeps the normal iOS selection,
         // copy, paste and marked-text gestures.
         let press = UILongPressGestureRecognizer(target: self, action: #selector(hold(_:)))
@@ -361,7 +352,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
     }
 
     private func refresh() {
-        hint.isHidden = !editor.text.isEmpty
         // Yield the empty field once focused so iOS long-press Paste works normally.
         emptyInput.isHidden = voice == nil || !editor.text.isEmpty || editor.markedTextRange != nil || editor.isFirstResponder
         let hasDraft = hasContent
@@ -407,7 +397,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
         if editor.textContainerInset.top != inset {
             editor.textContainerInset = UIEdgeInsets(top: inset, left: 5, bottom: inset, right: 5)
         }
-        hint.frame = CGRect(x: 5, y: inset, width: w-10, height: lineHeight)
         emptyInput.frame = CGRect(x: 0, y: 0, width: action.isHidden ? bounds.width : w, height: bounds.height)
         action.frame = CGRect(x: bounds.width-39, y: bounds.height-39, width: 34, height: 34)
         // Empty text always uses firstLine. Avoid a TextKit measurement
@@ -561,8 +550,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
         }
         guard changed || (state["revision"] as? Int ?? 0) >= revision else { return }
         let value = state["text"] as? String ?? ""
-        let rawHint = (state["placeholder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        hint.text = rawHint.isEmpty ? "发消息…" : rawHint
         editor.accessibilityHint = voice == nil ? nil : "轻点输入，长按也可语音输入"
         editor.accessibilityCustomActions = voice == nil ? nil : [
             UIAccessibilityCustomAction(name: "语音输入", target: self, selector: #selector(voiceFromAccessibility))
