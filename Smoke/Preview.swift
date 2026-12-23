@@ -808,7 +808,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             RippleChat(scene: scene).frame(width: 844, height: 390).background(RippleInk.canvas))
         await capture("chat-landscape", size: CGSize(width: 844, height: 390))
         window?.rootViewController = UIHostingController(rootView:
-            RippleChat(scene: scene).environment(\.dynamicTypeSize, .accessibilityExtraExtraLarge).background(RippleInk.canvas))
+            RippleChat(scene: scene).environment(\.dynamicTypeSize, .accessibility4).background(RippleInk.canvas))
         await capture("chat-xxl")
         if let step = scene.lines.first(where: { $0.id == "overflow-step" }), let act = step.activity {
             window?.rootViewController = UIHostingController(rootView:
