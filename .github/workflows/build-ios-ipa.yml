@@ -14,8 +14,8 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: macos-26-intel
-    timeout-minutes: 20
+    runs-on: macos-26
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -26,8 +26,10 @@ jobs:
       - name: Check Xcode version
         run: |
           set -euo pipefail
-          xcodebuild -version
-          xcrun --show-sdk-version --sdk iphoneos
+          XCODE_VER=$(xcodebuild -version | tr '\n' ' ')
+          SDK_VER=$(xcrun --show-sdk-version --sdk iphoneos)
+          echo "$XCODE_VER | SDK: $SDK_VER"
+          echo "::notice::$XCODE_VER | iOS SDK: $SDK_VER"
 
       - name: Install XcodeGen and generate Xcode project
         run: |
@@ -39,13 +41,13 @@ jobs:
             mkdir -p "$XG_DIR"
             curl -fsSL -o "$XG_DIR/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
             unzip -oq "$XG_DIR/xcodegen.zip" -d "$XG_DIR"
-            file "$XG_DIR/xcodegen/bin/xcodegen"
             "$XG_DIR/xcodegen/bin/xcodegen" generate
           fi
 
       - name: Build unsigned Release iphoneos app
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          mkdir -p build
           xcodebuild \
             -project XiaoBaiPocket.xcodeproj \
             -scheme XiaoBaiPocket \
@@ -56,7 +58,40 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build/xcodebuild.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" -ne 0 ]; then
+            echo "=== EXTRACTED ERRORS ==="
+            python3 - <<'PY'
+          import re
+          path = "build/xcodebuild.log"
+          with open(path, "r", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          hits = []
+          for i, line in enumerate(lines):
+              if re.search(r'(:\s*error:|fatal error:|BUILD FAILED|error:\s)', line):
+                  ctx = line.strip()
+                  if i + 1 < len(lines) and lines[i + 1].strip():
+                      nxt = lines[i + 1].strip()
+                      if not nxt.startswith("/**") and len(nxt) < 200:
+                          ctx += " | " + nxt
+                  ctx = ctx.replace("%", "%25").replace("\r", "").replace("\n", " ")
+                  hits.append(ctx[:500])
+          if not hits:
+              hits = [l.strip().replace("%", "%25")[:500] for l in lines[-15:] if l.strip()]
+          seen = set()
+          count = 0
+          for h in hits:
+              if h in seen:
+                  continue
+              seen.add(h)
+              print(f"::error::{h}")
+              count += 1
+              if count >= 10:
+                  break
+          PY
+            exit "$STATUS"
+          fi
 
       - name: Package and verify unsigned IPA for SideStore
         run: |
