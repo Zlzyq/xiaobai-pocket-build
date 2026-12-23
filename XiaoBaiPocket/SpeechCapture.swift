@@ -24,6 +24,7 @@ final class SpeechCapture {
         private let gate = NSLock()
         private var input: SFSpeechAudioBufferRecognitionRequest?
         private var lastMeter: TimeInterval = 0
+        private var sawAudio = false
 
         init(id: String, locale: String) {
             self.id = id
@@ -36,25 +37,47 @@ final class SpeechCapture {
             gate.unlock()
         }
 
+        func didHearAudio() -> Bool {
+            gate.lock()
+            let heard = sawAudio
+            gate.unlock()
+            return heard
+        }
+
         func append(_ buffer: AVAudioPCMBuffer) -> Double? {
             guard buffer.frameLength > 0 else { return nil }
             gate.lock()
             guard let input else { gate.unlock(); return nil }
             input.append(buffer)
+            sawAudio = true
             let now = ProcessInfo.processInfo.systemUptime
             let meter = now - lastMeter >= 0.07
             if meter { lastMeter = now }
             gate.unlock()
 
-            // Only sample a small subset for visual feedback. Never send PCM to JS.
-            guard meter, let data = buffer.floatChannelData?[0] else { return nil }
+            guard meter else { return nil }
             let frames = Int(buffer.frameLength)
+            let step = max(1, frames / 128)
             var sum: Float = 0
             var count = 0
-            for i in stride(from: 0, to: frames, by: max(1, frames / 128)) {
-                sum += data[i] * data[i]
-                count += 1
+            if let data = buffer.floatChannelData?[0] {
+                for i in stride(from: 0, to: frames, by: step) {
+                    let s = data[i]; sum += s * s; count += 1
+                }
+            } else if let data = buffer.int16ChannelData?[0] {
+                let scale = Float(Int16.max)
+                for i in stride(from: 0, to: frames, by: step) {
+                    let s = Float(data[i]) / scale; sum += s * s; count += 1
+                }
+            } else if let data = buffer.int32ChannelData?[0] {
+                let scale = Float(Int32.max)
+                for i in stride(from: 0, to: frames, by: step) {
+                    let s = Float(data[i]) / scale; sum += s * s; count += 1
+                }
+            } else {
+                return nil
             }
+            guard count > 0 else { return nil }
             return min(1.0, max(0.06, Double(sqrt(sum / Float(count))) * 8.5))
         }
 
@@ -76,10 +99,9 @@ final class SpeechCapture {
     private let output: Output
     private var recognizer: SFSpeechRecognizer?
     private var current: Turn?
-    // A device may advertise dictation before the language pack is ready.
-    // After an engine failure, let Speech choose its normal route next time.
-    private var useDefaultRoute = false
     private static let noSpeechDetectedCode = 1110
+    private var configObserver: NSObjectProtocol?
+    private var resetObserver: NSObjectProtocol?
 
     init(output: @escaping Output) {
         self.output = output
@@ -87,6 +109,25 @@ final class SpeechCapture {
         queue.async { [weak self] in
             self?.recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
         }
+        let nc = NotificationCenter.default
+        resetObserver = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: nil) { [weak self] _ in
+            self?.queue.async {
+                guard let self, let turn = self.current else { return }
+                self.fail(turn, "音频服务已重置，请重新按住说话")
+            }
+        }
+        configObserver = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] note in
+            self?.queue.async {
+                guard let self, let turn = self.current, let eng = turn.engine, note.object as AnyObject? === eng else { return }
+                if !turn.ending { self.fail(turn, "音频设备已切换，请重新按住说话") }
+            }
+        }
+    }
+
+    deinit {
+        let nc = NotificationCenter.default
+        if let configObserver { nc.removeObserver(configObserver) }
+        if let resetObserver { nc.removeObserver(resetObserver) }
     }
 
     func start(id: String, locale: String) {
@@ -149,6 +190,10 @@ final class SpeechCapture {
             return
         }
         do {
+            guard RippleAudioSessionCoordinator.acquire("dictation") else {
+                fail(turn, "通话中暂不支持语音输入")
+                return
+            }
             if !turn.ownsSession {
                 let session = AVAudioSession.sharedInstance()
                 #if compiler(>=6.2)
@@ -156,9 +201,9 @@ final class SpeechCapture {
                 #else
                 let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetooth]
                 #endif
-                try session.setCategory(.playAndRecord, mode: .measurement, options: options)
-                turn.ownsSession = true
+                try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
                 try session.setActive(true)
+                turn.ownsSession = true
             }
             let engine = AVAudioEngine()
             let node = engine.inputNode
@@ -176,8 +221,13 @@ final class SpeechCapture {
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.taskHint = .dictation
-            request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition && !useDefaultRoute
-            request.contextualStrings = ["小白", "酒馆", "人物卡", "工作区", "DeepSeek", "Ripple"]
+            // Never silently downgrade on-device privacy across future turns.
+            if recognizer.supportsOnDeviceRecognition {
+                request.requiresOnDeviceRecognition = true
+            }
+            if turn.locale.lowercased().hasPrefix("zh") {
+                request.contextualStrings = ["小白", "酒馆", "人物卡", "工作区", "DeepSeek", "Ripple"]
+            }
             turn.request = request
             turn.engine = engine
             turn.accept(request)
@@ -198,13 +248,13 @@ final class SpeechCapture {
                     let changed = !text.isEmpty && text != turn.latest
                     if changed { turn.latest = text }
                     if let error = error as NSError? {
-                        // A late server failure must never send a truncated command.
-                        if error.code != Self.noSpeechDetectedCode {
-                            self.useDefaultRoute = turn.request?.requiresOnDeviceRecognition == true
-                        }
+                        #if DEBUG
+                        print("[SpeechCapture] error \(error.domain) \(error.code): \(error.localizedDescription)")
+                        #endif
                         let hint = error.domain == NSURLErrorDomain ? "语音服务连接失败，请检查网络" :
                             error.code == Self.noSpeechDetectedCode ? "没听清，请靠近麦克风重试" :
-                            "语音识别中断（\(error.code)），请稍后重试"
+                            turn.request?.requiresOnDeviceRecognition == true ? "离线语音识别中断，请检查系统语言包后重试" :
+                            "语音识别中断，请稍后重试"
                         self.fail(turn, hint)
                     } else if result?.isFinal == true && !text.isEmpty {
                         self.complete(turn)
@@ -264,8 +314,8 @@ final class SpeechCapture {
             // including any partial arriving just after the finger lifts.
             self.queue.asyncAfter(deadline: .now() + 8) { [weak self] in
                 guard let self, self.current === turn else { return }
-                if turn.heardAudio { self.useDefaultRoute = turn.request?.requiresOnDeviceRecognition == true }
-                self.fail(turn, turn.heardAudio ? "转写超时，请检查网络后重试" : "没有收到录音，请检查麦克风或耳机")
+                let heard = turn.heardAudio || turn.didHearAudio()
+                self.fail(turn, heard ? "转写超时，请检查网络后重试" : "没有收到录音，请检查麦克风或耳机")
             }
         }
     }
@@ -299,6 +349,8 @@ final class SpeechCapture {
         turn.task = nil
         turn.request = nil
         guard turn.ownsSession else { return }
+        turn.ownsSession = false
+        guard RippleAudioSessionCoordinator.release("dictation") else { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])

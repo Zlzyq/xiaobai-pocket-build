@@ -59,20 +59,28 @@ final class WebViewController: UIViewController {
         "alipays", "imeituan", "dianping"
     ]
 
+    private static let allowedSpeechCallbacks: Set<String> = [
+        "__onNativeSpeechLevel", "__onNativeSpeechPartial", "__onNativeSpeechFinal",
+        "__onNativeSpeechError", "__onNativeSpeechReady", "__onNativeSpeechEnd"
+    ]
+
     private lazy var speech = SpeechCapture { [weak self] callback, value, id in
-        guard let data = try? JSONSerialization.data(withJSONObject: [value, id]),
+        guard Self.allowedSpeechCallbacks.contains(callback),
+              let data = try? JSONSerialization.data(withJSONObject: [value, id]),
               let args = String(data: data, encoding: .utf8) else { return }
         let js = "window.\(callback)?.(...\(args));"
         DispatchQueue.main.async { [weak self] in
-            // Never let a late callback paint over the next recording.
-            if let meter = self?.ripple.meter, meter.captureID == id {
+            guard let self else { return }
+            // Never let a late callback paint over the next recording or cross-origin page.
+            if !id.isEmpty, self.ripple.meter.captureID == id {
                 if callback == "__onNativeSpeechLevel", let level = value as? NSNumber {
-                    meter.level = min(1, max(0, level.doubleValue))
+                    self.ripple.meter.level = min(1, max(0, level.doubleValue))
                 } else if callback == "__onNativeSpeechPartial" || callback == "__onNativeSpeechFinal" {
-                    meter.transcript = value as? String ?? ""
+                    self.ripple.meter.transcript = value as? String ?? ""
                 }
             }
-            self?.webView?.evaluateJavaScript(js, completionHandler: nil)
+            guard let url = self.webView?.url, RippleOrigin.matches(url, self.resolvedServerURL()) else { return }
+            self.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -331,6 +339,8 @@ final class WebViewController: UIViewController {
         urlField.layer.cornerRadius = 12
         urlField.layer.borderWidth = 0
         urlField.keyboardType = .URL
+        urlField.textContentType = .URL
+        urlField.accessibilityLabel = "访问地址"
         urlField.autocapitalizationType = .none
         urlField.autocorrectionType = .no
         urlField.clearButtonMode = .whileEditing
@@ -372,11 +382,17 @@ final class WebViewController: UIViewController {
         stack.setCustomSpacing(18, after: overlaySubtitle)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
+        let overlayScroll = UIScrollView()
+        overlayScroll.translatesAutoresizingMaskIntoConstraints = false
+        overlayScroll.keyboardDismissMode = .interactive
+        overlayScroll.alwaysBounceVertical = false
+
         overlayCard.addSubview(stack)
-        overlayView.addSubview(overlayCard)
+        overlayScroll.addSubview(overlayCard)
+        overlayView.addSubview(overlayScroll)
         view.addSubview(overlayView)
 
-        let centerCard = overlayCard.centerYAnchor.constraint(equalTo: overlayView.centerYAnchor, constant: -24)
+        let centerCard = overlayCard.centerYAnchor.constraint(equalTo: overlayScroll.frameLayoutGuide.centerYAnchor, constant: -16)
         centerCard.priority = .defaultLow
         NSLayoutConstraint.activate([
             overlayView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -384,13 +400,18 @@ final class WebViewController: UIViewController {
             overlayView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             overlayView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
 
+            overlayScroll.topAnchor.constraint(equalTo: overlayView.safeAreaLayoutGuide.topAnchor),
+            overlayScroll.bottomAnchor.constraint(equalTo: overlayView.keyboardLayoutGuide.topAnchor),
+            overlayScroll.leadingAnchor.constraint(equalTo: overlayView.safeAreaLayoutGuide.leadingAnchor),
+            overlayScroll.trailingAnchor.constraint(equalTo: overlayView.safeAreaLayoutGuide.trailingAnchor),
+
+            overlayCard.topAnchor.constraint(greaterThanOrEqualTo: overlayScroll.contentLayoutGuide.topAnchor, constant: 16),
+            overlayCard.bottomAnchor.constraint(lessThanOrEqualTo: overlayScroll.contentLayoutGuide.bottomAnchor, constant: -16),
             centerCard,
-            overlayCard.topAnchor.constraint(greaterThanOrEqualTo: overlayView.safeAreaLayoutGuide.topAnchor, constant: 16),
-            overlayCard.bottomAnchor.constraint(lessThanOrEqualTo: overlayView.keyboardLayoutGuide.topAnchor, constant: -16),
-            overlayCard.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
+            overlayCard.centerXAnchor.constraint(equalTo: overlayScroll.frameLayoutGuide.centerXAnchor),
             overlayCard.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
-            overlayCard.leadingAnchor.constraint(greaterThanOrEqualTo: overlayView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: overlayView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+            overlayCard.leadingAnchor.constraint(greaterThanOrEqualTo: overlayScroll.frameLayoutGuide.leadingAnchor, constant: 20),
+            overlayCard.trailingAnchor.constraint(lessThanOrEqualTo: overlayScroll.frameLayoutGuide.trailingAnchor, constant: -20),
 
             stack.topAnchor.constraint(equalTo: overlayCard.topAnchor, constant: 24),
             stack.bottomAnchor.constraint(equalTo: overlayCard.bottomAnchor, constant: -20),
@@ -615,6 +636,16 @@ final class WebViewController: UIViewController {
             name: AVAudioSession.interruptionNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleCallAudioAcquired),
+            name: Notification.Name("ripple.callAudioAcquired"),
+            object: nil
+        )
+    }
+
+    @objc private func handleCallAudioAcquired() {
+        speech.interrupt(notify: true)
     }
 
     @objc private func handleAudioInterruption(_ notification: Notification) {
@@ -849,6 +880,7 @@ final class WebViewController: UIViewController {
             RippleReceipts.shared.cancel()
         }
         completionWatch.stop()
+        lastKeyboardHeight = 0
         guard let host = chatHost else { return }
         chatHost = nil
         webView.accessibilityElementsHidden = false
@@ -937,14 +969,37 @@ final class WebViewController: UIViewController {
         overlayView.isHidden = false
     }
 
+    private static func isLocalIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        if a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        return false
+    }
+
     private static func isLocalHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower == "localhost" || lower == "::1" || lower.hasSuffix(".local") || lower.hasPrefix("127.") ||
-           lower.hasPrefix("10.") || lower.hasPrefix("192.168.") {
+        var lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("[") && lower.hasSuffix("]") && lower.count >= 2 {
+            lower = String(lower.dropFirst().dropLast())
+        }
+        if lower == "localhost" || lower.hasSuffix(".local") {
             return true
         }
-        let parts = lower.split(separator: ".").compactMap { Int($0) }
-        if parts.count == 4 && parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if let v4 = IPv4Address(lower) {
+            let b = Array(v4.rawValue)
+            return b.count == 4 && isLocalIPv4(b[0], b[1], b[2], b[3])
+        }
+        if let v6 = IPv6Address(lower) {
+            let b = Array(v6.rawValue)
+            guard b.count == 16 else { return false }
+            if b.dropLast().allSatisfy({ $0 == 0 }) && b[15] == 1 { return true } // ::1
+            if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return true } // fe80::/10
+            if (b[0] & 0xfe) == 0xfc { return true } // fc00::/7
+            if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+                return isLocalIPv4(b[12], b[13], b[14], b[15]) // ::ffff:a.b.c.d
+            }
+        }
         return false
     }
 
@@ -1005,7 +1060,13 @@ final class WebViewController: UIViewController {
             return
         }
         let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-        let endInView = screen.coordinateSpace.convert(endFrame, to: view)
+        let endInView: CGRect
+        if let window = view.window {
+            let inWindow = window.convert(endFrame, from: nil)
+            endInView = view.convert(inWindow, from: window)
+        } else {
+            endInView = screen.coordinateSpace.convert(endFrame, to: view)
+        }
         let overlap = view.bounds.intersection(endInView)
         // Floating keyboards must not lift the entire composer off the bottom edge.
         let docked = !overlap.isNull && endInView.maxY >= view.bounds.maxY - 1 &&
@@ -1066,22 +1127,33 @@ extension WebViewController: WKScriptMessageHandler {
         switch type {
         case "theme":
             let mode = (body["mode"] as? String) ?? "dark"
-            let bgHex = (body["bg"] as? String) ?? (mode == "light" ? "#FFFFFF" : Self.defaultBgHex)
-            let isLight = (mode == "light")
-            let style: UIUserInterfaceStyle = isLight ? .light : .dark
-            let bgColor = UIColor(pocketHex: bgHex)
+            let style: UIUserInterfaceStyle
+            let barStyle: UIStatusBarStyle
+            let bgColor: UIColor
+            if mode == "light" {
+                style = .light
+                barStyle = .darkContent
+                bgColor = UIColor(pocketHex: (body["bg"] as? String) ?? "#FFFFFF")
+            } else if mode == "auto" {
+                style = .unspecified
+                barStyle = .default
+                bgColor = .systemBackground
+            } else {
+                style = .dark
+                barStyle = .lightContent
+                bgColor = UIColor(pocketHex: (body["bg"] as? String) ?? Self.defaultBgHex)
+            }
 
             overrideUserInterfaceStyle = style
             webView.overrideUserInterfaceStyle = style
             view.window?.overrideUserInterfaceStyle = style
-            view.window?.backgroundColor = bgColor
             view.backgroundColor = bgColor
             webView.backgroundColor = bgColor
             webView.scrollView.backgroundColor = bgColor
             if #available(iOS 15.0, *) {
                 webView.underPageBackgroundColor = bgColor
             }
-            currentStatusBarStyle = isLight ? .darkContent : .lightContent
+            currentStatusBarStyle = barStyle
             setNeedsStatusBarAppearanceUpdate()
 
         case "shareImage":
@@ -1171,9 +1243,9 @@ extension WebViewController: WKScriptMessageHandler {
             presentNativePhotoPicker(limit: limit)
 
         case "preloadRecentPhotos":
-            let rawLimit = (body["limit"] as? Int) ?? 3
+            let rawLimit = (body["limit"] as? Int) ?? 20
             let prompt = (body["prompt"] as? Bool) ?? false
-            preloadRecentPhotos(limit: max(1, min(6, rawLimit)), promptIfNotDetermined: prompt)
+            preloadRecentPhotos(limit: max(1, min(24, rawLimit)), promptIfNotDetermined: prompt)
 
         case "loadRecentPhoto":
             if let assetId = body["id"] as? String, !assetId.isEmpty {
@@ -1204,16 +1276,18 @@ extension WebViewController: WKScriptMessageHandler {
         case "stopFrames":
             stopProbe()
         case "startSpeech":
+            guard let captureId = body["captureId"] as? String, !captureId.isEmpty else { return }
             ripple.meter.level = 0
             ripple.meter.transcript = ""
-            ripple.meter.captureID = body["captureId"] as? String ?? ""
-            speech.start(id: body["captureId"] as? String ?? "", locale: body["locale"] as? String ?? "zh-CN")
+            ripple.meter.captureID = captureId
+            speech.start(id: captureId, locale: body["locale"] as? String ?? "zh-CN")
         case "stopSpeech", "cancelSpeech":
-            if type == "cancelSpeech", ripple.meter.captureID == (body["captureId"] as? String ?? "") {
+            guard let captureId = body["captureId"] as? String, !captureId.isEmpty else { return }
+            if type == "cancelSpeech", ripple.meter.captureID == captureId {
                 ripple.meter.captureID = ""
                 ripple.meter.transcript = ""
             }
-            speech.stop(id: body["captureId"] as? String ?? "", cancel: type == "cancelSpeech")
+            speech.stop(id: captureId, cancel: type == "cancelSpeech")
 
         case "setLaunchStyle":
             if let raw = body["style"] as? String {
@@ -1283,10 +1357,6 @@ extension WebViewController: WKScriptMessageHandler {
                 }
                 if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
                     sendNow()
-                } else if settings.authorizationStatus == .notDetermined {
-                    center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
-                        if granted { sendNow() }
-                    }
                 }
             }
         }
@@ -1347,30 +1417,61 @@ extension WebViewController: WKNavigationDelegate {
     }
 
     private static func sanitizedFilename(_ raw: String) -> String {
+        let bidiOverrides = Set<UInt32>([0x200E, 0x200F, 0x061C] + Array(0x202A...0x202E) + Array(0x2066...0x2069))
         let stripped = raw
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
             .replacingOccurrences(of: ":", with: "_")
-            .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+            .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !bidiOverrides.contains($0.value) }
         var cleaned = String(String.UnicodeScalarView(stripped)).trimmingCharacters(in: .whitespacesAndNewlines)
         while cleaned.hasPrefix(".") { cleaned.removeFirst() }
         if cleaned.isEmpty || cleaned == ".." { return "file" }
-        if cleaned.count > 120 {
-            let ext = (cleaned as NSString).pathExtension
-            let stem = String(cleaned.prefix(max(1, 120 - (ext.isEmpty ? 0 : ext.count + 1))))
-            cleaned = ext.isEmpty ? stem : "\(stem).\(ext)"
+
+        // Keep total UTF-8 byte length safely under APFS's 255-byte component limit.
+        let maxBytes = 200
+        if cleaned.utf8.count > maxBytes {
+            var ext = (cleaned as NSString).pathExtension
+            if ext.utf8.count > 16 { ext = "" }
+            let rawStem = ext.isEmpty ? cleaned : (cleaned as NSString).deletingPathExtension
+            let suffix = ext.isEmpty ? "" : ".\(ext)"
+            let budget = max(1, maxBytes - suffix.utf8.count)
+            var stem = ""
+            var used = 0
+            for ch in rawStem {
+                let len = String(ch).utf8.count
+                if used + len > budget { break }
+                stem.append(ch)
+                used += len
+            }
+            cleaned = (stem.isEmpty ? "file" : stem) + suffix
         }
         return cleaned
     }
 
-    private func openAllowedExternalScheme(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(),
+    private func openAllowedExternalScheme(_ url: URL, userInitiated: Bool) {
+        guard userInitiated,
+              let scheme = url.scheme?.lowercased(),
               Self.allowedExternalSchemes.contains(scheme) else { return }
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        guard let presenter = topPresenter else { return }
+        let specifier = (url as NSURL).resourceSpecifier.map { String($0.prefix(48)) } ?? ""
+        let targetText = "\(scheme)://" + (url.host ?? specifier)
+        let alert = UIAlertController(
+            title: "打开外部应用？",
+            message: "即将离开 Ripple 前往：\(targetText)",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        alert.addAction(UIAlertAction(title: "打开", style: .default) { _ in
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        })
+        presenter.present(alert, animated: true)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         speech.interrupt(notify: false)
+        if presentedViewController is UIAlertController {
+            dismiss(animated: false)
+        }
         let now = CACurrentMediaTime()
         terminateTimestamps = terminateTimestamps.filter { now - $0 < 60 }
         terminateTimestamps.append(now)
@@ -1384,7 +1485,7 @@ extension WebViewController: WKNavigationDelegate {
             )
             return
         }
-        if backgroundSince != nil { needsWebReload = true; return }
+        if backgroundSince != nil || !overlayView.isHidden { needsWebReload = true; return }
         if let url = resolvedServerURL() {
             load(url: url)
         }
@@ -1406,13 +1507,20 @@ extension WebViewController: WKNavigationDelegate {
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         guard let url = navigationAction.request.url else {
-            decisionHandler(.allow)
+            decisionHandler(.cancel)
             return
         }
         let scheme = (url.scheme ?? "").lowercased()
 
         if navigationAction.targetFrame?.isMainFrame == false {
-            decisionHandler(["http","https","about","blob","data"].contains(scheme) ? .allow : .cancel)
+            if scheme == "http" || scheme == "https" {
+                decisionHandler(RippleOrigin.matches(url, resolvedServerURL()) ? .allow : .cancel)
+            } else if scheme == "about" {
+                let lower = url.absoluteString.lowercased()
+                decisionHandler(lower == "about:blank" || lower == "about:srcdoc" ? .allow : .cancel)
+            } else {
+                decisionHandler(["blob", "data"].contains(scheme) ? .allow : .cancel)
+            }
             return
         }
         if scheme == "http" || scheme == "https" {
@@ -1434,7 +1542,7 @@ extension WebViewController: WKNavigationDelegate {
             return
         }
         decisionHandler(.cancel)
-        openAllowedExternalScheme(url)
+        openAllowedExternalScheme(url, userInitiated: navigationAction.navigationType == .linkActivated)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
@@ -1448,14 +1556,28 @@ extension WebViewController: WKNavigationDelegate {
            let response = navigationResponse.response as? HTTPURLResponse,
            !(200...299).contains(response.statusCode) {
             decisionHandler(.cancel)
-            scheduleReconnect()
+            if [401, 403, 404].contains(response.statusCode) {
+                let msg = response.statusCode == 404
+                    ? "服务地址返回 404，请确认 URL 是否正确。"
+                    : "服务器拒绝访问（HTTP \(response.statusCode)），请检查地址或认证配置。"
+                showOverlay(
+                    title: "无法连接服务",
+                    subtitle: msg,
+                    showURLInput: false,
+                    primaryTitle: "重新连接",
+                    secondaryTitle: "修改地址"
+                )
+            } else {
+                scheduleReconnect()
+            }
             return
         }
         decisionHandler(.allow)
     }
 
     private func presentExternalSafari(_ url: URL) {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return }
         // Prioritize native Universal Links (AMap, Taobao, JD, Meituan, etc.) before falling back to SFSafariViewController
         UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { [weak self] opened in
             guard !opened, let self, let presenter = self.topPresenter else { return }
@@ -1518,7 +1640,7 @@ extension WebViewController: WKUIDelegate {
                     presentExternalSafari(url)
                 }
             } else {
-                openAllowedExternalScheme(url)
+                openAllowedExternalScheme(url, userInitiated: navigationAction.navigationType == .linkActivated)
             }
         }
         return nil

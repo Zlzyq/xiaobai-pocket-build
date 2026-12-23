@@ -8,6 +8,7 @@ struct RippleOption: Decodable, Identifiable, Equatable {
     var detail, note, group, remove: String?
     var selected, disabled, active, follow, unavailable: Bool?
     var family, source: String?
+    var pinned: Bool?
 }
 
 struct RippleLine: Decodable, Identifiable, Equatable {
@@ -37,6 +38,10 @@ struct RippleMeta: Decodable {
     var albumCrop: Bool?
     var watches: [RippleWatch]?
     var taskLinks: Bool?
+    var sessionId: String?
+    var sessionPinned: Bool?
+    var serverOrigin: String?
+    var accountKey: String?
     // Older servers omit enabledModes and continue to offer all three modes.
     static let allModes = ["dsh", "life", "muse"]
     static let displayKey = "RippleCachedAppearance"
@@ -44,6 +49,16 @@ struct RippleMeta: Decodable {
     var enabledModes: [String]?
     var modes: [String] { enabledModes ?? Self.allModes }
     var desktop: Bool { mode == "dsh" }
+    var isChromaticAccent: Bool {
+        accent != "deepseek" && accent != "default" && accent != "graphite" && !accent.isEmpty
+    }
+    // Keep selected rows neutral for the default monochrome theme and softly tinted for chromatic themes.
+    var sidebarSelectionFill: Color {
+        isChromaticAccent ? tint.opacity(0.14) : Color.primary.opacity(0.085)
+    }
+    var sidebarSelectionText: Color {
+        isChromaticAccent ? tint : RippleInk.text
+    }
     var tint: Color {
         switch accent {
         case "mist": return Color(red: 0.37, green: 0.53, blue: 0.92)
@@ -67,6 +82,16 @@ struct RippleArchiveResult: Decodable {
     let items: [RippleOption]
 }
 
+struct RippleCallBridgeEvent: Decodable, Equatable {
+    let callId: String
+    let turnId: Int
+    let kind: String      // "delta" | "done" | "error"
+    let text: String?
+    let message: String?
+    let runId: String?
+    let sessionId: String?
+}
+
 private struct RipplePatch: Decodable {
     let archive: RippleArchiveResult?
     let token: String
@@ -80,6 +105,7 @@ private struct RipplePatch: Decodable {
     let messageThumb, messagePreview, wallpaperFull: [String]?
     let prefs: [String: String]?
     let focus: String?
+    let callEvent: RippleCallBridgeEvent?
 }
 
 // Keep input, selection and undo history outside the SwiftUI update cycle.
@@ -192,6 +218,9 @@ struct RippleCropPayload: Identifiable {
     var local = false
     var launchTiming = ""
     func setLocalPhoto(_ image: UIImage, id: String) {
+        if attachmentImages.count >= 24 && attachmentImages[id] == nil, let oldest = attachmentImages.keys.first {
+            attachmentImages.removeValue(forKey: oldest)
+        }
         attachmentImages[id] = image
         if local { messageImages[id] = image }
     }
@@ -258,6 +287,7 @@ struct RippleCropPayload: Identifiable {
     private(set) var memory: [RippleOption] = []
     private(set) var recent: [RippleOption] = []
     private(set) var recentImages: [String: UIImage] = [:]
+    private var recentBatchID = 0
     private(set) var album: [RippleOption] = []
     private(set) var profile: [String] = []
     private(set) var thumbs: [String: UIImage] = [:]
@@ -266,10 +296,16 @@ struct RippleCropPayload: Identifiable {
     func clearCropPhoto() { cropPhoto = nil }
     var transfer: (([String: Any]) async -> Bool)?
 
+    private var previewDecodeTask: Task<Void, Never>?
+    private var wallpaperDecodeTask: Task<Void, Never>?
+    private var recentDecodeTask: Task<Void, Never>?
+    private var thumbDecodeTask: Task<Void, Never>?
+
     // Bind imports to the chat that opened the picker. Do not silently
     // deliver late attachment reads to another conversation.
     func asset(_ value: String, data: Data, owner: Int) async -> Bool {
-        guard generation == owner, !token.isEmpty, let transfer else { return false }
+        // Bound single-attachment IPC payloads to 20 MB before base64 expansion (~27 MB UTF-8).
+        guard data.count <= 20_000_000, generation == owner, !token.isEmpty, let transfer else { return false }
         let source = token
         let encoded = await Task.detached(priority: .userInitiated) { data.base64EncodedString() }.value
         guard generation == owner, token == source else { return false }
@@ -279,6 +315,7 @@ struct RippleCropPayload: Identifiable {
     private(set) var focus: String?
     @Published private(set) var revision = 0
     var output: (([String: Any]) -> Void)?
+    var onCallEvent: ((RippleCallBridgeEvent) -> Void)?
 
     func send(_ action: String, _ value: String = "", _ extra: String = "") {
         guard !token.isEmpty else { return }
@@ -286,8 +323,13 @@ struct RippleCropPayload: Identifiable {
     }
 
     func closePhoto() {
+        previewDecodeTask?.cancel()
+        previewDecodeTask = nil
         previewID = nil
-        attachmentPreview = nil
+        if attachmentPreview != nil {
+            objectWillChange.send()
+            attachmentPreview = nil
+        }
     }
 
     // Compressed byte counts alone don't bound the decoded bitmap size.
@@ -298,6 +340,7 @@ struct RippleCropPayload: Identifiable {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel
         ]
         guard let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
@@ -305,11 +348,19 @@ struct RippleCropPayload: Identifiable {
     }
 
     func trimPreviews() {
-        // Preserve the current photo and the most recently displayed thumbnails.
-        // Older history rows request a fresh thumbnail on their next appearance.
+        previewDecodeTask?.cancel(); previewDecodeTask = nil
+        wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
+        recentDecodeTask?.cancel(); recentDecodeTask = nil
+        thumbDecodeTask?.cancel(); thumbDecodeTask = nil
+        // Preserve only the currently viewed photo and recent thumbnails under memory pressure.
         let keep = Set(imageOrder.suffix(6)).union([previewID].compactMap { $0 })
         imageOrder.removeAll { !keep.contains($0) }
         messageImages = messageImages.filter { keep.contains($0.key) }
+        attachmentImages = attachmentImages.filter { previewID == $0.key }
+        if attachmentPreview?.id != previewID { attachmentPreview = nil }
+        cropPhoto = nil
+        recentImages.removeAll()
+        recentBatchID += 1
         thumbs.removeAll()
         thumbOrder.removeAll()
     }
@@ -349,14 +400,38 @@ struct RippleCropPayload: Identifiable {
             }
         }
         if changed {
+            previewDecodeTask?.cancel(); previewDecodeTask = nil
+            wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
+            recentDecodeTask?.cancel(); recentDecodeTask = nil
+            thumbDecodeTask?.cancel(); thumbDecodeTask = nil
             document.cancel()
             mediaIDs.removeAll()
             imageOrder.removeAll()
             messageImages.removeAll()
             missingImages.removeAll()
+            attachmentImages.removeAll()
+            attachmentPreview = nil
+            cropPhoto = nil
+            recent = []
+            recentImages.removeAll()
+            recentBatchID += 1
+            thumbs.removeAll()
+            thumbOrder.removeAll()
             closePhoto()
         }
-        // Publishing the metadata or revision already invalidates observers.
+        // Skip global SwiftUI invalidation for callEvent-only patches so live call deltas never redraw the transcript.
+        let onlyCallEvent = patch.meta == nil && patch.order == nil && patch.lines == nil && patch.focus == nil &&
+            patch.archive == nil && patch.sessions == nil && patch.options == nil && patch.models == nil &&
+            patch.presets == nil && patch.attachments == nil && patch.messageThumb == nil &&
+            patch.messagePreview == nil && patch.attachmentThumb == nil && patch.attachmentPreview == nil &&
+            patch.prefs == nil && patch.services == nil && patch.album == nil && patch.thumbnail == nil &&
+            patch.wallpaperFull == nil && patch.recent == nil && patch.memory == nil && patch.profile == nil
+        if onlyCallEvent {
+            generation = patch.generation
+            token = patch.token
+            if let event = patch.callEvent { onCallEvent?(event) }
+            return true
+        }
         if patch.meta == nil && patch.order == nil && patch.lines == nil && patch.focus == nil { objectWillChange.send() }
         generation = patch.generation
         token = patch.token
@@ -413,14 +488,17 @@ struct RippleCropPayload: Identifiable {
                 let targetID = pair[0]
                 let ownerToken = token
                 let ownerGen = generation
-                Task.detached(priority: .userInitiated) { [weak self] in
-                    guard let data = Data(base64Encoded: encoded),
+                previewDecodeTask?.cancel()
+                previewDecodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    guard !Task.isCancelled,
+                          let data = Data(base64Encoded: encoded),
+                          !Task.isCancelled,
                           let image = Self.displayImage(data, maxPixel: 1800) else { return }
                     await MainActor.run {
-                        guard let self, self.token == ownerToken, self.generation == ownerGen,
+                        guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
                               self.previewID == targetID else { return }
-                        self.attachmentPreview = (targetID, image)
                         self.objectWillChange.send()
+                        self.attachmentPreview = (targetID, image)
                     }
                 }
             }
@@ -430,22 +508,41 @@ struct RippleCropPayload: Identifiable {
            patch.attachmentThumb != nil || previewID == pair[0],
            pair[1].utf8.count <= (patch.attachmentThumb == nil ? 6_000_000 : 160_000) {
             if patch.attachmentThumb != nil {
-                if let data = Data(base64Encoded: pair[1]), let image = Self.displayImage(data, maxPixel: 224) {
-                    attachmentImages[pair[0]] = image
+                let encoded = pair[1]
+                let targetID = pair[0]
+                let ownerToken = token
+                let ownerGen = generation
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard !Task.isCancelled,
+                          let data = Data(base64Encoded: encoded),
+                          let image = Self.displayImage(data, maxPixel: 224) else { return }
+                    await MainActor.run {
+                        guard let self, self.token == ownerToken, self.generation == ownerGen,
+                              self.attachments.contains(where: { $0.id == targetID }) else { return }
+                        if self.attachmentImages.count >= 24 && self.attachmentImages[targetID] == nil,
+                           let oldest = self.attachmentImages.keys.first {
+                            self.attachmentImages.removeValue(forKey: oldest)
+                        }
+                        self.objectWillChange.send()
+                        self.attachmentImages[targetID] = image
+                    }
                 }
             } else {
                 let encoded = pair[1]
                 let targetID = pair[0]
                 let ownerToken = token
                 let ownerGen = generation
-                Task.detached(priority: .userInitiated) { [weak self] in
-                    guard let data = Data(base64Encoded: encoded),
+                previewDecodeTask?.cancel()
+                previewDecodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    guard !Task.isCancelled,
+                          let data = Data(base64Encoded: encoded),
+                          !Task.isCancelled,
                           let image = Self.displayImage(data, maxPixel: 1800) else { return }
                     await MainActor.run {
-                        guard let self, self.token == ownerToken, self.generation == ownerGen,
+                        guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
                               self.previewID == targetID else { return }
-                        self.attachmentPreview = (targetID, image)
                         self.objectWillChange.send()
+                        self.attachmentPreview = (targetID, image)
                     }
                 }
             }
@@ -484,32 +581,70 @@ struct RippleCropPayload: Identifiable {
             let encoded = pair[1]
             let ownerToken = token
             let ownerGen = generation
-            Task.detached(priority: .userInitiated) { [weak self] in
-                guard let data = Data(base64Encoded: encoded),
+            wallpaperDecodeTask?.cancel()
+            wallpaperDecodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard !Task.isCancelled,
+                      let data = Data(base64Encoded: encoded),
+                      !Task.isCancelled,
                       let image = Self.displayImage(data, maxPixel: 2400) else { return }
                 await MainActor.run {
-                    guard let self, self.token == ownerToken, self.generation == ownerGen else { return }
+                    guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen else { return }
                     self.cropPhoto = RippleCropPayload(id: id, image: image)
                 }
             }
         }
         if let rows = patch.recent {
-            recent = rows
-            recentImages = [:]
-            for row in rows.prefix(3) {
-                if let value = row.detail, value.utf8.count <= 160_000,
-                   let data = Data(base64Encoded: value), let photo = Self.displayImage(data, maxPixel: 240) {
-                    recentImages[row.id] = photo
+            let batch = Array(rows.prefix(24))
+            recent = batch
+            recentBatchID += 1
+            let currentBatch = recentBatchID
+            let ownerToken = token
+            let ownerGen = generation
+            let kept = Set(batch.map(\.id))
+            let existing = recentImages.filter { kept.contains($0.key) }
+            recentImages = existing
+            let pending = batch.compactMap { row -> (String, String)? in
+                guard existing[row.id] == nil, let value = row.detail, value.utf8.count <= 160_000 else { return nil }
+                return (row.id, value)
+            }
+            recentDecodeTask?.cancel()
+            recentDecodeTask = nil
+            if !pending.isEmpty {
+                recentDecodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                    var decoded: [String: UIImage] = [:]
+                    for (id, value) in pending {
+                        if Task.isCancelled { return }
+                        if let data = Data(base64Encoded: value), let photo = Self.displayImage(data, maxPixel: 220) {
+                            decoded[id] = photo
+                        }
+                    }
+                    await MainActor.run {
+                        guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen,
+                              self.recentBatchID == currentBatch else { return }
+                        self.objectWillChange.send()
+                        for (id, photo) in decoded { self.recentImages[id] = photo }
+                    }
                 }
             }
         }
         if let rows = patch.memory { memory = rows }
         if let values = patch.profile { profile = values }
+        if let event = patch.callEvent { onCallEvent?(event) }
         return true
     }
 
     func reset() {
+        previewDecodeTask?.cancel(); previewDecodeTask = nil
+        wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
+        recentDecodeTask?.cancel(); recentDecodeTask = nil
+        thumbDecodeTask?.cancel(); thumbDecodeTask = nil
         token = ""
+        generation = 0
+        revision = 0
+        onCallEvent = nil
+        meter.level = 0
+        meter.transcript = ""
+        meter.captureID = ""
         document.cancel()
         meta = nil
         lookup.removeAll()
@@ -532,6 +667,7 @@ struct RippleCropPayload: Identifiable {
         memory = []
         recent = []
         recentImages = [:]
+        recentBatchID += 1
         profile = []
         album = []
         thumbs = [:]

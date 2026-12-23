@@ -91,13 +91,16 @@ extension WebViewController {
                     guard error == nil, let temp, let reply = response as? HTTPURLResponse,
                           (200..<300).contains(reply.statusCode), RippleOrigin.matches(reply.url, url)
                     else { throw URLError(.badServerResponse) }
-                    if let fileSize = try? temp.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                       let available = try? files.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-                       available < Int64(fileSize) + 16 * 1024 * 1024 {
+                    let actualSize = Int64((try? temp.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                    let needed = max(actualSize, reply.expectedContentLength > 0 ? reply.expectedContentLength : 0)
+                    let margin: Int64 = 16 * 1024 * 1024
+                    if let available = try? files.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
+                       available < margin || available - margin < needed {
                         throw URLError(.cannotCreateFile)
                     }
-                    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                    try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.protectionKey: FileProtectionType.complete])
                     try files.moveItem(at: temp, to: file)
+                    try? files.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: file.path)
                 } catch {
                     try? files.removeItem(at: folder)
                     DispatchQueue.main.async {
@@ -137,8 +140,10 @@ extension WebViewController {
                     let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
                     sheet.completionWithItemsHandler = { _, _, _, _ in try? files.removeItem(at: folder) }
                     sheet.popoverPresentationController?.sourceView = presenter.view
+                    let safe = presenter.view.safeAreaLayoutGuide.layoutFrame
                     sheet.popoverPresentationController?.sourceRect = CGRect(
-                        x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 60, width: 1, height: 1)
+                        x: safe.midX, y: max(safe.minY + 1, safe.maxY - 24), width: 1, height: 1)
+                    sheet.popoverPresentationController?.permittedArrowDirections = [.down]
                     presenter.present(sheet, animated: true)
                 }
             }

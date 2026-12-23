@@ -29,10 +29,13 @@ struct RipplePicker: View {
             if rows.isEmpty {
                 let info = scene.meta?.info ?? ""
                 HStack {
-                    if info.contains("正在") || scene.meta?.saving == true {
+                    if scene.meta?.saving == true || info.hasPrefix("正在") || info.hasPrefix("同步") {
                         if fromSettings { ProgressView().controlSize(.small) } else { RippleSkeleton.small }
                     } else if preset && !fromSettings {
-                        Button("重试") { scene.send("syncPresets") }.buttonStyle(RipplePress())
+                        Button("重试") { scene.send("syncPresets") }
+                            .buttonStyle(RipplePress())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     Text(info.isEmpty ? "暂无可用选项" : info).foregroundStyle(.secondary)
                 }
@@ -92,7 +95,7 @@ struct RipplePicker: View {
         }
         if !other.isEmpty {
             Section {
-                DisclosureGroup(isExpanded: $expanded) {
+                DisclosureGroup(isExpanded: Binding(get: { expanded || !query.isEmpty }, set: { expanded = $0 })) {
                     ForEach(other) { row in presetRow(row) }
                 } label: { Text("暂不可选（\(other.count)）").foregroundStyle(.secondary) }
             }
@@ -157,10 +160,10 @@ struct RipplePicker: View {
                 scene.send("select", level.id)
             } label: {
                 Text(level.title).font(.subheadline)
-                    .padding(.horizontal, 13).frame(minHeight: 32)
+                    .padding(.horizontal, 13).padding(.vertical, 6).frame(minHeight: 36)
                     .foregroundStyle(level.selected == true ? Color(uiColor: .systemBackground) : .primary)
                     .background(level.selected == true ? Color.primary : Color.primary.opacity(0.065), in: Capsule())
-                    .frame(minHeight: 44).contentShape(Rectangle())
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .modifier(PickerPress(settings: fromSettings)).disabled(level.disabled == true)
             .accessibilityLabel(model.name + "，" + level.title)

@@ -12,7 +12,8 @@ import WebKit
 
     func prepare(_ items: [RippleWatch], url: URL, webView: WKWebView, deviceToken: String?) {
         stop()
-        guard let endpoint = URL(string: "/api/ripple/completions", relativeTo: url)?.absoluteURL,
+        guard !items.isEmpty,
+              let endpoint = URL(string: "/api/ripple/completions", relativeTo: url)?.absoluteURL,
               RippleOrigin.matches(endpoint, url) else { return }
         var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         req.httpMethod = "POST"
@@ -40,7 +41,7 @@ import WebKit
             let allowed = cookies.filter {
                 ["pa_session", "pa_device"].contains($0.name) && $0.path == "/" &&
                 $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == url.host?.lowercased() &&
-                (!$0.isSecure || url.scheme == "https")
+                (!$0.isSecure || url.scheme?.lowercased() == "https")
             }
             for (key, value) in HTTPCookie.requestHeaderFields(with: allowed) {
                 req.setValue(value, forHTTPHeaderField: key)
@@ -50,17 +51,19 @@ import WebKit
             let client = URLSession(configuration: config, delegate: DirectDownload(), delegateQueue: nil)
             defer { client.invalidateAndCancel() }
             for attempt in 0..<7 {
-                guard !Task.isCancelled, !pending.isEmpty else { return }
+                guard !Task.isCancelled, !pending.isEmpty,
+                      UIApplication.shared.backgroundTimeRemaining > 8 else { return }
                 if attempt > 0 { try? await Task.sleep(nanoseconds: 3_000_000_000) }
-                guard !Task.isCancelled, UIApplication.shared.applicationState == .background else { return }
+                guard !Task.isCancelled, UIApplication.shared.applicationState == .background,
+                      UIApplication.shared.backgroundTimeRemaining > 5 else { return }
                 do {
                     req.httpBody = try JSONSerialization.data(withJSONObject: ["items":pending.map {
                         ["mode":$0.mode, "id":$0.id, "run":$0.run]
                     }])
                     let (data, response) = try await client.data(for: req)
                     guard !Task.isCancelled, (response as? HTTPURLResponse)?.statusCode == 200,
-                          let reply = try JSONSerialization.jsonObject(with: data) as? [String: [String]],
-                          let done = reply["done"], let ended = reply["ended"] else { return }
+                          let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let done = reply["done"] as? [String], let ended = reply["ended"] as? [String] else { return }
                     let completed = pending.filter { done.contains($0.mode + ":" + $0.id) }
                     pending.removeAll { ended.contains($0.mode + ":" + $0.id) || done.contains($0.mode + ":" + $0.id) }
                     guard UIApplication.shared.applicationState == .background else { return }

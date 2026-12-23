@@ -56,13 +56,13 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Ripple 需要使用你的位置来查询附近好店、路线与当地天气</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Ripple 需要使用麦克风进行按住说话语音转文字</string>
+	<string>Ripple 需要使用麦克风进行按住说话以及实时语音通话监听，默认不保存录音</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Ripple 需要权限将分享图片保存到你的相册</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Ripple 需要访问相册以快速显示最近照片并发送图片给助手识别</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Ripple 需要语音识别权限将你的语音实时转为文字</string>
+	<string>Ripple 需要语音识别权限将你的语音转为文字；设备不支持离线识别时，音频可能由 Apple 语音服务处理</string>
 	<key>PocketAppURL</key>
 	<string></string>
 	<key>PocketDeviceToken</key>

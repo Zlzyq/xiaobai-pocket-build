@@ -70,17 +70,19 @@ struct RippleSettings: View {
                     }.padding(.horizontal, 16).padding(.vertical, 10)
                 }
             }
-            .buttonStyle(.plain)
             .rippleScrollEdge()
-            .background((scheme == .dark ? Color.black : Color(uiColor: .systemGroupedBackground)).ignoresSafeArea())
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .overlay(alignment: .top) {
+                if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
+            }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { dismiss() } label: {
-                        Image(systemName: "chevron.backward")
+                        Image(systemName: "xmark")
                     }
-                    .accessibilityLabel("返回聊天")
+                    .accessibilityLabel("关闭设置")
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Menu {
@@ -103,9 +105,6 @@ struct RippleSettings: View {
                 Button("锁定并退出", role: .destructive) { scene.send("tap", "logout-btn") }
             }
         }
-        .overlay {
-            if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
-        }
         .task(id: phase) {
             let settings = await UNUserNotificationCenter.current().notificationSettings()
             notificationsDenied = settings.authorizationStatus == .denied
@@ -126,7 +125,7 @@ struct RippleSettings: View {
                         in: RoundedRectangle(cornerRadius: 19, style: .continuous))
     }
 
-    private var separator: some View { Divider().padding(.leading, 63) }
+    private var separator: some View { Divider().padding(.leading, 16 + badgeSize + 15) }
 
     private func iconColor(_ symbol: String) -> Color {
         switch symbol {
@@ -145,7 +144,7 @@ struct RippleSettings: View {
             Image(systemName: symbol).font(.system(size: badgeGlyph, weight: .semibold)).foregroundStyle(.white)
                 .frame(width: badgeSize, height: badgeSize)
                 .background(iconColor(symbol).gradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.28, style: .continuous))
-            Text(name).font(.body.weight(.medium)).layoutPriority(1)
+            Text(name).font(.body.weight(.medium)).foregroundStyle(.primary).layoutPriority(1)
             Spacer(minLength: 0)
             if !value.isEmpty {
                 Text(value).lineLimit(1).truncationMode(.middle).font(.subheadline).foregroundStyle(.secondary)
@@ -211,7 +210,7 @@ struct RippleSettings: View {
                                         Image(systemName: "checkmark").foregroundStyle(.tint)
                                     }
                                 }.contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+                            }.accessibilityAddTraits(scene.prefs["accent"] == key ? [.isSelected] : [])
                         }
                     }
                 }.navigationTitle("显示与主题")
@@ -470,15 +469,17 @@ private struct RippleLaunchPreview: UIViewRepresentable {
     let style: String
     let skin: String
     let custom: String
+    var active: Bool = true
     func makeUIView(context: Context) -> LaunchAnimationView {
         let view = LaunchAnimationView(frame: .zero)
-        view.start()
+        if active { view.start() }
         return view
     }
     func updateUIView(_ view: LaunchAnimationView, context: Context) {
         view.styleId = style
         view.skinId = skin
         view.customHex = custom
+        if active { view.start() } else { view.stop() }
     }
     static func dismantleUIView(_ view: LaunchAnimationView, coordinator: ()) { view.stop() }
 }
@@ -489,16 +490,38 @@ private struct RippleLaunchSettings: View {
     @Binding var skin: String
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
+    @State private var customSendTask: Task<Void, Never>?
 
-    private var preview: some View {
-        RippleLaunchPreview(style: style, skin: skin, custom: scene.prefs["custom"] ?? "#4D6BFE")
+    private func preview(active: Bool) -> some View {
+        RippleLaunchPreview(style: style, skin: skin, custom: scene.prefs["custom"] ?? "#4D6BFE", active: active)
             .onTapGesture { expanded.toggle() }
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(expanded ? "全屏开屏动画预览" : "预览开屏动画")
+            .accessibilityHint(expanded ? "轻点或使用返回手势关闭" : "轻点放大全屏预览")
     }
     var body: some View {
         Form {
             if style != "none" && !reduceMotion {
-                preview.frame(height: 210).listRowInsets(EdgeInsets())
-                    .fullScreenCover(isPresented: $expanded) { preview.ignoresSafeArea() }
+                preview(active: !expanded).frame(height: 210).listRowInsets(EdgeInsets())
+                    .fullScreenCover(isPresented: $expanded) {
+                        ZStack(alignment: .topTrailing) {
+                            preview(active: true).ignoresSafeArea()
+                            Button {
+                                expanded = false
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 44, height: 44)
+                                    .background(.black.opacity(0.45), in: Circle())
+                            }
+                            .padding(.top, 12)
+                            .padding(.trailing, 16)
+                            .accessibilityLabel("关闭预览")
+                        }
+                        .accessibilityAction(.escape) { expanded = false }
+                    }
             }
             Picker("效果", selection: $style) {
                 Text("潮汐").tag("pistons")
@@ -518,25 +541,36 @@ private struct RippleLaunchSettings: View {
                     if skin == "custom" { Text("自定义").tag("custom") }
                 }
                 ColorPicker("自定义", selection: Binding(get: {
-                    let rgb = Int(String((scene.prefs["custom"] ?? "#4D6BFE").dropFirst()), radix: 16) ?? 0
-                    return Color(red: Double(rgb >> 16) / 255, green: Double(rgb >> 8 & 255) / 255, blue: Double(rgb & 255) / 255)
+                    let raw = (scene.prefs["custom"] ?? "#4D6BFE").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let hex = raw.hasPrefix("#") ? String(raw.dropFirst()) : raw
+                    let rgb = hex.count == 6 ? (Int(hex, radix: 16) ?? 0x4D6BFE) : 0x4D6BFE
+                    return Color(red: Double((rgb >> 16) & 0xFF) / 255, green: Double((rgb >> 8) & 0xFF) / 255, blue: Double(rgb & 0xFF) / 255)
                 }, set: { color in
                     let srgb = CGColorSpace(name: CGColorSpace.sRGB)
                     let converted = srgb.flatMap { UIColor(color).cgColor.converted(to: $0, intent: .defaultIntent, options: nil) }
+                    let hex: String?
                     if let c = converted?.components, c.count >= 3 {
                         let r = Int((max(0, min(1, c[0])) * 255).rounded())
                         let g = Int((max(0, min(1, c[1])) * 255).rounded())
                         let b = Int((max(0, min(1, c[2])) * 255).rounded())
-                        scene.send("custom", String(format: "#%02X%02X%02X", r, g, b))
+                        hex = String(format: "#%02X%02X%02X", r, g, b)
                     } else {
                         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
-                        if UIColor(color).getRed(&r, green: &g, blue: &b, alpha: nil) {
-                            scene.send("custom", String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded())))
-                        }
+                        hex = UIColor(color).getRed(&r, green: &g, blue: &b, alpha: nil)
+                            ? String(format: "#%02X%02X%02X", Int((r * 255).rounded()), Int((g * 255).rounded()), Int((b * 255).rounded()))
+                            : nil
+                    }
+                    guard let hex else { return }
+                    customSendTask?.cancel()
+                    customSendTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled else { return }
+                        scene.send("custom", hex)
                     }
                 }), supportsOpacity: false)
             }
         }.navigationTitle("开屏动画")
+            .onDisappear { customSendTask?.cancel(); customSendTask = nil }
     }
 }
 
@@ -544,6 +578,7 @@ private struct RippleMemory: View {
     @ObservedObject var scene: RippleScene
     @State private var category = "用户偏好"
     @State private var note = ""
+    @State private var pendingNote = ""
     @State private var draft = ""
     @State private var editing = false
     @State private var remove: RippleOption?
@@ -560,7 +595,12 @@ private struct RippleMemory: View {
             Section("添加记忆") {
                 TextField("分类", text: $category)
                 TextField("想让 Ripple 记住的事", text: $note, axis: .vertical)
-                Button("添加") { scene.send("note", category, note) }
+                Button("添加") {
+                    let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    pendingNote = trimmed
+                    scene.send("note", category, trimmed)
+                }
                     .disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             ForEach(scene.memory) { item in
@@ -570,7 +610,19 @@ private struct RippleMemory: View {
                 } header: { Text(item.title) }
             }
         }
-        .onValueChange(of: scene.meta?.toast) { if $0 == "已记住" { note = "" } }
+        .onValueChange(of: scene.memory.map { ($0.id, $0.detail ?? "") }.map { $0.0 + ":" + $0.1 }) { _ in
+            guard !pendingNote.isEmpty else { return }
+            if scene.memory.contains(where: { ($0.detail ?? "").contains(pendingNote) }) {
+                if note.trimmingCharacters(in: .whitespacesAndNewlines) == pendingNote { note = "" }
+                pendingNote = ""
+            }
+        }
+        .onValueChange(of: scene.meta?.toast) {
+            if $0 == "已记住" && !pendingNote.isEmpty && note.trimmingCharacters(in: .whitespacesAndNewlines) == pendingNote {
+                note = ""
+                pendingNote = ""
+            }
+        }
         .navigationTitle("记忆与档案")
         .onAppear { scene.send("page", "memory") }
         .onDisappear { scene.send("page") }
@@ -613,12 +665,12 @@ struct RippleAlbum: View {
     @State private var confirmingBatch = false
     @State private var singleRemove: RippleOption?
     @State private var cropItem: RippleCropItem?
+    @State private var importTask: Task<Void, Never>?
+    @State private var cropLoadTimeoutTask: Task<Void, Never>?
     @State private var opacity: Double = 35
 
     private let columns = [
-        GridItem(.flexible(), spacing: 8),
-        GridItem(.flexible(), spacing: 8),
-        GridItem(.flexible(), spacing: 8)
+        GridItem(.adaptive(minimum: 100, maximum: 144), spacing: 8)
     ]
 
     private var current: RippleOption? { scene.album.first(where: { $0.selected == true }) }
@@ -701,12 +753,24 @@ struct RippleAlbum: View {
             }
             if !selecting, let photo = current {
                 Section("当前壁纸 · 不透明度 \(Int(opacity))%") {
-                    Slider(value: $opacity, in: 8...85, step: 1) { editing in
+                    Slider(value: $opacity, in: 8...85, step: 1) {
+                        Text("壁纸不透明度")
+                    } onEditingChanged: { editing in
                         if !editing { scene.send("opacity", String(Int(opacity))) }
                     }
                     if scene.meta?.albumCrop == true {
                         Button("重新框选位置") {
+                            importing = true
                             importProgress = "正在读取原图…"
+                            cropLoadTimeoutTask?.cancel()
+                            cropLoadTimeoutTask = Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                                guard !Task.isCancelled else { return }
+                                if importing && importProgress == "正在读取原图…" {
+                                    importing = false
+                                    importProgress = ""
+                                }
+                            }
                             scene.send("fullPhoto", photo.id)
                         }
                     }
@@ -756,6 +820,8 @@ struct RippleAlbum: View {
         .onAppear { opacity = Double(scene.prefs["opacity"] ?? "35") ?? 35 }
         .onValueChange(of: scene.cropPhoto?.id) { _ in
             guard let ready = scene.cropPhoto else { return }
+            cropLoadTimeoutTask?.cancel(); cropLoadTimeoutTask = nil
+            importing = false
             importProgress = ""
             cropItem = RippleCropItem(image: ready.image)
             scene.clearCropPhoto()
@@ -795,7 +861,18 @@ struct RippleAlbum: View {
             guard !items.isEmpty else { return }
             importing = true
             let owner = scene.generation
-            Task { await importWallpapers(items, owner: owner) }
+            importTask?.cancel()
+            importTask = Task { await importWallpapers(items, owner: owner) }
+        }
+        .onDisappear {
+            importTask?.cancel()
+            importTask = nil
+            cropLoadTimeoutTask?.cancel()
+            cropLoadTimeoutTask = nil
+            if importProgress == "正在读取原图…" {
+                importing = false
+                importProgress = ""
+            }
         }
     }
 
@@ -805,17 +882,21 @@ struct RippleAlbum: View {
             selection = []
             importing = false
             importProgress = ""
+            importTask = nil
         }
         if items.count == 1, let single = items.first {
             importProgress = "正在打开裁剪…"
+            guard !Task.isCancelled else { return }
             let data: Data? = try? await single.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { return }
             guard let data else {
                 failed = true
                 return
             }
             let decoded: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                Self.decodeImage(data, maxPixel: 2400)
+                autoreleasepool { Self.decodeImage(data, maxPixel: 2400) }
             }.value
+            guard !Task.isCancelled else { return }
             guard let decoded else {
                 failed = true
                 return
@@ -825,15 +906,18 @@ struct RippleAlbum: View {
         }
 
         for (index, item) in items.enumerated() {
+            guard !Task.isCancelled else { break }
             importProgress = "正在添加 \(index + 1) / \(items.count)…"
             let data: Data? = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { break }
             guard let data else {
                 failed = true
                 continue
             }
             let jpeg: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
-                Self.jpeg(data)
+                autoreleasepool { Self.jpeg(data) }
             }.value
+            guard !Task.isCancelled else { break }
             guard let jpeg else {
                 failed = true
                 continue
@@ -910,7 +994,17 @@ struct RippleAlbum: View {
                 }
                 if scene.meta?.albumCrop == true {
                     Button {
+                        importing = true
                         importProgress = "正在读取原图…"
+                        cropLoadTimeoutTask?.cancel()
+                        cropLoadTimeoutTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 15_000_000_000)
+                            guard !Task.isCancelled else { return }
+                            if importing && importProgress == "正在读取原图…" {
+                                importing = false
+                                importProgress = ""
+                            }
+                        }
                         scene.send("fullPhoto", photo.id)
                     } label: {
                         Label("重新框选位置", systemImage: "crop")
@@ -937,6 +1031,7 @@ struct RippleWallpaperCropper: View {
     @State private var dragBase: CGSize = .zero
     @State private var showScrim = true
     @State private var exporting = false
+    @State private var exportTask: Task<Void, Never>?
 
     private func frameSize(in container: CGSize) -> CGSize {
         let safeW = max(160, container.width - 48)
@@ -978,9 +1073,10 @@ struct RippleWallpaperCropper: View {
         let dispW = base.width * activeZoom
         let dispH = base.height * activeZoom
         let source = image
-        Task {
+        exportTask?.cancel()
+        exportTask = Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Data? in
-                guard let cg = source.cgImage else { return nil }
+                guard !Task.isCancelled, let cg = source.cgImage else { return nil }
                 let cgW = CGFloat(cg.width)
                 let cgH = CGFloat(cg.height)
                 let scaleToPx = cgW / max(1, dispW)
@@ -990,7 +1086,7 @@ struct RippleWallpaperCropper: View {
                 let cropH = frame.height * scaleToPx
                 var rect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).integral
                 rect = rect.intersection(CGRect(x: 0, y: 0, width: cgW, height: cgH))
-                guard !rect.isEmpty, let cropped = cg.cropping(to: rect) else { return nil }
+                guard !rect.isEmpty, let cropped = cg.cropping(to: rect), !Task.isCancelled else { return nil }
                 let longest = max(cropped.width, cropped.height)
                 let down = min(1.0, 1440.0 / CGFloat(max(1, longest)))
                 let outSize = CGSize(
@@ -1004,7 +1100,13 @@ struct RippleWallpaperCropper: View {
                     UIImage(cgImage: cropped).draw(in: CGRect(origin: .zero, size: outSize))
                 }
             }.value
+            guard !Task.isCancelled else {
+                exporting = false
+                exportTask = nil
+                return
+            }
             exporting = false
+            exportTask = nil
             onFinish(result)
         }
     }
@@ -1024,16 +1126,15 @@ struct RippleWallpaperCropper: View {
                     .scaleEffect(currentZoom)
                     .offset(previewOffset)
                     .allowsHitTesting(false)
-                // Dim everything outside the phone-aspect crop frame.
+                // Dim everything outside the phone-aspect crop frame while keeping cutout aligned with geo.size.
                 Path { p in
-                    p.addRect(CGRect(origin: .zero, size: geo.size))
+                    p.addRect(CGRect(origin: .zero, size: geo.size).insetBy(dx: -1000, dy: -1000))
                     let origin = CGPoint(x: (geo.size.width - frame.width) / 2,
                                          y: (geo.size.height - frame.height) / 2)
                     p.addRoundedRect(in: CGRect(origin: origin, size: frame),
                                      cornerSize: CGSize(width: 28, height: 28))
                 }
                 .fill(Color.black.opacity(0.64), style: FillStyle(eoFill: true))
-                .ignoresSafeArea()
                 .allowsHitTesting(false)
 
                 RoundedRectangle(cornerRadius: 28, style: .continuous)
@@ -1060,12 +1161,14 @@ struct RippleWallpaperCropper: View {
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 2)
                             .onChanged { value in
+                                let activeZoom = min(4, max(1, zoom * livePinch))
                                 let raw = CGSize(width: dragBase.width + value.translation.width,
                                                  height: dragBase.height + value.translation.height)
-                                offset = clamped(raw, zoom: zoom, frame: frame)
+                                offset = clamped(raw, zoom: activeZoom, frame: frame)
                             }
                             .onEnded { _ in
-                                dragBase = clamped(offset, zoom: zoom, frame: frame)
+                                let activeZoom = min(4, max(1, zoom * livePinch))
+                                dragBase = clamped(offset, zoom: activeZoom, frame: frame)
                                 offset = dragBase
                             }
                     )
@@ -1100,7 +1203,12 @@ struct RippleWallpaperCropper: View {
 
                 VStack {
                     HStack {
-                        Button("取消") { onFinish(nil) }
+                        Button("取消") {
+                            exportTask?.cancel()
+                            exportTask = nil
+                            onFinish(nil)
+                        }
+                            .disabled(exporting)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                         Spacer()
@@ -1162,5 +1270,9 @@ struct RippleWallpaperCropper: View {
         }
         .environment(\.colorScheme, .dark)
         .buttonStyle(RipplePress())
+        .onDisappear {
+            exportTask?.cancel()
+            exportTask = nil
+        }
     }
 }

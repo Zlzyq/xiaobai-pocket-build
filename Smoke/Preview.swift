@@ -8,7 +8,11 @@ import UserNotifications
 final class PreviewApp: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
     private let scene = RippleScene()
-    private var directory: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+    private var directory: URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        guard let run = ProcessInfo.processInfo.environment["RIPPLE_PREVIEW_RUN"] else { return documents }
+        return documents.appendingPathComponent(run, isDirectory: true)
+    }
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {

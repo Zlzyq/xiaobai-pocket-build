@@ -33,6 +33,7 @@ final class LaunchAnimationView: UIView {
     }
 
     private var displayLink: CADisplayLink?
+    private var wantsRunning = false
     private var startTime: CFTimeInterval = 0
     private var elapsed: Double = 0
     private var palette: SkinPalette = LaunchAnimationView.resolvePalette(skinId: "mono", customHex: "#4D6BFE") {
@@ -67,6 +68,8 @@ final class LaunchAnimationView: UIView {
         updateBg()
         NotificationCenter.default.addObserver(self, selector: #selector(handleBackground),
                                                name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleForeground),
+                                               name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleReduceMotionChanged),
                                                name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
     }
@@ -77,16 +80,28 @@ final class LaunchAnimationView: UIView {
 
     deinit {
         NotificationCenter.default.removeObserver(self)
-        stop()
+        pauseLink()
     }
 
-    @objc private func handleBackground() { stop() }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil { pauseLink() }
+        else if wantsRunning { attachLinkIfAllowed() }
+    }
+
+    @objc private func handleBackground() { pauseLink() }
+
+    @objc private func handleForeground() {
+        if wantsRunning && window != nil { attachLinkIfAllowed() }
+    }
 
     @objc private func handleReduceMotionChanged() {
         if UIAccessibility.isReduceMotionEnabled {
-            stop()
+            pauseLink()
             elapsed = 0
             setNeedsDisplay()
+        } else if wantsRunning && window != nil {
+            attachLinkIfAllowed()
         }
     }
 
@@ -194,14 +209,21 @@ final class LaunchAnimationView: UIView {
     }
 
     func start() {
-        stop()
-        if styleId == "none" { return }
+        wantsRunning = styleId != "none"
+        pauseLink()
+        guard wantsRunning else { return }
+        attachLinkIfAllowed()
+    }
+
+    private func attachLinkIfAllowed() {
+        pauseLink()
+        guard wantsRunning, styleId != "none" else { return }
         if UIAccessibility.isReduceMotionEnabled {
             elapsed = 0
             setNeedsDisplay()
             return
         }
-        startTime = CACurrentMediaTime()
+        startTime = CACurrentMediaTime() - elapsed
         let proxy = RippleDisplayLinkProxy(target: self) { [weak self] link in
             self?.onFrame(link)
         }
@@ -209,14 +231,19 @@ final class LaunchAnimationView: UIView {
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         link.preferredFrameRateRange = lowPower
             ? CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
-            : CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
 
-    func stop() {
+    private func pauseLink() {
         displayLink?.invalidate()
         displayLink = nil
+    }
+
+    func stop() {
+        wantsRunning = false
+        pauseLink()
     }
 
     @objc private func onFrame(_ link: CADisplayLink) {
@@ -321,21 +348,17 @@ final class LaunchAnimationView: UIView {
                 let topR = p.topBase.0 + crest * (p.topPeak.0 - p.topBase.0)
                 let topG = p.topBase.1 + crest * (p.topPeak.1 - p.topBase.1)
                 let topB = p.topBase.2 + crest * (p.topPeak.2 - p.topBase.2)
-                ctx.beginPath()
-                ctx.move(to: CGPoint(x: sx, y: topY - tileH))
-                ctx.addLine(to: CGPoint(x: sx + tileW, y: topY))
-                ctx.addLine(to: CGPoint(x: sx, y: topY + tileH))
-                ctx.addLine(to: CGPoint(x: sx - tileW, y: topY))
-                ctx.closePath()
+                let topPath = CGMutablePath()
+                topPath.move(to: CGPoint(x: sx, y: topY - tileH))
+                topPath.addLine(to: CGPoint(x: sx + tileW, y: topY))
+                topPath.addLine(to: CGPoint(x: sx, y: topY + tileH))
+                topPath.addLine(to: CGPoint(x: sx - tileW, y: topY))
+                topPath.closeSubpath()
+                ctx.addPath(topPath)
                 ctx.setFillColor(red: CGFloat(topR / 255.0), green: CGFloat(topG / 255.0), blue: CGFloat(topB / 255.0), alpha: 1.0)
                 ctx.fillPath()
 
-                ctx.beginPath()
-                ctx.move(to: CGPoint(x: sx, y: topY - tileH))
-                ctx.addLine(to: CGPoint(x: sx + tileW, y: topY))
-                ctx.addLine(to: CGPoint(x: sx, y: topY + tileH))
-                ctx.addLine(to: CGPoint(x: sx - tileW, y: topY))
-                ctx.closePath()
+                ctx.addPath(topPath)
                 ctx.setStrokeColor(red: CGFloat(p.bg.0 / 255.0), green: CGFloat(p.bg.1 / 255.0), blue: CGFloat(p.bg.2 / 255.0), alpha: 0.35)
                 ctx.setLineWidth(0.6)
                 ctx.strokePath()

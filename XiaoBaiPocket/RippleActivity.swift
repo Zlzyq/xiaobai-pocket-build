@@ -13,6 +13,7 @@ enum RippleInk {
     }
     static let accent = pair(0x7297f7, 0x395bae)
     static let running = pair(0xffbc6b, 0x995308)
+    static let warning = pair(0xffbc6b, 0x9a4a00)
     static let done = pair(0x62d9b2, 0x087556)
     static let chip = pair(0x293041, 0xeaf0ff)
     static let edge = pair(0x364268, 0xd3dffb)
@@ -202,7 +203,7 @@ struct RippleActivityView: View {
                         }
                         Spacer(minLength: 0)
                         if step.status == "running" { RippleSkeleton.small }
-                        else if step.status == "error" { Text("失败").foregroundStyle(.orange) }
+                        else if step.status == "error" { Text("失败").foregroundStyle(RippleInk.warning) }
                         else if step.status == "stopped" { Text("已中断") }
                         else if !step.elapsed.isEmpty { Text(step.elapsed).font(.caption).monospacedDigit() }
                         RippleIcon(open ? .up : .down, 12)

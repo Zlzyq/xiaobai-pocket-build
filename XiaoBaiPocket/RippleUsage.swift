@@ -35,6 +35,13 @@ struct RippleUsage: Decodable, Equatable {
     }
 }
 
+private struct UsageHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct RippleUsageSheet: View {
     let report: RippleUsage
     @Environment(\.dismiss) private var dismiss
@@ -42,51 +49,100 @@ struct RippleUsageSheet: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var selected: String?
     @State private var revealed = false
+    @State private var measuredHeight: CGFloat = 0
+    @State private var selectedDetent: PresentationDetent = .medium
+    @State private var userMovedDetent = false
 
     private var parts: [RippleUsage.Part] { report.breakdown }
     private var focus: RippleUsage.Part? { parts.first { $0.key == selected } }
 
+    private var targetDetent: PresentationDetent {
+        if typeSize.isAccessibilitySize { return .large }
+        let fallback: CGFloat = parts.isEmpty ? 200 : CGFloat(182 + parts.count * 44)
+        let target = min(620, max(168, measuredHeight > 0 ? measuredHeight : fallback))
+        return .height(target)
+    }
+
     private var detents: Set<PresentationDetent> {
         if typeSize.isAccessibilitySize { return [.large] }
-        return parts.isEmpty ? [.height(222), .large] : [.medium, .large]
+        return [targetDetent, .large]
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 14) {
-                        summary
-                        Spacer(minLength: 0)
-                        if !parts.isEmpty && !typeSize.isAccessibilitySize {
-                            ring.accessibilityHidden(true)
-                        }
-                    }
-                    if !parts.isEmpty {
-                        Divider()
-                        VStack(spacing: 0) {
-                            ForEach(parts) { item in row(item) }
-                        }
-                    }
-                    if let focus {
-                        Text(focus.hint).font(.footnote).foregroundStyle(.secondary)
-                    } else if parts.isEmpty {
-                        Text("这次回复没有提供分项用量。").font(.footnote).foregroundStyle(.secondary)
-                    }
+        let sheetContent = VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("本次回复用量").font(.headline)
+                Spacer(minLength: 8)
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .background(Color(uiColor: .tertiarySystemFill), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .monospacedDigit().frame(maxWidth: 500, alignment: .leading)
-                .padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity)
+                .buttonStyle(RipplePress())
+                .accessibilityLabel("关闭")
             }
-            .navigationTitle("本次回复用量").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+            .padding(.top, 2)
+            HStack(spacing: 14) {
+                summary
+                Spacer(minLength: 0)
+                if !parts.isEmpty && !typeSize.isAccessibilitySize {
+                    ring.accessibilityHidden(true)
                 }
+            }
+            if !parts.isEmpty {
+                Divider()
+                VStack(spacing: 0) {
+                    ForEach(parts) { item in row(item) }
+                }
+            }
+            if let focus {
+                Text(focus.hint).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            } else if parts.isEmpty {
+                Text("这次回复没有提供分项用量。").font(.footnote).foregroundStyle(.secondary)
             }
         }
-        .presentationDetents(detents)
-        .presentationDragIndicator(.visible)
-        .onAppear { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { revealed = true } }
+        .monospacedDigit()
+        .frame(maxWidth: 500, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: UsageHeightKey.self, value: ceil(proxy.size.height))
+            }
+        )
+
+        ScrollView { sheetContent }
+            .rippleScrollBounceBasedOnSize()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .onPreferenceChange(UsageHeightKey.self) { next in
+                if abs(next - measuredHeight) > 1 {
+                    measuredHeight = next
+                    if !userMovedDetent && !typeSize.isAccessibilitySize {
+                        selectedDetent = targetDetent
+                    }
+                }
+            }
+            .presentationDetents(detents, selection: Binding(
+                get: { detents.contains(selectedDetent) ? selectedDetent : targetDetent },
+                set: { next in
+                    if next != targetDetent { userMovedDetent = true }
+                    selectedDetent = next
+                }
+            ))
+            .presentationDragIndicator(.visible)
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: measuredHeight)
+            .onAppear {
+                selectedDetent = targetDetent
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) { revealed = true }
+            }
     }
 
     private var summary: some View {

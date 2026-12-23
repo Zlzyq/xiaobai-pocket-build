@@ -55,11 +55,15 @@ enum RippleGlyph: String, CaseIterable {
     }
 
     private static let paths = Dictionary(uniqueKeysWithValues: allCases.filter { $0.outline }.map { ($0, $0.draw()) })
+    private static let templateCache = NSCache<NSString, UIImage>()
 
     func template(size: CGFloat) -> UIImage {
+        let key = "\(rawValue):\(Int((size * 10).rounded()))" as NSString
+        if let cached = Self.templateCache.object(forKey: key) { return cached }
+        let rendered: UIImage
         if let path = Self.paths[self] {
             let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
-            return renderer.image { context in
+            rendered = renderer.image { context in
                 let g = context.cgContext
                 g.scaleBy(x: size / 24, y: size / 24)
                 g.setLineWidth(1.75)
@@ -68,9 +72,12 @@ enum RippleGlyph: String, CaseIterable {
                 g.addPath(path)
                 g.strokePath()
             }.withRenderingMode(.alwaysTemplate)
+        } else {
+            let config = UIImage.SymbolConfiguration(pointSize: size * 0.82, weight: .medium)
+            rendered = UIImage(systemName: rawValue, withConfiguration: config) ?? UIImage()
         }
-        let config = UIImage.SymbolConfiguration(pointSize: size * 0.82, weight: .medium)
-        return UIImage(systemName: rawValue, withConfiguration: config) ?? UIImage()
+        Self.templateCache.setObject(rendered, forKey: key)
+        return rendered
     }
 
     @ViewBuilder func image(size: CGFloat) -> some View {
@@ -87,11 +94,17 @@ enum RippleGlyph: String, CaseIterable {
 struct RippleIcon: View {
     let glyph: RippleGlyph
     let size: CGFloat
-    init(_ glyph: RippleGlyph, _ size: CGFloat = 22) { self.glyph = glyph; self.size = size }
+    @ScaledMetric(relativeTo: .body) private var scaledSize: CGFloat
+    init(_ glyph: RippleGlyph, _ size: CGFloat = 22) {
+        self.glyph = glyph
+        self.size = size
+        _scaledSize = ScaledMetric(wrappedValue: size, relativeTo: .body)
+    }
 
     var body: some View {
-        glyph.image(size: size)
-            .frame(width: size, height: size)
+        let effective = min(size * 1.45, max(size, scaledSize))
+        glyph.image(size: effective)
+            .frame(width: effective, height: effective)
             .accessibilityHidden(true)
     }
 
@@ -170,7 +183,9 @@ struct RippleSkeleton: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.85).repeatForever(autoreverses: true), value: bright)
-        .onAppear { bright = true }
+        .onAppear { bright = !reduceMotion }
+        .onDisappear { bright = false }
+        .onValueChange(of: reduceMotion) { reduced in bright = !reduced }
         .accessibilityElement(children: .ignore).accessibilityLabel("加载中")
     }
     static var small: some View { Self().frame(width: 18) }

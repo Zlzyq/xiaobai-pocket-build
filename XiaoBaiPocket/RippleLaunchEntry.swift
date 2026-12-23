@@ -39,7 +39,8 @@ struct RippleLaunchClock {
         let mode: String
         var text = ""
         var images: [(id: String, data: Data)] = []
-        var filled: Bool { !text.isEmpty || !images.isEmpty }
+        var updatedAt = Date()
+        var filled: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty }
         init(_ mode: String) { self.mode = mode }
         var payload: [String: Any] {
             ["id":id, "mode":mode, "text":text, "images":images.map {
@@ -50,6 +51,19 @@ struct RippleLaunchClock {
 
     let scene = RippleScene()
     private lazy var host = UIHostingController(rootView: RippleChat(scene: scene))
+    private static let timeFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = .autoupdatingCurrent
+        f.timeStyle = .short
+        f.dateStyle = .none
+        return f
+    }()
+    private static let dateFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = .autoupdatingCurrent
+        f.setLocalizedDateFormatFromTemplate("Md")
+        return f
+    }()
     private var active = Draft("life")
     private var drafts: [Draft] = []
     private var version = 0
@@ -139,6 +153,7 @@ struct RippleLaunchClock {
             touched = true
             revision = next
             active.text = value
+            active.updatedAt = Date()
             let input = scene.input
             if input.hasText != input.field.hasContent { input.hasText = input.field.hasContent }
             if packet["event"] as? String == "submit" && active.filled {
@@ -241,6 +256,7 @@ struct RippleLaunchClock {
               let image = RippleScene.displayImage(data, maxPixel: 1800) else { return false }
         let id = UUID().uuidString
         active.images.append((id, data))
+        active.updatedAt = Date()
         scene.setLocalPhoto(image, id: id)
         touched = true
         render()
@@ -271,11 +287,16 @@ struct RippleLaunchClock {
             "model":"模型","preset":pc ? "预设" : "",
             "ideas":active.mode == "muse" ? [] : pc ? ["梳理最近改动","查看电脑任务","了解项目"] : ["今天有什么新鲜事？","附近找家好喝的咖啡店","挑件好物，查查价格"]
         ]
+        let calendar = Calendar.current
         var sessions: [[String:Any]] = drafts.filter {
             $0.mode == active.mode
         }.map { draft in
-            ["id":draft.id,"title":draft.text.isEmpty ? "新对话" : String(draft.text.prefix(30)),
-             "group":"本机草稿","selected":draft === active,"source":"local"]
+            let isToday = calendar.isDateInToday(draft.updatedAt)
+            let isYesterday = calendar.isDateInYesterday(draft.updatedAt)
+            let group = isToday ? "今天" : isYesterday ? "昨天" : "更早"
+            let note = isToday || isYesterday ? Self.timeFmt.string(from: draft.updatedAt) : Self.dateFmt.string(from: draft.updatedAt)
+            return ["id":draft.id,"title":draft.text.isEmpty ? "新对话" : String(draft.text.prefix(30)),
+                    "group":group,"note":note,"selected":draft === active,"source":"local"]
         }
         if !online && historyServer?() != nil {
             sessions.insert(["id":"offline-history", "title":"查看本机聊天记录", "source":"local",
@@ -340,10 +361,12 @@ struct RippleLaunchClock {
     func reset() {
         isHidden = true
         notice?.cancel()
+        if host.presentedViewController != nil { host.dismiss(animated: false) }
         scene.reset()
         isUserInteractionEnabled = true
         drafts = []
         active = Draft("life")
+        version += 1
         revision = 0
         touched = false
         editorFocused = false
@@ -351,6 +374,8 @@ struct RippleLaunchClock {
         tray = false
         showingSettings = false
         importing = false
+        failed = false
+        openedAt = nil
         handoff = false
         ticket = nil
         online = false

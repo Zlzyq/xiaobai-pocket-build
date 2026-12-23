@@ -30,13 +30,18 @@ struct RippleSidebar: View {
 
     private var selectionToggle: some View {
         Button {
+            RippleHaptic.selection()
             if editing { finishSelection() } else { editing = true }
         } label: {
             if editing {
-                Text("取消").font(.subheadline).foregroundStyle(RippleInk.accent)
+                Text("取消").font(.subheadline).foregroundStyle(meta.isChromaticAccent ? meta.tint : RippleInk.text)
                     .frame(minWidth: 44, minHeight: 44)
             } else {
-                RippleIcon(.checklist, 23).target.foregroundStyle(RippleInk.text)
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(RippleInk.subdued)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
         }
         .contentShape(Rectangle())
@@ -49,10 +54,14 @@ struct RippleSidebar: View {
             Button(chosen == available ? "取消全选" : "全选") {
                 selected = chosen == available ? [] : available
             }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
             Spacer()
             Button(role: .destructive) { confirming = true } label: {
                 RippleLabel(verb + " \(chosen.count)", meta.desktop ? .archive : .trash)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(chosen.isEmpty ? Color.secondary : Color.red)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }.disabled(chosen.isEmpty)
         }.font(.subheadline).frame(minHeight: 44).padding(.horizontal, 19)
             .confirmationDialog("确定\(verb)这 \(chosen.count) 个对话？", isPresented: $confirming, titleVisibility: .visible) {
@@ -73,7 +82,7 @@ struct RippleSidebar: View {
                 Text("对话").font(.title2.bold()).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 if !scene.local && (!available.isEmpty || editing) { selectionToggle }
-            }.frame(minHeight: 44).padding(.leading, 19).padding(.trailing, 8).padding(.top, 4)
+            }.frame(minHeight: 44).padding(.leading, 19).padding(.trailing, 10).padding(.top, 4)
             if editing { selectionBar }
             List {
                 if scene.sessions.isEmpty {
@@ -83,6 +92,10 @@ struct RippleSidebar: View {
                 ForEach(rippleGroups(scene.sessions)) { group in
                     Section {
                         ForEach(group.items) { item in
+                            let rowDisabled = editing && (item.source == "local" || (item.family != nil && !available.contains(item.family ?? "")))
+                            let isPicked = editing && item.family.map { selected.contains($0) } == true
+                            let isPinned = item.pinned == true || item.group == "置顶"
+                            let rowSelected = editing ? isPicked : (item.selected == true)
                             Button {
                                 if editing, let key = item.family {
                                     guard available.contains(key) else { return }
@@ -95,33 +108,68 @@ struct RippleSidebar: View {
                                 HStack(spacing: 6) {
                                     if editing, let key = item.family {
                                         RippleIcon(selected.contains(key) ? .checked : .circle)
-                                            .foregroundStyle(selected.contains(key) ? RippleInk.accent : .secondary)
+                                            .foregroundStyle(selected.contains(key) ? (meta.isChromaticAccent ? meta.tint : RippleInk.text) : .secondary)
+                                    }
+                                    if isPinned {
+                                        Image(systemName: "pin.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .accessibilityHidden(true)
                                     }
                                     Text(item.title).lineLimit(1).font(.body.weight(item.selected == true ? .medium : .regular))
-                                        .foregroundStyle(item.selected == true ? RippleInk.accent : RippleInk.text)
-                                    Spacer(minLength: 0)
+                                        .foregroundStyle(item.selected == true ? meta.sidebarSelectionText : RippleInk.text)
+                                    Spacer(minLength: 4)
                                     if item.note == "运行中" {
                                         RippleRunningMark().accessibilityLabel("运行中")
                                     } else if item.note == "已完成" {
-                                        Circle().fill(Color.green).frame(width: 8, height: 8)
+                                        Circle().fill(RippleInk.done).frame(width: 8, height: 8)
                                             .frame(width: 18, height: 18).accessibilityLabel("已完成，有新回复")
+                                    } else if let note = item.note, !note.isEmpty {
+                                        Text(note)
+                                            .font(.caption)
+                                            .monospacedDigit()
+                                            .foregroundStyle(.tertiary)
                                     }
                                 }
                                 .frame(minHeight: 45).padding(.horizontal, 12)
-                                .background(item.selected == true ? RippleInk.chip : .clear,
-                                            in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .background(item.selected == true ? meta.sidebarSelectionFill : .clear,
+                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .opacity(rowDisabled ? 0.45 : 1)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(RipplePress())
-                            .disabled(editing && (item.source == "local" || (item.family != nil && !available.contains(item.family ?? ""))))
+                            .disabled(rowDisabled)
+                            .accessibilityAddTraits(rowSelected ? [.isSelected] : [])
+                            .accessibilityValue([isPinned ? "已置顶" : nil, item.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，"))
                             .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
                             .listRowBackground(Color.clear).listRowSeparator(.hidden)
                             .contextMenu {
                                 if let note = item.note, !note.isEmpty, note != "运行中" { Text(note) }
+                                if !editing, item.source != "local", let key = item.family {
+                                    let isPinned = item.pinned == true || item.group == "置顶"
+                                    Button {
+                                        RippleHaptic.selection()
+                                        scene.send("pinSession", meta.mode, key)
+                                    } label: {
+                                        Label(isPinned ? "取消置顶" : "置顶对话", systemImage: isPinned ? "pin.slash" : "pin")
+                                    }
+                                }
                                 if meta.desktop, !editing, let id = item.family, available.contains(id) {
                                     Button { single = item } label: {
                                         RippleLabel("归档对话", .archive)
                                     }
+                                }
+                            }
+                            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                                if !editing, item.source != "local", let key = item.family {
+                                    let isPinned = item.pinned == true || item.group == "置顶"
+                                    Button {
+                                        RippleHaptic.selection()
+                                        scene.send("pinSession", meta.mode, key)
+                                    } label: {
+                                        Label(isPinned ? "取消置顶" : "置顶", systemImage: isPinned ? "pin.slash" : "pin")
+                                    }
+                                    .tint(.orange)
                                 }
                             }
                             .swipeActions(allowsFullSwipe: false) {
@@ -229,7 +277,10 @@ struct RippleArchiveList: View {
                 } else if timedOut || result != nil {
                     VStack(spacing: 16) {
                         Text(result?.error ?? "连接超时，请刷新后重试").foregroundStyle(.secondary)
-                        Button(restoreID.isEmpty ? "重试" : "刷新列表") { request() }.buttonStyle(RipplePress())
+                        Button(restoreID.isEmpty ? "重试" : "刷新列表") { request() }
+                            .buttonStyle(RipplePress())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                 } else { RippleSkeleton(rows: 5).padding(24).accessibilityLabel(restoreID.isEmpty ? "正在读取归档" : "正在恢复对话") }
             }
@@ -267,6 +318,12 @@ struct RippleToast: View {
             .rippleSurface(22)
             Spacer()
         }.padding(.horizontal).padding(.top, 8).frame(maxWidth: .infinity)
+            .onAppear {
+                UIAccessibility.post(notification: .announcement, argument: meta.toast)
+            }
+            .onValueChange(of: meta.toast) { text in
+                if !text.isEmpty { UIAccessibility.post(notification: .announcement, argument: text) }
+            }
     }
 }
 
@@ -291,18 +348,26 @@ private func rippleGroups(_ rows: [RippleOption]) -> [RippleGroup] {
     return result
 }
 
-// Keep the four centers fixed. Only the active dot changes, in reading order.
+// Keep the four centers fixed and advance clockwise: TL -> TR -> BR -> BL.
 private struct RippleRunningMark: View {
+    var tint: Color = .secondary
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let offsets: [CGPoint] = [
+        CGPoint(x: -4, y: -4), // top-left
+        CGPoint(x:  4, y: -4), // top-right
+        CGPoint(x:  4, y:  4), // bottom-right
+        CGPoint(x: -4, y:  4)  // bottom-left
+    ]
+
     var body: some View {
         Group {
             if reduceMotion {
                 dots(active: nil)
             } else {
-                TimelineView(.periodic(from: .now, by: 0.24)) { tick in
-                    let step = Int(tick.date.timeIntervalSinceReferenceDate / 0.24) % 4
+                TimelineView(.periodic(from: .now, by: 0.20)) { tick in
+                    let step = Int((tick.date.timeIntervalSinceReferenceDate / 0.20).rounded(.down)) & 3
                     dots(active: step)
-                        .animation(.easeInOut(duration: 0.13), value: step)
+                        .animation(.easeInOut(duration: 0.14), value: step)
                 }
             }
         }
@@ -313,10 +378,20 @@ private struct RippleRunningMark: View {
     private func dots(active: Int?) -> some View {
         ZStack {
             ForEach(0..<4, id: \.self) { i in
-                Circle().fill(Color.secondary)
+                let trail = active.map { ($0 - i + 4) & 3 }
+                let opacity: Double = {
+                    guard let trail else { return 0.72 }
+                    switch trail {
+                    case 0: return 1.0
+                    case 1: return 0.55
+                    case 2: return 0.28
+                    default: return 0.14
+                    }
+                }()
+                Circle().fill(tint)
                     .frame(width: 5, height: 5)
-                    .opacity(active == nil || active == i ? 1 : 0.16)
-                    .offset(x: i % 2 == 0 ? -4 : 4, y: i < 2 ? -4 : 4)
+                    .opacity(opacity)
+                    .offset(x: Self.offsets[i].x, y: Self.offsets[i].y)
             }
         }
     }
@@ -331,7 +406,7 @@ private struct TaskMark: View {
         let icon: RippleGlyph = done ? .check : status == "error" ? .warning : status == "stopped" ? .stop : .message
         ZStack {
             Circle().fill(tint.opacity(0.12))
-            if active { RippleSkeleton.small }
+            if active { RippleRunningMark(tint: RippleInk.running) }
             else { RippleIcon(icon, 17) }
         }.frame(width: 32, height: 32).accessibilityHidden(true)
     }
@@ -376,8 +451,9 @@ struct RippleChoices: View {
                                         .padding(6).background(RippleInk.done.opacity(0.11), in: Capsule())
                                 }
                             } else if row.selected == true { RippleIcon(.check, 17).foregroundStyle(.tint) }
-                        }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.frame(minHeight: 44).opacity(row.disabled == true ? 0.45 : 1).contentShape(Rectangle())
                     }.buttonStyle(RipplePress()).disabled(row.disabled == true)
+                        .accessibilityAddTraits(row.selected == true ? [.isSelected] : [])
                         .onAppear {
                             if scene.meta?.panel == "tasks", reported.insert(row.id).inserted {
                                 scene.send("visible", row.id)
@@ -406,13 +482,13 @@ struct RipplePanel: View {
                 }
             }.navigationTitle(scene.meta?.panel == "tasks" ? "" : (scene.meta?.panelTitle ?? ""))
                 .navigationBarTitleDisplayMode(.inline)
+                .overlay(alignment: .top) {
+                    if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
+                }
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
                         Button("完成") { scene.send("close", scene.meta?.panel ?? "") }
                     }
-                }
-                .overlay {
-                    if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
                 }
         }
     }

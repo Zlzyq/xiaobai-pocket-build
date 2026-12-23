@@ -65,9 +65,9 @@ private struct TimelineViewport: UIViewRepresentable {
                 scroll = viewport
                 observations = [
                     viewport.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
-                    // bounds includes both the offset and the viewport size.
+                    // Only react to viewport size changes; ignore per-frame scroll origin shifts.
                     viewport.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
-                        guard let self else { return }
+                        guard let self, change.oldValue?.size != change.newValue?.size else { return }
                         if change.oldValue?.height != change.newValue?.height {
                             // iOS 18 anchors during layout. Older scroll views need
                             // the same adjustment inside UIKit's resize transaction.
@@ -192,8 +192,8 @@ private enum MessageSheet: Identifiable {
 
     var id: String {
         switch self {
-        case .selection: return "selection"
-        case .usage: return "usage"
+        case let .selection(text): return "selection:\(text.hashValue)"
+        case let .usage(report): return "usage:\(report.total):\(report.config)"
         }
     }
 }
@@ -253,7 +253,6 @@ struct RippleTimeline: View {
                     }
                 }
                 .onEnded { _ in follow.release() })
-            .simultaneousGesture(TapGesture().onEnded { scene.input.field.endEditing(true) })
             .onAppear {
                 if let focus, lines.contains(where: { $0.id == focus }) {
                     follow.pause()
@@ -271,20 +270,11 @@ struct RippleTimeline: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if follow.showReturn {
-                    Button {
-                        follow.resume()
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
-                            proxy.scrollTo("end", anchor: .bottom)
-                        }
-                    } label: {
-                        RippleIcon(.down).target
-                            .rippleGlassCircle(interactive: true, clear: meta.photo == true)
+                TimelineReturnButton(follow: follow, clear: meta.photo == true, dockInset: dockInset) {
+                    follow.resume()
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.88)) {
+                        proxy.scrollTo("end", anchor: .bottom)
                     }
-                    .buttonStyle(RipplePress())
-                    .accessibilityLabel("回到底部")
-                    .padding(.trailing, 20)
-                    .padding(.bottom, dockInset + 8)
                 }
             }
         }
@@ -305,6 +295,7 @@ struct RippleTimeline: View {
         if meta.approval {
             Button { scene.send("detail", "approval") } label: {
                 RippleLabel("查看待确认的请求", .approval)
+                    .frame(minHeight: 44).contentShape(Rectangle())
             }.buttonStyle(RipplePress())
         }
         if scene.historyOffline {
@@ -331,8 +322,11 @@ struct RippleTimeline: View {
                     Spacer()
                     Button { scene.send("tap", "queue-cancel") } label: {
                         RippleLabel("撤回", .undo)
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }.foregroundStyle(.secondary).buttonStyle(RipplePress())
-                    Button("立即发送") { scene.send("tap", "queue-send-now") }.buttonStyle(RipplePress())
+                    Button("立即发送") { scene.send("tap", "queue-send-now") }
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        .buttonStyle(RipplePress())
                 }.font(.footnote)
             }.padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
@@ -345,7 +339,6 @@ private struct RippleMessage: View, Equatable {
     let scene: RippleScene
     @Binding var sheet: MessageSheet?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.rippleDockInset) private var dockInset
     @State private var fileNotice = ""
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.line == rhs.line && lhs.showToolbar == rhs.showToolbar && lhs.scene === rhs.scene
@@ -559,7 +552,11 @@ private struct SelectableMessage: UIViewControllerRepresentable {
         return controller
     }
 
-    func updateUIViewController(_ controller: Controller, context: Context) {}
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        if controller.message.text != text {
+            controller.message.text = text
+        }
+    }
 }
 
 // Keep the name, status line and trailing control in the same slots while
@@ -583,12 +580,12 @@ private struct DocumentCard: View {
                         if busy {
                             RippleSkeleton().frame(maxWidth: 116).accessibilityLabel(subtitle)
                         } else {
-                            Text(subtitle).font(.caption).foregroundStyle(failure == nil ? Color.secondary : .orange)
+                            Text(subtitle).font(.caption).foregroundStyle(failure == nil ? Color.secondary : RippleInk.warning)
                                 .lineLimit(failure == nil ? 1 : 2).minimumScaleFactor(0.85)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.padding(.leading, 13).padding(.vertical, 12).contentShape(Rectangle())
-            }.disabled(doc.disabled == true).allowsHitTesting(!busy)
+            }.disabled(doc.disabled == true || busy)
             if busy {
                 Button { load.cancel() } label: {
                     RippleIcon(.stop, 18).target
@@ -604,6 +601,26 @@ private struct DocumentCard: View {
             }
         }.frame(maxWidth: 310).buttonStyle(RipplePress())
             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+private struct TimelineReturnButton: View {
+    @ObservedObject var follow: TimelineFollow
+    let clear: Bool
+    let dockInset: CGFloat
+    let action: () -> Void
+
+    var body: some View {
+        if follow.showReturn {
+            Button(action: action) {
+                RippleIcon(.down).target
+                    .rippleGlassCircle(interactive: true, clear: clear)
+            }
+            .buttonStyle(RipplePress())
+            .accessibilityLabel("回到底部")
+            .padding(.trailing, 20)
+            .padding(.bottom, dockInset + 8)
+        }
     }
 }
 

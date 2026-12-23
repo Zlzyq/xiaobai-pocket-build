@@ -9,6 +9,7 @@ final class RippleHistory: Sendable {
     private let io = DispatchQueue(label: "ripple.history", qos: .utility)
     private var files: FileManager { .default }
     private let limit = 300 * 1024 * 1024
+    private let maxSingleSaveBytes = 16 * 1024 * 1024
     struct Line: Codable {
         let user: Bool
         let text: String
@@ -99,9 +100,9 @@ final class RippleHistory: Sendable {
             let folder = root.appendingPathComponent(digest(Data((mode + ":" + id).utf8)))
             switch op {
             case "save":
-                guard let raw = packet["lines"] as? String, raw.utf8.count <= limit,
+                guard let raw = packet["lines"] as? String, raw.utf8.count <= maxSingleSaveBytes,
                       let lines = try? JSONDecoder().decode([Line].self, from: Data(raw.utf8)), !lines.isEmpty else { return }
-                let title = String((packet["title"] as? String ?? "本机对话").prefix(90))
+                let title = String((packet["title"] as? String ?? "新对话").prefix(90))
                 try? save(folder, mode: mode, title: title, lines: lines)
             case "remove":
                 try? files.removeItem(at: folder)
@@ -145,6 +146,8 @@ struct RippleOfflineHistory: View {
     @Environment(\.scenePhase) private var phase
     @State private var books: [RippleHistory.Book]?
     @State private var hint = "正在验证身份…"
+    @State private var authFailed = false
+    @State private var authAttempt = 0
 
     var body: some View {
         NavigationStack {
@@ -164,18 +167,47 @@ struct RippleOfflineHistory: View {
                             }
                         }
                     }
-                } else { Text(hint) }
+                } else if authFailed {
+                    VStack(spacing: 12) {
+                        RippleEmptyState("未能验证身份", systemImage: "lock.fill", description: hint)
+                        Button("重试") {
+                            authFailed = false
+                            hint = "正在验证身份…"
+                            authAttempt += 1
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .frame(minHeight: 44)
+                    }
+                } else {
+                    ProgressView(hint)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
             .navigationTitle("本机记录 · 只读")
             .toolbar { Button("关闭") { dismiss() } }
         }.privacySensitive()
         .onValueChange(of: phase) { if $0 == .background { books = nil; dismiss() } }
-        .task {
+        .task(id: authAttempt) {
+            let context = LAContext()
+            var policyError: NSError?
+            guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+                hint = "当前设备未设置锁屏密码或生物识别，无法解锁本机记录。"
+                authFailed = true
+                return
+            }
             do {
-                if try await LAContext().evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "查看此手机缓存的聊天记录") {
+                if try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "查看此手机缓存的聊天记录") {
+                    guard !Task.isCancelled else { return }
                     books = await RippleHistory.shared.list(server)
+                } else {
+                    hint = "验证未通过，请重试。"
+                    authFailed = true
                 }
-            } catch { hint = "未能验证身份，请解锁设备后重试" }
+            } catch {
+                guard !Task.isCancelled else { return }
+                hint = "未能验证身份，请解锁设备后重试。"
+                authFailed = true
+            }
         }
     }
 }
@@ -204,6 +236,7 @@ private struct OfflinePages: View {
                     .disabled(current <= 0)
                 Spacer()
                 Text(book.pages.isEmpty ? "0 / 0" : "\(current + 1) / \(book.pages.count)").monospacedDigit()
+                    .accessibilityLabel(book.pages.isEmpty ? "暂无页面" : "第 \(current + 1) 页，共 \(book.pages.count) 页")
                 Spacer()
                 Button("较新") { page = min(max(0, book.pages.count - 1), current + 1) }
                     .frame(minWidth: 44, minHeight: 44)
@@ -219,6 +252,7 @@ private struct OfflinePages: View {
                             .padding(10).background(line.user ? Color.accentColor.opacity(0.12) : Color.clear,
                                                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                             .frame(maxWidth: .infinity, alignment: line.user ? .trailing : .leading)
+                            .accessibilityLabel((line.user ? "我：" : "助手：") + text)
                             .contextMenu {
                                 MessageTextCommands(text: text) { selection = Selection(text: text) }
                             }

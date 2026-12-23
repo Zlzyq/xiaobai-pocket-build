@@ -49,7 +49,10 @@ private final class SendButton: UIButton {
 
     func begin(on screen: UIScreen) {
         guard link == nil, !UIAccessibility.isReduceMotionEnabled else { return }
-        let clock = CADisplayLink(target: self, selector: #selector(sample(_:)))
+        let proxy = RippleDisplayLinkProxy(target: self) { [weak self] clock in
+            self?.sample(clock)
+        }
+        let clock = CADisplayLink(target: proxy, selector: #selector(RippleDisplayLinkProxy.tick(_:)))
         let maximum = Float(screen.maximumFramesPerSecond)
         if maximum > 60 && !ProcessInfo.processInfo.isLowPowerModeEnabled {
             clock.preferredFrameRateRange = CAFrameRateRange(minimum: min(80, maximum),
@@ -157,7 +160,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
     }
 
     override func willMove(toWindow newWindow: UIWindow?) {
-        if newWindow == nil { closeTray() }
+        if newWindow == nil { closeTray(); keyboardFrames.finish() }
         super.willMove(toWindow: newWindow)
     }
 
@@ -208,7 +211,6 @@ final class RippleComposer: UIView, UITextViewDelegate {
         press.minimumPressDuration = 0.22
         press.allowableMovement = 13
         let tap = UITapGestureRecognizer(target: self, action: #selector(typeMessage))
-        tap.require(toFail: press)
         emptyInput.addGestureRecognizer(press)
         emptyInput.addGestureRecognizer(tap)
         emptyInput.isAccessibilityElement = false
@@ -227,6 +229,12 @@ final class RippleComposer: UIView, UITextViewDelegate {
         NotificationCenter.default.removeObserver(keyboardFrames)
     }
 
+    @objc private func voiceFromAccessibility() -> Bool {
+        guard voice != nil, !owner.isEmpty, editor.text.isEmpty, editor.markedTextRange == nil else { return false }
+        voice?("start", "")
+        return true
+    }
+
     @objc private func keyboardOpening(_ notification: Notification) {
         guard editor.isFirstResponder, let screen = window?.windowScene?.screen else { return }
         keyboardFrames.begin(on: screen)
@@ -239,7 +247,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         let y = sender.location(in: window).y
         switch sender.state {
         case .began:
-            guard editor.text.isEmpty, editor.markedTextRange == nil, !owner.isEmpty else { return }
+            guard !editor.isFirstResponder, editor.text.isEmpty, editor.markedTextRange == nil, !owner.isEmpty else { return }
             voiceStart = y
             voiceCancelled = false
             voice?("start", "")
@@ -357,7 +365,11 @@ final class RippleComposer: UIView, UITextViewDelegate {
         let height = min(148, editor.text.isEmpty || needed <= firstLine + 2 ? firstLine : ceil(needed))
         if lastHeight != height {
             lastHeight = height
-            emit("height", height: height)
+            let scheduledOwner = owner
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.owner == scheduledOwner, self.lastHeight == height else { return }
+                self.emit("height", height: height)
+            }
         }
     }
 
@@ -465,6 +477,9 @@ final class RippleComposer: UIView, UITextViewDelegate {
         let value = state["text"] as? String ?? ""
         hint.text = voice == nil ? (state["placeholder"] as? String ?? "发消息…") : "发消息或按住说话"
         editor.accessibilityHint = voice == nil ? nil : "轻点输入，按住说话，上滑取消"
+        editor.accessibilityCustomActions = voice == nil ? nil : [
+            UIAccessibilityCustomAction(name: "语音输入", target: self, selector: #selector(voiceFromAccessibility))
+        ]
         if changed || (editor.text != value && editor.markedTextRange == nil) {
             revision = state["revision"] as? Int ?? revision
             lastSentText = value

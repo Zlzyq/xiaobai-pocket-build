@@ -9,7 +9,8 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     static let identifier = "com.xiaobai.pocket.completion-receipts"
     private let activeKey = "ripple.receipt.batch"
     private let noticesKey = "ripple.receipt.notices"
-    private var pendingFinish: (() -> Void)?
+    private let stateLock = NSLock()
+    private var pendingFinishes: [() -> Void] = []
     private let notifications = DispatchGroup()
     private var transfers: [URLSessionDownloadTask] = []
 
@@ -28,7 +29,9 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     }()
 
     func reconnect(_ handler: @escaping () -> Void) {
-        pendingFinish = handler
+        stateLock.lock()
+        pendingFinishes.append(handler)
+        stateLock.unlock()
         _ = session
     }
 
@@ -38,7 +41,9 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let endpoint = URL(string: "/api/ripple/receipt", relativeTo: url)?.absoluteURL,
               RippleOrigin.matches(endpoint, url) else { return items }
         let batch = UUID().uuidString
+        stateLock.lock()
         transfers.removeAll { $0.state == .completed || $0.state == .canceling }
+        stateLock.unlock()
         var fallback: [RippleWatch] = []
         var newTransfers: [URLSessionDownloadTask] = []
         // The daemon can relaunch us after suspension, and simultaneous
@@ -59,7 +64,9 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             newTransfers.append(transfer)
         }
         if !newTransfers.isEmpty {
+            stateLock.lock()
             transfers.append(contentsOf: newTransfers)
+            stateLock.unlock()
             UserDefaults.standard.set(notices, forKey: noticesKey)
             UserDefaults.standard.set(batch, forKey: activeKey)
             for transfer in newTransfers { transfer.resume() }
@@ -71,12 +78,23 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let batch = UserDefaults.standard.string(forKey: activeKey) else { return }
         UserDefaults.standard.removeObject(forKey: activeKey)
         UserDefaults.standard.removeObject(forKey: noticesKey)
-        for transfer in transfers { transfer.cancel() }
+        stateLock.lock()
+        let active = transfers
         transfers.removeAll()
+        stateLock.unlock()
+        for transfer in active { transfer.cancel() }
         // Tasks may outlive this process. Never cancel a newer background cycle.
         session.getAllTasks { tasks in
             for task in tasks where task.taskDescription == batch { task.cancel() }
         }
+    }
+
+    // Refuse redirects so the Authorization: RippleReceipt header can never leak to another endpoint.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -84,7 +102,11 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         guard let batch = downloadTask.taskDescription,
               batch == UserDefaults.standard.string(forKey: activeKey),
               let response = downloadTask.response as? HTTPURLResponse,
-              response.statusCode == 200, response.url == downloadTask.originalRequest?.url,
+              let originalURL = downloadTask.originalRequest?.url,
+              let responseURL = response.url,
+              response.statusCode == 200,
+              responseURL == originalURL,
+              RippleOrigin.matches(responseURL, originalURL),
               response.mimeType == "application/octet-stream",
               downloadTask.countOfBytesReceived <= 4096,
               let data = try? Data(contentsOf: location), data.count <= 4096,
@@ -92,19 +114,18 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         else { return }
         let key = String(downloadTask.taskIdentifier)
         guard let noticeData = UserDefaults.standard.dictionary(forKey: noticesKey)?[key] as? Data,
-              let notice = try? JSONDecoder().decode(RippleTaskNotice.self, from: noticeData) else { return }
+              let notice = try? JSONDecoder().decode(RippleTaskNotice.self, from: noticeData),
+              UIApplication.shared.applicationState != .active else { return }
         notifications.enter()
-        DispatchQueue.main.async { [self] in
-            guard batch == UserDefaults.standard.string(forKey: activeKey),
-                  UIApplication.shared.applicationState != .active else { notifications.leave(); return }
-            let request = UNNotificationRequest(identifier: "ripple-done-\(batch)-\(downloadTask.taskIdentifier)",
-                                                content: notice.content(), trigger: nil)
-            UNUserNotificationCenter.current().add(request) { [notifications] _ in notifications.leave() }
-        }
+        let request = UNNotificationRequest(identifier: "ripple-done-\(batch)-\(downloadTask.taskIdentifier)",
+                                            content: notice.content(), trigger: nil)
+        UNUserNotificationCenter.current().add(request) { [notifications] _ in notifications.leave() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        stateLock.lock()
         transfers.removeAll { $0.taskIdentifier == task.taskIdentifier }
+        stateLock.unlock()
         guard let batch = task.taskDescription, batch == UserDefaults.standard.string(forKey: activeKey) else { return }
         var notices = UserDefaults.standard.dictionary(forKey: noticesKey) ?? [:]
         notices.removeValue(forKey: String(task.taskIdentifier))
@@ -116,8 +137,12 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     }
 
     func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
-        let finish = pendingFinish
-        pendingFinish = nil
-        notifications.notify(queue: .main) { finish?() }
+        stateLock.lock()
+        let finishes = pendingFinishes
+        pendingFinishes.removeAll()
+        stateLock.unlock()
+        notifications.notify(queue: .main) {
+            for finish in finishes { finish() }
+        }
     }
 }

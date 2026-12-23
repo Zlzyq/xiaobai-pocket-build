@@ -6,7 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 extension WebViewController {
-    // MARK: - Preloaded Recent 3 Photos (PHPhotoLibrary)
+    // MARK: - Preloaded Recent Photos (PHPhotoLibrary)
 
     func preloadRecentPhotos(limit: Int, promptIfNotDetermined: Bool) {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -27,6 +27,10 @@ extension WebViewController {
             } else {
                 dispatchRecentPhotosPayload(["permission": "denied", "items": []])
             }
+            return
+        }
+        if status == .restricted {
+            dispatchRecentPhotosPayload(["permission": "denied", "items": []])
             return
         }
         if promptIfNotDetermined {
@@ -75,12 +79,12 @@ extension WebViewController {
                     let asset = result.object(at: idx)
                     manager.requestImage(
                         for: asset,
-                        targetSize: CGSize(width: 240, height: 240),
+                        targetSize: CGSize(width: 200, height: 200),
                         contentMode: .aspectFill,
                         options: reqOpts
                     ) { image, _ in
                         guard let image,
-                              let dataUrl = Self.resizeAndEncodeJPEG(image, maxSide: 240, quality: 0.72) else {
+                              let dataUrl = Self.resizeAndEncodeJPEG(image, maxSide: 200, quality: 0.68) else {
                             return
                         }
                         items.append([
@@ -106,41 +110,49 @@ extension WebViewController {
             opts.deliveryMode = .highQualityFormat
             opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = true
-            opts.isSynchronous = true
+            opts.isSynchronous = false
 
-            var encoded = ""
             PHImageManager.default().requestImage(
                 for: asset,
                 targetSize: CGSize(width: 1280, height: 1280),
                 contentMode: .aspectFit,
                 options: opts
-            ) { image, _ in
-                if let image, let dataUrl = Self.resizeAndEncodeJPEG(image, maxSide: 1280, quality: 0.80) {
-                    encoded = dataUrl
+            ) { [weak self] image, info in
+                guard let self else { return }
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+                if degraded { return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let encoded = image.flatMap { Self.resizeAndEncodeJPEG($0, maxSide: 1280, quality: 0.80) } ?? ""
+                    self.dispatchRecentPhotoLoaded(id: assetId, dataUrl: encoded)
                 }
             }
-            self.dispatchRecentPhotoLoaded(id: assetId, dataUrl: encoded)
         }
     }
 
     nonisolated private func dispatchRecentPhotosPayload(_ payload: [String: Any]) {
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript("window.__onNativeRecentPhotos && window.__onNativeRecentPhotos(\(jsonStr));", completionHandler: nil)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
+                  let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let url = self.webView?.url, RippleOrigin.matches(url, self.resolvedServerURL()) else { return }
+                self.webView?.evaluateJavaScript("window.__onNativeRecentPhotos && window.__onNativeRecentPhotos(\(jsonStr));", completionHandler: nil)
+            }
         }
     }
 
     nonisolated private func dispatchRecentPhotoLoaded(id: String, dataUrl: String) {
         let payload: [String: String] = ["id": id, "dataUrl": dataUrl]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.webView?.evaluateJavaScript("window.__onNativeRecentPhotoLoaded && window.__onNativeRecentPhotoLoaded(\(jsonStr));", completionHandler: nil)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
+                  let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, let url = self.webView?.url, RippleOrigin.matches(url, self.resolvedServerURL()) else { return }
+                self.webView?.evaluateJavaScript("window.__onNativeRecentPhotoLoaded && window.__onNativeRecentPhotoLoaded(\(jsonStr));", completionHandler: nil)
+            }
         }
     }
 
@@ -154,6 +166,18 @@ extension WebViewController {
         picker.delegate = self
         if let presenter = topPresenter {
             presenter.present(picker, animated: true)
+        } else {
+            let request = pickerRequestID
+            pickerRequestID = nil
+            if let request, request.hasPrefix("local:") {
+                launchEntry.photos([], owner: String(request.dropFirst(6)))
+            } else if let url = webView?.url, RippleOrigin.matches(url, resolvedServerURL()) {
+                if let args = try? JSONSerialization.data(withJSONObject: [[String](), request ?? ""]),
+                   let json = String(data: args, encoding: .utf8) {
+                    webView?.evaluateJavaScript("window.__onNativePhotosPicked?.(...\(json));", completionHandler: nil)
+                }
+                webView?.evaluateJavaScript("window.__onNativePhotoError?.('当前无法打开相册，请稍后重试');", completionHandler: nil)
+            }
         }
     }
 
@@ -169,6 +193,7 @@ extension WebViewController {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1.0
         format.opaque = true
+        format.preferredRange = .standard
         let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
         let rendered = renderer.image { _ in
             image.draw(in: CGRect(origin: .zero, size: targetSize))
@@ -196,7 +221,8 @@ extension WebViewController: PHPickerViewControllerDelegate {
                     return
                 }
                 let args: [Any] = [encoded, request ?? ""]
-                guard let data = try? JSONSerialization.data(withJSONObject: args),
+                guard let url = webView?.url, RippleOrigin.matches(url, resolvedServerURL()),
+                      let data = try? JSONSerialization.data(withJSONObject: args),
                       let json = String(data: data, encoding: .utf8) else { return }
                 webView?.evaluateJavaScript("window.__onNativePhotosPicked?.(...\(json));")
                 if encoded.count < providers.count {
@@ -226,8 +252,22 @@ extension WebViewController: PHPickerViewControllerDelegate {
                     return "data:image/jpeg;base64," + data.base64EncodedString()
                 }
                 if let result { callback(result); return }
-                provider.loadObject(ofClass: UIImage.self) { object, _ in
-                    callback((object as? UIImage).flatMap { Self.resizeAndEncodeJPEG($0) })
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    let encoded: String? = data.flatMap { raw in
+                        autoreleasepool {
+                            let sourceOpts = [kCGImageSourceShouldCache: false] as CFDictionary
+                            guard let source = CGImageSourceCreateWithData(raw as CFData, sourceOpts) else { return nil }
+                            let options: [CFString: Any] = [
+                                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                kCGImageSourceCreateThumbnailWithTransform: true,
+                                kCGImageSourceThumbnailMaxPixelSize: 1280
+                            ]
+                            guard let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+                                  let jpeg = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.8) else { return nil }
+                            return "data:image/jpeg;base64," + jpeg.base64EncodedString()
+                        }
+                    }
+                    callback(encoded)
                 }
             }
         }

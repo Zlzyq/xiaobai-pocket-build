@@ -136,14 +136,36 @@ final class RippleMarkdownPrefix {
     private var blocks: [RippleBlock] = []
 
     func parse(_ text: String, live: Bool) -> [RippleBlock] {
-        guard live, text.utf8.count >= 512, !text.contains("```"),
-              !text.contains("~~~"), !text.contains("\r"),
+        guard live, text.utf8.count >= 512, !text.contains("\r"),
               let split = text.range(of: "\n\n", options: .backwards) else {
             prefix = ""
             blocks = []
             return RippleBlock.parse(text)
         }
         let finished = text[..<split.upperBound]
+        // Only split outside fenced code blocks (even count of opening/closing fence lines).
+        var inFence: Character?
+        var fenceLen = 0
+        for rawLine in finished.split(separator: "\n", omittingEmptySubsequences: false) {
+            let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            guard let ch = trimmed.first, ch == "`" || ch == "~" else { continue }
+            let run = trimmed.prefix(while: { $0 == ch })
+            guard run.count >= 3 else { continue }
+            if let active = inFence {
+                if ch == active && run.count >= fenceLen && trimmed.dropFirst(run.count).allSatisfy({ $0.isWhitespace }) {
+                    inFence = nil
+                    fenceLen = 0
+                }
+            } else {
+                inFence = ch
+                fenceLen = run.count
+            }
+        }
+        guard inFence == nil else {
+            prefix = ""
+            blocks = []
+            return RippleBlock.parse(text)
+        }
         if !prefix.utf8.elementsEqual(finished.utf8) {
             prefix = String(finished)
             blocks = RippleBlock.parse(prefix)
@@ -220,8 +242,12 @@ private struct MarkdownPart: View, Equatable {
         var string = (try? AttributedString(markdown: value,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
         for run in string.runs where run.inlinePresentationIntent?.contains(.code) == true {
-            string[run.range].font = Font.system(.body, design: .monospaced)
-            string[run.range].foregroundColor = Color.primary.opacity(0.76)
+            if #available(iOS 16.1, *) {
+                string[run.range].font = Font.body.monospaced()
+            } else {
+                string[run.range].font = Font.system(.body, design: .monospaced)
+            }
+            string[run.range].foregroundColor = RippleInk.text
         }
         return Text(string)
     }
@@ -262,7 +288,8 @@ private struct MarkdownPart: View, Equatable {
                 attr[start..<end].foregroundColor = .teal
             } else if let first = token.first, first.isNumber {
                 attr[start..<end].foregroundColor = .orange
-            } else if Self.codeKeywords.contains(String(token)) {
+            } else if let first = token.first, first.isLetter || first == "_", token.count <= 16,
+                      Self.codeKeywords.contains(String(token)) {
                 attr[start..<end].foregroundColor = .indigo
             }
         }
@@ -272,9 +299,10 @@ private struct MarkdownPart: View, Equatable {
     // A new chunk must not restart the blink. Tick only the unfinished text
     // and keep the caret's width even during the off half of its cycle.
     @ViewBuilder private func tail(_ text: Text, enabled: Bool = true) -> some View {
-        if partial && enabled && reduceMotion {
+        let hideCaret = UIAccessibility.isVoiceOverRunning
+        if partial && enabled && !hideCaret && reduceMotion {
             text + Text(verbatim: "▏").foregroundColor(.secondary)
-        } else if partial && enabled {
+        } else if partial && enabled && !hideCaret {
             TimelineView(.periodic(from: .now, by: 0.55)) { tick in
                 let visible = Int(tick.date.timeIntervalSinceReferenceDate / 0.55).isMultiple(of: 2)
                 // Keep both branches as Color and the inline caret as Text on iOS 16.
@@ -312,7 +340,7 @@ private struct MarkdownPart: View, Equatable {
                 }.font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 14)
                 Divider()
                 ScrollView(.horizontal) {
-                    tail(highlightCode(code, language: language)).font(.system(.callout, design: .monospaced))
+                    highlightCode(code, language: language).font(.system(.callout, design: .monospaced))
                         .lineSpacing(5).fixedSize().padding(14)
                         .textSelection(.enabled)
                 }
@@ -327,7 +355,7 @@ private struct MarkdownPart: View, Equatable {
                     ForEach(rows.indices, id: \.self) { r in
                         GridRow {
                             ForEach(rows[r].indices, id: \.self) { c in
-                                tail(rich(rows[r][c]), enabled: r == rows.count - 1 && c == rows[r].count - 1).font(r == 0 ? .subheadline.bold() : .subheadline)
+                                Text(verbatim: rows[r][c]).font(r == 0 ? .subheadline.bold() : .subheadline)
                                     .padding(11).frame(maxWidth: 212, alignment: .leading)
                             }
                         }.background(.primary.opacity(r == 0 ? 0.10 : 0.035))

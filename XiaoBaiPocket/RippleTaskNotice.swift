@@ -24,7 +24,9 @@ struct RippleTaskNotice: Codable {
 
     private static func serverKey(_ url: URL) -> String {
         let scheme = url.scheme?.lowercased() ?? ""
-        return "\(scheme)://\(url.host?.lowercased() ?? ""):\(url.port ?? (scheme == "https" ? 443 : 80))"
+        let host = url.host?.lowercased() ?? ""
+        guard !scheme.isEmpty, !host.isEmpty else { return "" }
+        return "\(scheme)://\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
     }
 
     func content() -> UNMutableNotificationContent {
