@@ -125,6 +125,56 @@ struct RippleChat: View {
     @State private var sheet = ""
     @State private var dockHeight: CGFloat = 0
     @State private var sharePayload: RippleShareText?
+    @State private var handsFreeVoice = false
+    @State private var handsFreeGuard: Task<Void, Never>?
+    @State private var camera = false
+    @State private var importer = false
+    @State private var readingImport = false
+    @State private var importError = ""
+    @State private var cameraDenied = false
+    @State private var importOwner = 0
+    @State private var attachmentPreview: RippleOption?
+    @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
+
+    private func dismissInput() {
+        scene.input.field.closeTray()
+        scene.input.field.endEditing(true)
+    }
+
+    private func pickAttachment(_ choice: String) {
+        dismissInput()
+        guard !importer, !readingImport, !camera else { return }
+        importOwner = scene.generation
+        switch choice {
+        case "file":
+            guard !scene.local else { importError = "连接后可添加文件"; return }
+            let targetOwner = scene.generation
+            // Wait one runloop beat for UIInputView tray dismissal so UIDocumentPicker
+            // presents cleanly from the full-screen root host instead of the bottom dock.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                guard scene.generation == targetOwner, !importer, !readingImport, !camera else { return }
+                importer = true
+            }
+        case "camera":
+            guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return }
+            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            case .authorized:
+                camera = true
+            case .notDetermined:
+                let requestOwner = scene.generation
+                AVCaptureDevice.requestAccess(for: .video) { granted in
+                    DispatchQueue.main.async {
+                        guard scene.generation == requestOwner else { return }
+                        if granted { camera = true } else { cameraDenied = true }
+                    }
+                }
+            default:
+                cameraDenied = true
+            }
+        default:
+            scene.send("tap", choice)
+        }
+    }
 
     private func showDrawer(_ flag: Bool) {
         if flag { scene.input.field.closeTray(); scene.send("drawer") }
@@ -163,10 +213,22 @@ struct RippleChat: View {
                 .ignoresSafeArea(.keyboard, edges: .bottom)
                 .overlay(alignment: .bottom) {
                     if meta.recording {
-                        RippleRecording(meta: meta, meter: scene.meter)
-                            .ignoresSafeArea(edges: .bottom)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
+                        RippleRecording(
+                            meta: meta,
+                            meter: scene.meter,
+                            handsFree: handsFreeVoice,
+                            onCancel: {
+                                handsFreeVoice = false
+                                scene.send("voice", "cancel")
+                            },
+                            onFinish: {
+                                handsFreeVoice = false
+                                scene.send("voice", "end")
+                            }
+                        )
+                        .ignoresSafeArea(edges: .bottom)
+                        .transition(.opacity)
+                        .allowsHitTesting(handsFreeVoice)
                     }
                 }
                 .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.88), value: meta.recording)
@@ -185,6 +247,51 @@ struct RippleChat: View {
                     if !value.isEmpty { showDrawer(false) }
                     sheet = value
                 }
+                .onValueChange(of: meta.recording) { active in
+                    if active {
+                        handsFreeGuard?.cancel()
+                        handsFreeGuard = nil
+                    } else if handsFreeVoice {
+                        handsFreeVoice = false
+                    }
+                }
+                .onValueChange(of: handsFreeVoice) { enabled in
+                    handsFreeGuard?.cancel()
+                    handsFreeGuard = nil
+                    guard enabled, scene.meta?.recording != true else { return }
+                    handsFreeGuard = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        if handsFreeVoice && scene.meta?.recording != true {
+                            handsFreeVoice = false
+                        }
+                        handsFreeGuard = nil
+                    }
+                }
+                .onValueChange(of: scene.generation) { _ in
+                    attachmentPreview = nil
+                    importError = ""
+                    handsFreeGuard?.cancel()
+                    handsFreeGuard = nil
+                    if handsFreeVoice {
+                        handsFreeVoice = false
+                        scene.send("voice", "cancel")
+                    }
+                }
+                .onDisappear {
+                    handsFreeGuard?.cancel()
+                    handsFreeGuard = nil
+                }
+                .onValueChange(of: voiceCallEnabled) { enabled in
+                    if !enabled {
+                        voiceStudio = false
+                        pendingStartCall = false
+                        if call.isActive { call.hangup() }
+                    }
+                }
+                .onValueChange(of: camera || importer || readingImport || attachmentPreview != nil) { busy in
+                    if scene.local { scene.send("import", busy ? "open" : "close") }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ripple.openTasks"))) { _ in
                     if !scene.local {
                         settings = false
@@ -200,6 +307,27 @@ struct RippleChat: View {
                 }) {
                     RippleSettings(scene: scene, openTavern: { pendingTavern = true })
                 }
+                .fullScreenCover(item: $attachmentPreview, onDismiss: { scene.closePhoto() }) { item in
+                    RipplePhotoPreview(scene: scene, item: item)
+                }
+                .alert("需要相机权限", isPresented: $cameraDenied) {
+                    Button("取消", role: .cancel) {}
+                    Button("前往设置") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                } message: {
+                    Text("开启相机权限后即可直接拍照识图与比价。")
+                }
+                .modifier(RipplePickerModifier(
+                    scene: scene,
+                    camera: $camera,
+                    importer: $importer,
+                    reading: $readingImport,
+                    importError: $importError,
+                    owner: importOwner
+                ))
                 .sheet(isPresented: $voiceStudio, onDismiss: {
                     if pendingStartCall {
                         pendingStartCall = false
@@ -238,6 +366,10 @@ struct RippleChat: View {
                     )
                 }
                 .onValueChange(of: scenePhase) { phase in
+                    if phase != .active && handsFreeVoice {
+                        handsFreeVoice = false
+                        scene.send("voice", "cancel")
+                    }
                     if phase == .background && call.isActive {
                         call.handleBackground()
                     }
@@ -280,7 +412,7 @@ struct RippleChat: View {
                     }
                 })) {
                     RipplePanel(scene: scene)
-                        .presentationDetents(scene.meta?.picker == "preset" ? [.large] : [.medium, .large])
+                        .presentationDetents(scene.meta?.picker == "preset" ? [.fraction(0.78), .large] : [.medium, .large])
                         .presentationDragIndicator(.visible)
                 }
             }
@@ -294,11 +426,24 @@ struct RippleChat: View {
                 .environment(\.rippleDockInset, dockHeight)
                 .tint(tint)
                 .ignoresSafeArea(.keyboard),
-            dock: RippleDock(scene: scene, input: scene.input, meta: meta, openCall: {
-                call.start(scene: scene, mode: meta.mode, title: meta.title,
-                           sessionID: currentSessionID(meta) ?? "", serverOrigin: meta.serverOrigin ?? "",
-                           accountKey: meta.accountKey ?? "default")
-            })
+            dock: RippleDock(
+                scene: scene,
+                input: scene.input,
+                meta: meta,
+                handsFreeVoice: $handsFreeVoice,
+                reading: readingImport || importer,
+                importError: $importError,
+                onPick: pickAttachment,
+                onPreviewAttachment: { item in
+                    dismissInput()
+                    attachmentPreview = item
+                },
+                onRetryImport: {
+                    let photo = importError == "照片未能添加"
+                    importError = ""
+                    pickAttachment(photo ? "camera" : "file")
+                }
+            )
                 .tint(tint).ignoresSafeArea(.keyboard).accessibilityIdentifier("ripple.dock"),
             onDockHeight: { height in
                 if abs(height - dockHeight) > 0.5 { dockHeight = height }
@@ -409,39 +554,50 @@ struct RippleChat: View {
                             .allowsHitTesting(false)
                     }
                     let canLiveCall = RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local)
-                    Button {
-                        RippleHaptic.light()
-                        if canLiveCall {
-                            call.start(
-                                scene: scene,
-                                mode: meta.mode,
-                                title: meta.title,
-                                sessionID: sessionID ?? "",
-                                serverOrigin: meta.serverOrigin ?? "",
-                                accountKey: meta.accountKey ?? "default"
-                            )
-                        } else {
-                            voiceStudio = true
+                    if voiceCallEnabled {
+                        Button {
+                            dismissInput()
+                            RippleHaptic.light()
+                            if canLiveCall {
+                                call.start(
+                                    scene: scene,
+                                    mode: meta.mode,
+                                    title: meta.title,
+                                    sessionID: sessionID ?? "",
+                                    serverOrigin: meta.serverOrigin ?? "",
+                                    accountKey: meta.accountKey ?? "default"
+                                )
+                            } else {
+                                voiceStudio = true
+                            }
+                        } label: {
+                            Image(systemName: call.isActive ? "phone.fill" : (canLiveCall ? "phone" : "phone.badge.waveform"))
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(call.isActive ? RippleInk.done : (canLiveCall ? Color.primary : RippleInk.subdued))
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
-                    } label: {
-                        Image(systemName: call.isActive ? "phone.fill" : (canLiveCall ? "phone" : "phone.badge.waveform"))
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(call.isActive ? RippleInk.done : (canLiveCall ? Color.primary : RippleInk.subdued))
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
+                        .accessibilityLabel(call.isActive ? "返回通话" : (canLiveCall ? "语音通话" : "声线试听（当前模式暂不支持通话）"))
+                        .accessibilityIdentifier("ripple.call")
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.14))
+                            .frame(width: 0.5, height: 22)
+                            .allowsHitTesting(false)
                     }
-                    .accessibilityLabel(call.isActive ? "返回通话" : (canLiveCall ? "语音通话" : "声线试听（当前模式暂不支持通话）"))
-                    .accessibilityIdentifier("ripple.call")
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.14))
-                        .frame(width: 0.5, height: 22)
-                        .allowsHitTesting(false)
                     Menu {
-                        Button { scene.send("tap", "new-chat-btn") } label: {
+                        Button {
+                            dismissInput()
+                            scene.send("tap", "new-chat-btn")
+                        } label: {
                             Label("新对话", systemImage: "square.and.pencil")
                         }
-                        Button { voiceStudio = true } label: {
-                            Label("语音通话与声线", systemImage: "waveform")
+                        if voiceCallEnabled {
+                            Button {
+                                dismissInput()
+                                voiceStudio = true
+                            } label: {
+                                Label("语音通话与声线", systemImage: "waveform")
+                            }
                         }
                         if canManage, let id = sessionID {
                             Divider()
@@ -477,6 +633,7 @@ struct RippleChat: View {
                 .rippleGlassCapsule(interactive: true, clear: clearGlass)
             }
         }
+        .background(Color.clear.contentShape(Rectangle()).onTapGesture { dismissInput() })
         .buttonStyle(RipplePress()).padding(.horizontal, 14).padding(.top, 3).padding(.bottom, 8)
     }
 }
@@ -580,6 +737,7 @@ private struct RippleStatusButton: View {
         // Reserve the full width of "99+" even with a second row and bold digits.
         let countSize: CGFloat = max(active, done) > 99 ? 11 : (both ? 12 : 14)
         Button {
+            scene.input.field.closeTray()
             scene.input.field.endEditing(true)
             scene.send("tap", "tasks-btn")
         } label: {
@@ -698,14 +856,17 @@ private struct RippleHome: View {
     var body: some View {
         ZStack {
             Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    scene.input.field.closeTray()
+                    scene.input.field.endEditing(true)
+                }
             if meta.mode != "muse" && meta.modes.count > 1 {
                 RippleMode(scene: scene, mode: meta.mode, modes: meta.modes, clear: meta.photo == true)
                     .frame(width: CGFloat(meta.modes.count) * 62)
             }
         }
         .padding(.bottom, dockInset)
-        .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { scene.input.field.endEditing(true) })
     }
 }
 
@@ -735,29 +896,32 @@ private struct RippleFocusBorder: View {
 
 private struct RippleField: UIViewRepresentable {
     let input: RippleInput
+    let accent: String
     func makeUIView(context: Context) -> RippleComposer {
+        input.field.setAccent(accent)
         DispatchQueue.main.async { input.attach() }
         return input.field
     }
-    func updateUIView(_ uiView: RippleComposer, context: Context) {}
+    func updateUIView(_ uiView: RippleComposer, context: Context) {
+        uiView.setAccent(accent)
+    }
 }
 
 private struct RippleDock: View {
     @ObservedObject var scene: RippleScene
     @ObservedObject var input: RippleInput
     let meta: RippleMeta
-    let openCall: () -> Void
+    @Binding var handsFreeVoice: Bool
+    let reading: Bool
+    @Binding var importError: String
+    let onPick: (String) -> Void
+    let onPreviewAttachment: (RippleOption) -> Void
+    let onRetryImport: () -> Void
     @State private var tray = false
-    @State private var camera = false
-    @State private var importer = false
-    @State private var reading = false
-    @State private var importError = ""
-    @State private var cameraDenied = false
-    @State private var owner = 0
-    @State private var preview: RippleOption?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var touching = false
     @State private var cancel = false
+    @State private var pressStartedAt: Date?
     @GestureState private var micPressed = false
     @Environment(\.scenePhase) private var phase
 
@@ -767,12 +931,7 @@ private struct RippleDock: View {
                 HStack {
                     Text(importError).font(.footnote).foregroundStyle(RippleInk.warning)
                     Spacer()
-                    Button("重试") {
-                        let photo = importError == "照片未能添加"
-                        importError = ""
-                        owner = scene.generation
-                        if photo { camera = true } else { importer = true }
-                    }.disabled(reading).frame(minHeight: 44)
+                    Button("重试", action: onRetryImport).disabled(reading).frame(minHeight: 44)
                     Button { importError = "" } label: { RippleIcon(.close, 16).target }.accessibilityLabel("关闭提示")
                 }.padding(.horizontal, 16)
             }
@@ -792,61 +951,39 @@ private struct RippleDock: View {
                 }.transition(.opacity)
             }
             if home && meta.mode == "life" { shortcuts.transition(.opacity) }
-            // Keep the UIKit field mounted across the first send. Only the
-            // tools around it change when a conversation starts.
-            HStack(alignment: .bottom, spacing: 0) {
-                if home && meta.mode == "life" {
-                    cameraButton
-                } else if home && meta.desktop {
-                    // Match the model button footprint after the first send so
-                    // the editor and caret stay put even for long preset names.
-                    Menu {
-                        RippleModeMenu(scene: scene, meta: meta, showModes: false)
-                    } label: {
-                        RippleIcon(.sliders, 21)
-                            .foregroundStyle(RippleInk.subdued)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.accessibilityLabel("预设、模型与思考").accessibilityIdentifier("ripple.options")
-                } else if !home && meta.mode != "muse" {
-                    Button { scene.send("tap", "empty-dsh-thinking-chip") } label: {
-                        RippleIcon(.sliders, 21)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.accessibilityLabel("模型与思考，" + (meta.model ?? "模型") + " " + (meta.level ?? ""))
-                        .accessibilityIdentifier("ripple.model")
-                }
-                RippleField(input: input).frame(height: input.height)
-                    .overlay(alignment: .bottomTrailing) {
-                        // The UIKit editor already reserves the trailing 44 pt
-                        // for Send/Stop. Reuse it for the mic button in both modes
-                        // so typing never shifts the text view width.
-                        if !input.hasText && !meta.streaming && scene.attachments.isEmpty { microphone }
-                    }
-                if meta.mode == "muse" {
-                    Button { scene.send("tap", "action-photo") } label: {
-                        RippleIcon(.photo).target
-                    }.accessibilityLabel("添加图片")
-                } else {
-                    // Preserve the field width while typing so the first character cannot reflow the draft.
-                    if RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local) {
-                        Button(action: openCall) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(Color.primary)
-                                .frame(width: 38, height: 38).background(Color.secondary.opacity(0.16), in: Circle())
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
+            // Follow Apple Messages HIG: floating circular "+" on the leading edge,
+            // rounded text capsule with trailing mic / theme-matched send button.
+            RippleGlassGroup(spacing: 8) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    if meta.mode == "muse" {
+                        Button { scene.send("tap", "action-photo") } label: {
+                            RippleIcon(.photo, 21).target
+                                .rippleGlassCircle(interactive: true, clear: meta.photo == true)
                         }
-                        .disabled(meta.recording || meta.streaming || !scene.attachments.isEmpty)
-                        .accessibilityLabel(meta.desktop ? "与电脑 DSH 通话" : "开始语音通话")
-                        .accessibilityIdentifier("ripple.dockCall")
+                        .accessibilityLabel("添加图片")
+                        .padding(.bottom, 6)
+                    } else {
+                        additions
+                            .padding(.bottom, 6)
                     }
-                    additions
+                    HStack(alignment: .bottom, spacing: 0) {
+                        RippleField(input: input, accent: meta.accent).frame(height: input.height)
+                            .overlay(alignment: .bottomTrailing) {
+                                // The UIKit editor already reserves the trailing 44 pt
+                                // for Send/Stop. Reuse it for tap/hold voice input so
+                                // typing never shifts the text view width.
+                                if !input.hasText && !meta.streaming && scene.attachments.isEmpty { microphone }
+                            }
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.leading, 10)
+                    .padding(.trailing, 6)
+                    .rippleSurface(27)
+                    .overlay {
+                        RippleFocusBorder(focus: input.focus)
+                            .allowsHitTesting(false)
+                    }
                 }
-            }
-            .padding(6)
-            .rippleSurface(27)
-            .overlay {
-                RippleFocusBorder(focus: input.focus)
-                    .allowsHitTesting(false)
             }
             .padding(.horizontal, 12)
             .disabled(scene.local && !meta.wait.isEmpty)
@@ -855,37 +992,22 @@ private struct RippleDock: View {
         .buttonStyle(RipplePress())
         .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
         .frame(maxWidth: 760).padding(.top, 3).padding(.bottom, 8)
-        .onValueChange(of: camera || importer || reading || preview != nil) { busy in
-            if scene.local { scene.send("import", busy ? "open" : "close") }
-        }
-        .fullScreenCover(item: $preview, onDismiss: { scene.closePhoto() }) { item in
-            RipplePhotoPreview(scene: scene, item: item)
-        }
         .onValueChange(of: phase) { status in
             if status != .active { finish(true); input.field.endHold(cancel: true) }
             if status == .active && tray { scene.send("tray", "open") }
         }
         .onValueChange(of: micPressed) { pressed in
-            if !pressed && touching { finish(true) }
-        }
-        .onValueChange(of: scene.generation) { _ in preview = nil; importError = ""; scene.input.field.closeTray() }
-        .onValueChange(of: meta.panel) { if !$0.isEmpty { scene.input.field.closeTray() } }
-        .onValueChange(of: meta.recording) { if $0 { scene.input.field.closeTray() } }
-        .alert("需要相机权限", isPresented: $cameraDenied) {
-            Button("取消", role: .cancel) {}
-            Button("前往设置") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
+            if !pressed && touching {
+                // Defer one beat so a normal onEnded transition to hands-free tap mode completes first.
+                DispatchQueue.main.async {
+                    if touching && !handsFreeVoice { finish(true) }
                 }
             }
-        } message: {
-            Text("开启相机权限后即可直接拍照识图与比价。")
         }
+        .onValueChange(of: scene.generation) { _ in scene.input.field.closeTray() }
+        .onValueChange(of: meta.panel) { if !$0.isEmpty { scene.input.field.closeTray() } }
+        .onValueChange(of: meta.recording) { if $0 { scene.input.field.closeTray() } }
         .onDisappear { input.field.closeTray(); finish(true); input.field.endHold(cancel: true) }
-        // The UIKit field remains in the hierarchy while menus and pickers
-        // are presented, preserving the current draft and insertion point.
-        .modifier(PickerModifier(scene: scene, camera: $camera, importer: $importer,
-                                 reading: $reading, importError: $importError, owner: owner))
     }
 
     private var home: Bool {
@@ -896,8 +1018,7 @@ private struct RippleDock: View {
         if item.source == "image" {
             ZStack(alignment: .topTrailing) {
                 Button {
-                    input.field.endEditing(true)
-                    preview = item
+                    onPreviewAttachment(item)
                 } label: {
                     Group {
                         if let image = scene.attachmentImages[item.id] {
@@ -923,48 +1044,11 @@ private struct RippleDock: View {
         }
     }
 
-    private var cameraButton: some View {
-        Button {
-            pick(UIImagePickerController.isSourceTypeAvailable(.camera) ? "camera" : "action-photo")
-        } label: {
-            RippleIcon(.camera, 24)
-                .frame(width: 44, height: 44).contentShape(Rectangle())
-        }.accessibilityLabel("拍照")
-    }
-
-    private func pick(_ choice: String) {
-        input.field.closeTray()
-        guard !importer, !reading, !camera else { return }
-        owner = scene.generation
-        switch choice {
-        case "file":
-            guard !scene.local else { importError = "连接后可添加文件"; return }
-            importer = true
-        case "camera":
-            guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return }
-            switch AVCaptureDevice.authorizationStatus(for: .video) {
-            case .authorized:
-                camera = true
-            case .notDetermined:
-                let requestOwner = scene.generation
-                AVCaptureDevice.requestAccess(for: .video) { granted in
-                    DispatchQueue.main.async {
-                        guard scene.generation == requestOwner else { return }
-                        if granted { camera = true } else { cameraDenied = true }
-                    }
-                }
-            default:
-                cameraDenied = true
-            }
-        default: scene.send("tap", choice)
-        }
-    }
-
     private func toggleTray() {
         let field = input.field
         if tray { field.closeTray(); return }
         let content = UIHostingConfiguration {
-            RippleTray(scene: scene, pick: pick)
+            RippleTray(scene: scene, pick: onPick)
                 .accessibilityAction(.escape) { field.closeTray() }
         }.margins(.all, 0).makeContentView()
         // Only request recent photos while this responder owns the input area.
@@ -980,14 +1064,17 @@ private struct RippleDock: View {
     private var additions: some View {
         Button(action: toggleTray) {
             Group {
-                if reading || importer { RippleSkeleton.small }
+                if reading { RippleSkeleton.small }
                 else {
-                    RippleIcon(.plus, 26)
+                    RippleIcon(.add, 22)
                         .rotationEffect(.degrees(tray ? 45 : 0))
-                        .animation(reduceMotion ? nil : .default, value: tray)
+                        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82), value: tray)
                 }
-            }.frame(width: 44, height: 44).contentShape(Rectangle())
-        }.disabled(reading || importer)
+            }
+            .frame(width: 44, height: 44)
+            .rippleGlassCircle(interactive: true, clear: meta.photo == true)
+            .contentShape(Circle())
+        }.disabled(reading)
             .accessibilityIdentifier("ripple.add")
             .accessibilityLabel(reading ? "正在添加附件" : (tray ? "收起附件" : "添加附件和工具"))
     }
@@ -1044,133 +1131,40 @@ private struct RippleDock: View {
         .accessibilityIdentifier("ripple.model")
     }
 
-    private struct PickerModifier: ViewModifier {
-        let scene: RippleScene
-        @Binding var camera: Bool
-        @Binding var importer: Bool
-        @Binding var reading: Bool
-        @Binding var importError: String
-        let owner: Int
-        func body(content: Content) -> some View {
-            content
-            .fullScreenCover(isPresented: $camera) {
-                RippleCamera { photo in
-                    camera = false
-                    guard let photo else { return }
-                    reading = true
-                    Task {
-                        let bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
-                            autoreleasepool {
-                                let longest = max(photo.size.width, photo.size.height)
-                                guard longest > 0, photo.size.width > 0, photo.size.height > 0 else { return nil }
-                                let scale = min(1, 1800 / longest)
-                                let size = CGSize(width: max(1, (photo.size.width * scale).rounded()),
-                                                  height: max(1, (photo.size.height * scale).rounded()))
-                                if photo.imageOrientation == .up, let cg = photo.cgImage,
-                                   let ctx = CGContext(
-                                       data: nil,
-                                       width: Int(size.width),
-                                       height: Int(size.height),
-                                       bitsPerComponent: 8,
-                                       bytesPerRow: 0,
-                                       space: CGColorSpaceCreateDeviceRGB(),
-                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
-                                   ) {
-                                    ctx.interpolationQuality = .medium
-                                    ctx.draw(cg, in: CGRect(origin: .zero, size: size))
-                                    if let scaled = ctx.makeImage() {
-                                        return UIImage(cgImage: scaled).jpegData(compressionQuality: 0.88)
-                                    }
-                                }
-                                let format = UIGraphicsImageRendererFormat()
-                                format.scale = 1
-                                format.opaque = true
-                                format.preferredRange = .standard
-                                return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.88) { _ in
-                                    photo.draw(in: CGRect(origin: .zero, size: size))
-                                }
-                            }
-                        }.value
-                        if let bytes {
-                            if !(await scene.asset("camera", data: bytes, owner: owner)), scene.generation == owner { importError = "照片未能添加" }
-                        } else if scene.generation == owner {
-                            importError = "照片未能添加"
-                        }
-                        reading = false
-                    }
-                }.ignoresSafeArea()
-            }
-            .fileImporter(isPresented: $importer, allowedContentTypes: scene.meta?.desktop == true ? [.data] : [.image, .plainText, .commaSeparatedText, .json], allowsMultipleSelection: true) { result in
-                guard case .success(let urls) = result else {
-                    if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
-                        importError = "无法打开文件，请确认已下载到本机再试"
-                    }
-                    return
-                }
-                guard !urls.isEmpty, scene.generation == owner else { return }
-                reading = true
-                Task {
-                    defer { reading = false }
-                    if urls.count > 4 { importError = "一次最多添加 4 份文件" }
-                    for url in urls.prefix(4) {
-                        let bytes = await Task.detached { () -> Data? in
-                            let maxBytes = 15 * 1024 * 1024
-                            let scoped = url.startAccessingSecurityScopedResource()
-                            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                            var coordError: NSError?
-                            var loaded: Data?
-                            let coordinator = NSFileCoordinator()
-                            coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
-                                guard let vals = try? readURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                                      vals.isRegularFile == true else { return }
-                                if let size = vals.fileSize, size > maxBytes { return }
-                                // Read strictly bounded bytes so inaccurate fileSize or iCloud placeholders cannot OOM.
-                                guard let handle = try? FileHandle(forReadingFrom: readURL) else { return }
-                                defer { try? handle.close() }
-                                if let chunk = try? handle.read(upToCount: maxBytes + 1), chunk.count <= maxBytes {
-                                    loaded = chunk
-                                }
-                            }
-                            return coordError == nil ? loaded : nil
-                        }.value
-                        guard scene.generation == owner else { return }
-                        let kind = UTType(filenameExtension: url.pathExtension)
-                        let isImage = kind?.conforms(to: .image) == true
-                        let key = (isImage ? "image:" : "file:") + url.lastPathComponent
-                        guard let bytes, await scene.asset(key, data: bytes, owner: owner) else {
-                            importError = scene.meta?.desktop == true ? "未能添加文件，请确认文件可读且不超过 15 MB" : "支持图片和 100 KB 内的纯文本。PDF 和 Office 文档请在电脑模式发送。"
-                            break
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     private func finish(_ abort: Bool) {
         guard touching else { return }
         touching = false
         cancel = false
+        pressStartedAt = nil
         scene.send("voice", abort ? "cancel" : "end")
     }
 
     private var microphone: some View {
-        RippleIcon(.voice, 26).target
-            .background(cancel ? Color.red.opacity(0.18) : .clear, in: Circle())
-            .accessibilityLabel("按住说话，上滑取消")
+        let activeColor = cancel ? Color.red : (meta.isChromaticAccent ? meta.tint : RippleInk.accent)
+        return RippleIcon(meta.recording ? .micFilled : .mic, 22).target
+            .foregroundStyle(meta.recording ? activeColor : RippleInk.subdued)
+            .background(meta.recording ? activeColor.opacity(0.16) : .clear, in: Circle())
+            .accessibilityIdentifier("ripple.mic")
+            .accessibilityLabel(handsFreeVoice ? "结束自主语音输入" : "轻点自主语音，或按住说话")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(named: meta.recording ? "结束并转写" : "开始说话") {
                 if meta.recording {
+                    handsFreeVoice = false
                     scene.send("voice", "end")
                 } else {
+                    handsFreeVoice = true
                     scene.send("voice", "start")
                 }
             }
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .updating($micPressed) { _, state, _ in state = true }
                 .onChanged { gesture in
+                    if handsFreeVoice && meta.recording { return }
                     if !touching {
                         touching = true
+                        pressStartedAt = Date()
+                        input.field.closeTray()
+                        input.field.endEditing(true)
                         scene.send("voice", "start")
                     }
                     let abort = gesture.translation.height < -56
@@ -1179,7 +1173,128 @@ private struct RippleDock: View {
                         scene.send("voice", "move", abort ? "-80" : "0")
                     }
                 }
-                .onEnded { gesture in finish(gesture.translation.height < -56) })
+                .onEnded { gesture in
+                    if handsFreeVoice && meta.recording {
+                        handsFreeVoice = false
+                        scene.send("voice", "end")
+                        return
+                    }
+                    let elapsed = pressStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+                    let moved = hypot(gesture.translation.width, gesture.translation.height)
+                    pressStartedAt = nil
+                    if elapsed < 0.28 && moved < 14 && !cancel {
+                        // Quick tap switches seamlessly into hands-free autonomous voice input.
+                        touching = false
+                        cancel = false
+                        handsFreeVoice = true
+                        RippleHaptic.light()
+                    } else {
+                        finish(gesture.translation.height < -56)
+                    }
+                })
+    }
+}
+
+private struct RipplePickerModifier: ViewModifier {
+    let scene: RippleScene
+    @Binding var camera: Bool
+    @Binding var importer: Bool
+    @Binding var reading: Bool
+    @Binding var importError: String
+    let owner: Int
+    func body(content: Content) -> some View {
+        content
+        .fullScreenCover(isPresented: $camera) {
+            RippleCamera { photo in
+                camera = false
+                guard let photo else { return }
+                reading = true
+                Task {
+                    let bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
+                        autoreleasepool {
+                            let longest = max(photo.size.width, photo.size.height)
+                            guard longest > 0, photo.size.width > 0, photo.size.height > 0 else { return nil }
+                            let scale = min(1, 1800 / longest)
+                            let size = CGSize(width: max(1, (photo.size.width * scale).rounded()),
+                                              height: max(1, (photo.size.height * scale).rounded()))
+                            if photo.imageOrientation == .up, let cg = photo.cgImage,
+                               let ctx = CGContext(
+                                   data: nil,
+                                   width: Int(size.width),
+                                   height: Int(size.height),
+                                   bitsPerComponent: 8,
+                                   bytesPerRow: 0,
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+                               ) {
+                                ctx.interpolationQuality = .medium
+                                ctx.draw(cg, in: CGRect(origin: .zero, size: size))
+                                if let scaled = ctx.makeImage() {
+                                    return UIImage(cgImage: scaled).jpegData(compressionQuality: 0.88)
+                                }
+                            }
+                            let format = UIGraphicsImageRendererFormat()
+                            format.scale = 1
+                            format.opaque = true
+                            format.preferredRange = .standard
+                            return UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.88) { _ in
+                                photo.draw(in: CGRect(origin: .zero, size: size))
+                            }
+                        }
+                    }.value
+                    if let bytes {
+                        if !(await scene.asset("camera", data: bytes, owner: owner)), scene.generation == owner { importError = "照片未能添加" }
+                    } else if scene.generation == owner {
+                        importError = "照片未能添加"
+                    }
+                    reading = false
+                }
+            }.ignoresSafeArea()
+        }
+        .fileImporter(isPresented: $importer, allowedContentTypes: scene.meta?.desktop == true ? [.data] : [.image, .plainText, .commaSeparatedText, .json], allowsMultipleSelection: true) { result in
+            guard case .success(let urls) = result else {
+                if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
+                    importError = "无法打开文件，请确认已下载到本机再试"
+                }
+                return
+            }
+            guard !urls.isEmpty, scene.generation == owner else { return }
+            reading = true
+            Task {
+                defer { reading = false }
+                if urls.count > 4 { importError = "一次最多添加 4 份文件" }
+                for url in urls.prefix(4) {
+                    let bytes = await Task.detached { () -> Data? in
+                        let maxBytes = 15 * 1024 * 1024
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        var coordError: NSError?
+                        var loaded: Data?
+                        let coordinator = NSFileCoordinator()
+                        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
+                            guard let vals = try? readURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                                  vals.isRegularFile == true else { return }
+                            if let size = vals.fileSize, size > maxBytes { return }
+                            // Read strictly bounded bytes so inaccurate fileSize or iCloud placeholders cannot OOM.
+                            guard let handle = try? FileHandle(forReadingFrom: readURL) else { return }
+                            defer { try? handle.close() }
+                            if let chunk = try? handle.read(upToCount: maxBytes + 1), chunk.count <= maxBytes {
+                                loaded = chunk
+                            }
+                        }
+                        return coordError == nil ? loaded : nil
+                    }.value
+                    guard scene.generation == owner else { return }
+                    let kind = UTType(filenameExtension: url.pathExtension)
+                    let isImage = kind?.conforms(to: .image) == true
+                    let key = (isImage ? "image:" : "file:") + url.lastPathComponent
+                    guard let bytes, await scene.asset(key, data: bytes, owner: owner) else {
+                        importError = scene.meta?.desktop == true ? "未能添加文件，请确认文件可读且不超过 15 MB" : "支持图片和 100 KB 内的纯文本。PDF 和 Office 文档请在电脑模式发送。"
+                        break
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1211,7 +1326,12 @@ struct RipplePhotoPreview: View {
         let currentZoom = min(4, max(1, zoom * livePinch))
         GeometryReader { geo in
             ZStack(alignment: .top) {
-                Color.black.opacity(max(0.25, 1 - Double(abs(dismissDrag) / 360))).ignoresSafeArea()
+                Color.black.opacity(max(0.25, 1 - Double(abs(dismissDrag) / 360)))
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if zoom <= 1.01 { dismiss() }
+                    }
                 if let image = activeImage {
                     Image(uiImage: image).resizable().scaledToFit()
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1316,43 +1436,89 @@ struct RipplePhotoPreview: View {
 private struct RippleRecording: View {
     let meta: RippleMeta
     @ObservedObject var meter: RippleMeter
+    var handsFree = false
+    var onCancel: (() -> Void)? = nil
+    var onFinish: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var caption: String {
         if meta.cancel { return "松手取消" }
         if meta.finishing == true { return "正在转写…" }
+        if handsFree {
+            if meta.voiceReady == false { return "正在连接麦克风…" }
+            return meta.voiceSend == true ? "正在聆听，点完成发送" : "正在聆听，点完成填入草稿"
+        }
         if meta.voiceReady == false { return "请保持按住" }
         return meta.voiceSend == true ? "松手发送，上滑取消" : "松手转为草稿，上滑取消"
     }
 
     var body: some View {
         GeometryReader { geo in
-            let h = min(404, max(230, geo.size.height * 0.44))
+            let h = min(404, max(handsFree ? 268 : 230, geo.size.height * 0.44))
             let blue = RippleInk.voiceBlue
             let red = RippleInk.voiceRed
             let tone = meta.cancel ? red : blue
             ZStack(alignment: .bottom) {
-                LinearGradient(stops: [.init(color: .clear, location: 0),
-                                      .init(color: tone.opacity(0.36), location: 0.32),
-                                      .init(color: tone, location: 0.78)],
-                               startPoint: .top, endPoint: .bottom)
-                RadialGradient(colors: [tone, tone.opacity(0.8), .clear],
-                               center: UnitPoint(x: 0.5, y: 0.78), startRadius: 0, endRadius: h * 0.7)
-                VStack(spacing: 9) {
-                    if !meta.cancel && !meter.transcript.isEmpty {
-                        Text(verbatim: String(meter.transcript.suffix(78)))
-                            .font(.title3.weight(.medium)).multilineTextAlignment(.center)
-                            .lineLimit(h < 300 ? 2 : 3).truncationMode(.head)
-                            .padding(.horizontal, 24).privacySensitive()
-                    }
-                    wave.frame(width: min(360, geo.size.width * 0.72), height: 48)
-                    Text(caption).font(.subheadline.weight(.medium))
-                }.foregroundStyle(.white).shadow(color: .black.opacity(0.22), radius: 5)
-                    .padding(.bottom, h * 0.18)
+                if handsFree {
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture { onCancel?() }
+                        .accessibilityLabel("轻点空白取消语音输入")
+                }
+                ZStack(alignment: .bottom) {
+                    LinearGradient(stops: [.init(color: .clear, location: 0),
+                                          .init(color: tone.opacity(0.36), location: 0.32),
+                                          .init(color: tone, location: 0.78)],
+                                   startPoint: .top, endPoint: .bottom)
+                    RadialGradient(colors: [tone, tone.opacity(0.8), .clear],
+                                   center: UnitPoint(x: 0.5, y: 0.78), startRadius: 0, endRadius: h * 0.7)
+                    VStack(spacing: 12) {
+                        if !meta.cancel && !meter.transcript.isEmpty {
+                            Text(verbatim: String(meter.transcript.suffix(78)))
+                                .font(.title3.weight(.medium)).multilineTextAlignment(.center)
+                                .lineLimit(h < 300 ? 2 : 3).truncationMode(.head)
+                                .padding(.horizontal, 24).privacySensitive()
+                        }
+                        wave.frame(width: min(360, geo.size.width * 0.72), height: 48)
+                        Text(caption).font(.subheadline.weight(.medium))
+                        if handsFree {
+                            HStack(spacing: 48) {
+                                Button {
+                                    RippleHaptic.soft()
+                                    onCancel?()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 18, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 52, height: 52)
+                                        .background(.white.opacity(0.18), in: Circle())
+                                }
+                                .accessibilityLabel("取消录音")
+                                Button {
+                                    RippleHaptic.light()
+                                    onFinish?()
+                                } label: {
+                                    Image(systemName: meta.voiceSend == true ? "arrow.up" : "checkmark")
+                                        .font(.system(size: 19, weight: .bold))
+                                        .foregroundStyle(tone)
+                                        .frame(width: 52, height: 52)
+                                        .background(Color.white, in: Circle())
+                                }
+                                .disabled(meta.finishing == true)
+                                .opacity(meta.finishing == true ? 0.5 : 1)
+                                .accessibilityLabel(meta.voiceSend == true ? "发送语音" : "完成并填入草稿")
+                            }
+                            .buttonStyle(RipplePress())
+                            .padding(.top, 4)
+                        }
+                    }.foregroundStyle(.white).shadow(color: .black.opacity(0.22), radius: 5)
+                        .padding(.bottom, handsFree ? max(36, geo.safeAreaInsets.bottom + 20) : h * 0.18)
+                }
+                .frame(height: h)
+                .contentShape(Rectangle())
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: meta.cancel)
             }
-            .frame(height: h)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: meta.cancel)
-            .frame(maxHeight: .infinity, alignment: .bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
     }
 

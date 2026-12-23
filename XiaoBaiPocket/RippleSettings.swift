@@ -12,11 +12,12 @@ struct RippleSettings: View {
     @State private var notificationsDenied = false
     @Environment(\.scenePhase) private var phase
     @AppStorage("ripple.voice.release") private var releaseSends = true
+    @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
     @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
     @AppStorage("ripple.progress.expand") private var expandProgress = true
     @Environment(\.colorScheme) private var scheme
-    @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 32
-    @ScaledMetric(relativeTo: .body) private var badgeGlyph: CGFloat = 17
+    @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 30
+    @ScaledMetric(relativeTo: .body) private var badgeGlyph: CGFloat = 16
     private var version: String {
         let info = Bundle.main.infoDictionary
         return (info?["CFBundleShortVersionString"] as? String ?? "") + " (" +
@@ -38,40 +39,63 @@ struct RippleSettings: View {
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            List {
                 if let meta = scene.meta {
-                    VStack(spacing: 22) {
-                        if scene.local {
+                    if scene.local {
+                        Section {
                             Label(meta.subtitle.isEmpty ? "已连接，返回聊天后可修改服务" : "连接后可修改服务",
-                                  systemImage: "iphone").font(.footnote).foregroundStyle(.secondary)
+                                  systemImage: "iphone")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                             Button("更改连接地址") { dismiss(); scene.send("address") }
-                                .foregroundStyle(RippleInk.accent).frame(minHeight: 44)
                         }
-                        if meta.enabledModes != nil || (!scene.local && meta.mode == "life") {
-                            connectionGroup(meta)
+                    }
+                    if meta.enabledModes != nil || (!scene.local && meta.mode == "life") {
+                        connectionSection(meta)
+                    }
+                    if !scene.local && meta.mode != "muse" {
+                        Section(meta.desktop ? "当前对话" : "生活助手") {
+                            conversations(meta)
                         }
-                        if !scene.local && meta.mode != "muse" {
-                            group(meta.desktop ? "当前对话" : "生活助手") { conversations(meta) }
+                    }
+                    Section("外观与个性") {
+                        appearance
+                    }
+                    .disabled(scene.local)
+                    Section {
+                        replies(meta)
+                    } header: {
+                        Text("输入与交互")
+                    } footer: {
+                        Text("关闭语音通话将隐藏右上角通话入口，保留自主语音输入；随时可重新开启。")
+                    }
+                    if meta.modes.contains("life") || meta.modes.contains("dsh") {
+                        notificationsSection
+                            .disabled(scene.local)
+                    }
+                    if !scene.local {
+                        Section("隐私与数据") {
+                            privacy(meta)
                         }
-                        group("外观与个性") { appearance }.disabled(scene.local)
-                        group("输入与交互") { replies(meta) }
-                        if meta.modes.contains("life") || meta.modes.contains("dsh") {
-                            group("通知") { notifications }.disabled(scene.local)
-                        }
-                        if !scene.local {
-                            group("隐私与数据") { privacy(meta) }
-                            if meta.desktop {
-                                group("探索") { tavernEntry }
+                        if meta.desktop {
+                            Section("探索") {
+                                tavernEntry
                             }
                         }
-                        group("诊断与关于") { diagnosticsAndAbout }
-                        Text("Ripple " + version).font(.footnote).foregroundStyle(.secondary)
-                            .padding(.vertical, 8)
-                    }.padding(.horizontal, 16).padding(.vertical, 10)
+                    }
+                    Section {
+                        diagnosticsAndAbout
+                    } header: {
+                        Text("诊断与关于")
+                    } footer: {
+                        Text("Ripple " + version)
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 12)
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
             .rippleScrollEdge()
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
             .overlay(alignment: .top) {
                 if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
             }
@@ -81,6 +105,7 @@ struct RippleSettings: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button { dismiss() } label: {
                         Image(systemName: "xmark")
+                            .foregroundStyle(Color(uiColor: .label))
                     }
                     .accessibilityLabel("关闭设置")
                 }
@@ -94,6 +119,7 @@ struct RippleSettings: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis")
+                            .foregroundStyle(Color(uiColor: .label))
                     }
                     .accessibilityLabel("更多设置")
                 }
@@ -111,22 +137,6 @@ struct RippleSettings: View {
         }
     }
 
-    private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                .padding(.leading, 12).accessibilityAddTraits(.isHeader)
-            content()
-        }
-    }
-
-    private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        VStack(spacing: 0) { content() }
-            .background(Color(uiColor: .secondarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 19, style: .continuous))
-    }
-
-    private var separator: some View { Divider().padding(.leading, 16 + badgeSize + 15) }
-
     private func iconColor(_ symbol: String) -> Color {
         switch symbol {
         case "circle.lefthalf.filled", "info.circle.fill", "speedometer": return .gray
@@ -134,52 +144,72 @@ struct RippleSettings: View {
         case "iphone", "photo", "location", "books.vertical": return .cyan
         case "hand.raised": return .indigo
         case "chart.line.uptrend.xyaxis", "bell.fill": return .orange
-        case "link", "terminal": return .green
+        case "link", "terminal", "phone": return .green
         default: return .blue
         }
     }
 
-    private func item(_ name: String, _ symbol: String, _ value: String = "", arrow: Bool = true) -> some View {
-        HStack(spacing: 15) {
-            Image(systemName: symbol).font(.system(size: badgeGlyph, weight: .semibold)).foregroundStyle(.white)
+    // Use explicit label colors so first-level Settings rows follow Apple Settings HIG
+    // (neutral primary titles, secondary values) and are never tinted blue.
+    private func rowLabel(_ name: String, _ symbol: String, _ value: String = "", menuChevron: Bool = false, pushChevron: Bool = false) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol)
+                .font(.system(size: badgeGlyph, weight: .semibold))
+                .foregroundStyle(.white)
                 .frame(width: badgeSize, height: badgeSize)
-                .background(iconColor(symbol).gradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.28, style: .continuous))
-            Text(name).font(.body.weight(.medium)).foregroundStyle(.primary).layoutPriority(1)
-            Spacer(minLength: 0)
+                .background(iconColor(symbol).gradient, in: RoundedRectangle(cornerRadius: badgeSize * 0.26, style: .continuous))
+                .accessibilityHidden(true)
+            Text(name)
+                .font(.body)
+                .foregroundStyle(Color(uiColor: .label))
+                .layoutPriority(1)
+            Spacer(minLength: 4)
             if !value.isEmpty {
-                Text(value).lineLimit(1).truncationMode(.middle).font(.subheadline).foregroundStyle(.secondary)
+                Text(value)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .font(.subheadline)
+                    .foregroundStyle(Color(uiColor: .secondaryLabel))
             }
-            if arrow { Image(systemName: "chevron.right").font(.subheadline.weight(.semibold)).foregroundStyle(.tertiary) }
-        }.frame(minHeight: 56).padding(.leading, 16).padding(.trailing, arrow ? 16 : 0)
-            .contentShape(Rectangle())
+            if menuChevron {
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
+                    .accessibilityHidden(true)
+            } else if pushChevron {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Color(uiColor: .tertiaryLabel))
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder private func conversations(_ meta: RippleMeta) -> some View {
-        card {
-            if meta.desktop {
-                NavigationLink {
-                    RipplePreferenceList(scene: scene, presets: true)
-                } label: {
-                    item("默认预设", "person.crop.square", meta.following == true ? "跟随电脑" : meta.future ?? "")
-                }
-                separator
-            }
+        if meta.desktop {
             NavigationLink {
-                RipplePreferenceList(scene: scene, presets: false)
+                RipplePreferenceList(scene: scene, presets: true)
             } label: {
-                item("模型与思考", "slider.horizontal.3", modelLabel(meta))
+                rowLabel("默认预设", "person.crop.square", meta.following == true ? "跟随电脑" : meta.future ?? "")
             }
-            if !meta.desktop {
-                separator
-                Menu {
-                    Picker("热榜", selection: choice("trends")) {
-                        Text("精选 8 榜").tag("curated")
-                        Text("全部 21 榜").tag("all")
-                    }
-                } label: {
-                    item("热榜", "chart.line.uptrend.xyaxis", scene.prefs["trends"] == "all" ? "全部 21 榜" : "精选 8 榜")
+        }
+        NavigationLink {
+            RipplePreferenceList(scene: scene, presets: false)
+        } label: {
+            rowLabel("模型与思考", "slider.horizontal.3", modelLabel(meta))
+        }
+        if !meta.desktop {
+            Menu {
+                Picker("热榜", selection: choice("trends")) {
+                    Text("精选 8 榜").tag("curated")
+                    Text("全部 21 榜").tag("all")
                 }
+            } label: {
+                rowLabel("热榜", "chart.line.uptrend.xyaxis", scene.prefs["trends"] == "all" ? "全部 21 榜" : "精选 8 榜", menuChevron: true)
             }
+            .buttonStyle(.plain)
         }
     }
 
@@ -188,45 +218,45 @@ struct RippleSettings: View {
         return [meta.model, meta.level].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private var appearance: some View {
-        card {
-            NavigationLink {
-                Form {
-                    Section("显示模式") {
-                        Picker("外观", selection: choice("mode")) {
-                            Text("浅色").tag("light")
-                            Text("深色").tag("dark")
-                            Text("跟随系统").tag("auto")
-                        }.pickerStyle(.segmented)
-                    }
-                    Section("主题色") {
-                        ForEach(["deepseek","mist","daiqing","dusk","turquoise","amber"], id: \.self) { key in
-                            Button { scene.send("pick", "accent", key) } label: {
-                                HStack {
-                                    Circle().fill(swatch(key)).frame(width: 17, height: 17)
-                                    Text(accentName(key))
-                                    Spacer()
-                                    if scene.prefs["accent"] == key {
-                                        Image(systemName: "checkmark").foregroundStyle(.tint)
-                                    }
-                                }.contentShape(Rectangle())
-                            }.accessibilityAddTraits(scene.prefs["accent"] == key ? [.isSelected] : [])
+    @ViewBuilder private var appearance: some View {
+        NavigationLink {
+            Form {
+                Section("显示模式") {
+                    Picker("外观", selection: choice("mode")) {
+                        Text("浅色").tag("light")
+                        Text("深色").tag("dark")
+                        Text("跟随系统").tag("auto")
+                    }.pickerStyle(.segmented)
+                }
+                Section("主题色") {
+                    ForEach(["deepseek","mist","daiqing","dusk","turquoise","amber"], id: \.self) { key in
+                        Button { scene.send("pick", "accent", key) } label: {
+                            HStack {
+                                Circle().fill(swatch(key)).frame(width: 17, height: 17)
+                                Text(accentName(key)).foregroundStyle(Color(uiColor: .label))
+                                Spacer()
+                                if scene.prefs["accent"] == key {
+                                    Image(systemName: "checkmark").foregroundStyle(swatch(key))
+                                }
+                            }.contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(scene.prefs["accent"] == key ? [.isSelected] : [])
                     }
-                }.navigationTitle("显示与主题")
-            } label: {
-                item("显示与主题", "circle.lefthalf.filled", appearanceName)
-            }
-            separator
-            NavigationLink {
-                RippleAlbum(scene: scene, rotation: choice("rotation"))
-            } label: { item("壁纸相册", "photo", scene.prefs["wallpaper"] ?? "") }
-            separator
-            NavigationLink {
-                RippleLaunchSettings(scene: scene, style: choice("launch"), skin: choice("skin"))
-            } label: {
-                item("开屏动画", "wand.and.stars", launchStyleName)
-            }
+                }
+            }.navigationTitle("显示与主题")
+        } label: {
+            rowLabel("显示与主题", "circle.lefthalf.filled", appearanceName)
+        }
+        NavigationLink {
+            RippleAlbum(scene: scene, rotation: choice("rotation"))
+        } label: {
+            rowLabel("壁纸相册", "photo", scene.prefs["wallpaper"] ?? "")
+        }
+        NavigationLink {
+            RippleLaunchSettings(scene: scene, style: choice("launch"), skin: choice("skin"))
+        } label: {
+            rowLabel("开屏动画", "wand.and.stars", launchStyleName)
         }
     }
 
@@ -234,16 +264,19 @@ struct RippleSettings: View {
         ["pistons":"潮汐", "voxels":"立体粒子", "matrix":"磁力点阵", "ribbon":"极光", "none":"关闭"][scene.prefs["launch"] ?? ""] ?? ""
     }
 
-    private func replies(_ meta: RippleMeta) -> some View {
-        card {
-            Toggle(isOn: $releaseSends) {
-                item("语音松手发送", "waveform", arrow: false)
-            }.padding(.trailing, 16)
-                .onValueChange(of: releaseSends) { scene.send("voiceMode", $0 ? "send" : "draft") }
-            if !scene.local && meta.mode != "muse" {
-                separator
-                progressSettings
-            }
+    @ViewBuilder private func replies(_ meta: RippleMeta) -> some View {
+        Toggle(isOn: $voiceCallEnabled) {
+            rowLabel("语音通话", "phone")
+        }
+        .tint(Color(uiColor: .systemGreen))
+        .accessibilityIdentifier("ripple.settings.voiceCall")
+        Toggle(isOn: $releaseSends) {
+            rowLabel("语音松手发送", "waveform")
+        }
+        .tint(Color(uiColor: .systemGreen))
+        .onValueChange(of: releaseSends) { scene.send("voiceMode", $0 ? "send" : "draft") }
+        if !scene.local && meta.mode != "muse" {
+            progressSettings
         }
     }
 
@@ -257,12 +290,12 @@ struct RippleSettings: View {
                 }
             }.navigationTitle("思考与工具")
         } label: {
-            item("思考与工具", "text.alignleft", expandProgress ? "自动展开" : "手动展开")
+            rowLabel("思考与工具", "text.alignleft", expandProgress ? "自动展开" : "手动展开")
         }
     }
 
-    private var notifications: some View {
-        card {
+    private var notificationsSection: some View {
+        Section {
             Menu {
                 Picker("任务通知", selection: choice("notify")) {
                     Text("仅后台").tag("background")
@@ -270,23 +303,28 @@ struct RippleSettings: View {
                     Text("关闭").tag("off")
                 }
             } label: {
-                item("提醒时机", "bell.fill", ["all":"后台和跨对话","off":"关闭"][scene.prefs["notify"] ?? ""] ?? "仅后台")
+                rowLabel("提醒时机", "bell.fill", ["all":"后台和跨对话","off":"关闭"][scene.prefs["notify"] ?? ""] ?? "仅后台", menuChevron: true)
             }
+            .buttonStyle(.plain)
             if scene.prefs["notify"] != "off" {
                 if notificationsDenied {
                     Button("通知权限已关闭，前往系统设置") {
                         if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                             UIApplication.shared.open(url)
                         }
-                    }.font(.footnote).foregroundStyle(RippleInk.accent).frame(minHeight: 44)
+                    }.font(.footnote)
                 } else {
-                    separator
                     Toggle(isOn: $showNotificationTitle) {
-                        item("显示会话标题", "text.bubble", arrow: false)
-                    }.padding(.trailing, 16)
-                    Text("轻点完成通知可打开对应对话。网络或系统调度可能导致延迟。")
-                        .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 15).padding(.bottom, 12)
+                        rowLabel("显示会话标题", "text.bubble")
+                    }
+                    .tint(Color(uiColor: .systemGreen))
                 }
+            }
+        } header: {
+            Text("通知")
+        } footer: {
+            if scene.prefs["notify"] != "off" && !notificationsDenied {
+                Text("轻点完成通知可打开对应对话。网络或系统调度可能导致延迟。")
             }
         }
     }
@@ -301,115 +339,98 @@ struct RippleSettings: View {
     }
 
     private func swatch(_ key: String) -> Color {
-        switch key {
-        case "mist": return Color(red: 0.37, green: 0.53, blue: 0.92)
-        case "daiqing": return .cyan
-        case "dusk": return .purple
-        case "turquoise": return .teal
-        case "amber": return .orange
-        default: return .primary
-        }
+        key == "deepseek" ? Color(uiColor: .label) : Color(uiColor: RippleMeta.sendPalette(for: key).fill)
     }
 
     @ViewBuilder private func privacy(_ meta: RippleMeta) -> some View {
-        card {
-            NavigationLink {
-                Form {
+        NavigationLink {
+            Form {
+                Section {
+                    Toggle("保留文字草稿", isOn: flag("remember-drafts"))
+                    Toggle("缓存聊天记录和缩略图", isOn: flag("remember-recent"))
+                    Button("清除聊天缓存") { scene.send("clearHistoryCache") }
+                } footer: {
+                    Text("本机最多缓存 300 MB 文字和 100 MB 缩略图。原图和文件点开时读取。清除缓存不会删除电脑记录或草稿。")
+                }
+                if meta.mode == "life" {
                     Section {
-                        Toggle("保留文字草稿", isOn: flag("remember-drafts"))
-                        Toggle("缓存聊天记录和缩略图", isOn: flag("remember-recent"))
-                        Button("清除聊天缓存") { scene.send("clearHistoryCache") }
-                    } footer: {
-                        Text("本机最多缓存 300 MB 文字和 100 MB 缩略图。原图和文件点开时读取。清除缓存不会删除电脑记录或草稿。")
+                        Toggle("新提问加入历史记忆", isOn: flag("remember-history"))
                     }
-                    if meta.mode == "life" {
-                        Section {
-                            Toggle("新提问加入历史记忆", isOn: flag("remember-history"))
-                        }
-                    }
-                }.navigationTitle("数据控制")
-            } label: { item("数据控制", "hand.raised") }
-            if meta.mode == "life" {
-                separator
-                NavigationLink { RippleMemory(scene: scene) } label: { item("记忆与档案", "books.vertical") }
-                separator
-                NavigationLink {
-                    List {
-                        Text(scene.prefs["location"] ?? "未启用")
-                        Button("刷新定位") { scene.send("tap", "refresh-location-btn") }
-                        Button("清除位置", role: .destructive) { scene.send("tap", "clear-gps") }
-                    }.navigationTitle("位置")
-                } label: { item("位置", "location", scene.prefs["location"] ?? "") }
-            }
+                }
+            }.navigationTitle("数据控制")
+        } label: { rowLabel("数据控制", "hand.raised") }
+        if meta.mode == "life" {
+            NavigationLink { RippleMemory(scene: scene) } label: { rowLabel("记忆与档案", "books.vertical") }
+            NavigationLink {
+                List {
+                    Text(scene.prefs["location"] ?? "未启用")
+                    Button("刷新定位") { scene.send("tap", "refresh-location-btn") }
+                    Button("清除位置", role: .destructive) { scene.send("tap", "clear-gps") }
+                }.navigationTitle("位置")
+            } label: { rowLabel("位置", "location", scene.prefs["location"] ?? "") }
         }
     }
 
-    @ViewBuilder private func connectionGroup(_ meta: RippleMeta) -> some View {
-        group("模式与连接") {
-            card {
-                if meta.enabledModes != nil {
-                    modeToggle("dsh", "连接电脑", "terminal", meta,
-                               meta.desktop ? (meta.ready ? "已连接" : "等待连接") : "")
-                    separator
-                    modeToggle("life", "生活助手", "iphone", meta)
-                    separator
-                    modeToggle("muse", "Muse", "desktopcomputer", meta)
-                }
-                if !scene.local && meta.mode == "life" {
-                    if meta.enabledModes != nil { separator }
-                    serviceStatus
-                }
+    @ViewBuilder private func connectionSection(_ meta: RippleMeta) -> some View {
+        Section {
+            if meta.enabledModes != nil {
+                modeToggle("dsh", "连接电脑", "terminal", meta,
+                           meta.desktop ? (meta.ready ? "已连接" : "等待连接") : "")
+                modeToggle("life", "生活助手", "iphone", meta)
+                modeToggle("muse", "Muse", "desktopcomputer", meta)
             }
-            .disabled(scene.local)
+            if !scene.local && meta.mode == "life" {
+                serviceStatus
+            }
+        } header: {
+            Text("模式与连接")
+        } footer: {
             if meta.enabledModes != nil {
                 Text("关闭后将隐藏入口并停用电脑上的对应服务，所有设备同步生效。聊天记录保留，至少开启一种模式。")
-                    .font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 12)
             }
         }
+        .disabled(scene.local)
     }
 
-    private var diagnosticsAndAbout: some View {
-        card {
-            if !scene.local {
-                NavigationLink {
-                    List {
-                        if !scene.launchTiming.isEmpty {
-                            Section("本次连接") {
-                                Text(scene.launchTiming).monospacedDigit().lineSpacing(4)
-                                if scene.meta?.modes.contains("dsh") == true, let desktop = scene.prefs["desktopConnection"], !desktop.isEmpty {
-                                    Text(desktop).font(.footnote).foregroundStyle(.secondary)
-                                }
+    @ViewBuilder private var diagnosticsAndAbout: some View {
+        if !scene.local {
+            NavigationLink {
+                List {
+                    if !scene.launchTiming.isEmpty {
+                        Section("本次连接") {
+                            Text(scene.launchTiming).monospacedDigit().lineSpacing(4)
+                            if scene.meta?.modes.contains("dsh") == true, let desktop = scene.prefs["desktopConnection"], !desktop.isEmpty {
+                                Text(desktop).font(.footnote).foregroundStyle(.secondary)
                             }
                         }
-                        Section("首字耗时") {
-                            Text(scene.prefs["latency"] ?? "发送后查看")
-                            if let distribution = scene.prefs["distribution"], !distribution.isEmpty {
-                                Text(distribution).font(.footnote)
-                            }
+                    }
+                    Section("首字耗时") {
+                        Text(scene.prefs["latency"] ?? "发送后查看")
+                        if let distribution = scene.prefs["distribution"], !distribution.isEmpty {
+                            Text(distribution).font(.footnote)
                         }
-                        if let timing = scene.prefs["speech"], !timing.isEmpty {
-                            Section("上次语音") { Text(timing) }
+                    }
+                    if let timing = scene.prefs["speech"], !timing.isEmpty {
+                        Section("上次语音") { Text(timing) }
+                    }
+                    Section("流畅度") {
+                        if !scene.input.field.keyboardTiming.isEmpty {
+                            Text(scene.input.field.keyboardTiming).font(.footnote).monospacedDigit()
                         }
-                        Section("流畅度") {
-                            if !scene.input.field.keyboardTiming.isEmpty {
-                                Text(scene.input.field.keyboardTiming).font(.footnote).monospacedDigit()
-                            }
-                            Text(scene.prefs["measurement"] ?? "")
-                            Text(scene.prefs["frames"] ?? "").font(.footnote).foregroundStyle(.secondary)
-                            Button("返回聊天并测量 12 秒") {
-                                dismiss()
-                                scene.send("tap", "measure-frames")
-                            }
+                        Text(scene.prefs["measurement"] ?? "")
+                        Text(scene.prefs["frames"] ?? "").font(.footnote).foregroundStyle(.secondary)
+                        Button("返回聊天并测量 12 秒") {
+                            dismiss()
+                            scene.send("tap", "measure-frames")
                         }
-                    }.navigationTitle("响应与流畅度")
-                } label: { item("响应与流畅度", "speedometer") }
-                separator
-            }
-            Button { about = true } label: {
-                item("关于 Ripple", "info.circle.fill", version, arrow: false)
-            }
-            .buttonStyle(RipplePress())
+                    }
+                }.navigationTitle("响应与流畅度")
+            } label: { rowLabel("响应与流畅度", "speedometer") }
         }
+        Button { about = true } label: {
+            rowLabel("关于 Ripple", "info.circle.fill", version)
+        }
+        .buttonStyle(.plain)
     }
 
     private func modeToggle(_ key: String, _ title: String, _ icon: String, _ meta: RippleMeta,
@@ -417,9 +438,9 @@ struct RippleSettings: View {
         Toggle(isOn: Binding(get: { meta.modes.contains(key) }, set: { enabled in
             scene.send("modeEnabled", key, enabled ? "on" : "off")
         })) {
-            item(title, icon, status, arrow: false)
+            rowLabel(title, icon, status)
         }
-        .padding(.trailing, 16)
+        .tint(Color(uiColor: .systemGreen))
         .disabled(meta.modes.count == 1 && meta.modes.contains(key))
         .accessibilityIdentifier("ripple.settings.mode." + key)
     }
@@ -439,20 +460,18 @@ struct RippleSettings: View {
                 }
                 Button("重新检测") { scene.send("tap", "reconnect-mcp-btn") }
             }.navigationTitle("服务状态")
-        } label: { item("服务状态", "link", scene.prefs["services"] ?? "") }
+        } label: { rowLabel("服务状态", "link", scene.prefs["services"] ?? "") }
     }
 
     private var tavernEntry: some View {
-        card {
-            Button {
-                if let openTavern { openTavern() }
-                dismiss()
-            } label: {
-                item("酒馆 · 人物卡", "sparkles", "角色空间")
-            }
-            .buttonStyle(RipplePress())
-            .accessibilityIdentifier("ripple.settings.tavern")
+        Button {
+            if let openTavern { openTavern() }
+            dismiss()
+        } label: {
+            rowLabel("酒馆 · 人物卡", "sparkles", "角色空间", pushChevron: true)
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("ripple.settings.tavern")
     }
 }
 
@@ -1016,86 +1035,354 @@ struct RippleAlbum: View {
     }
 }
 
-// Interactive phone-aspect wallpaper cropper modeled after iOS Lock Screen framing.
-// Export math matches displayed aspect-fill geometry 1:1 with edge clamping.
+// Native UIScrollView wallpaper cropper modeled after iOS Photos / Lock Screen framing.
+// The scroll view contentInset, dark mask cutout, border and export conversion all share
+// the exact same cropRect in full-screen coordinates so displayed pixels match export 1:1.
+@MainActor final class WallpaperCropController: ObservableObject {
+    weak var canvas: WallpaperCropCanvasView?
+
+    func normalizedCropRect() -> CGRect {
+        canvas?.normalizedCropRect() ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+    }
+
+    func reset(animated: Bool) {
+        canvas?.resetZoom(animated: animated)
+    }
+}
+
+final class WallpaperCropCanvasView: UIView, UIScrollViewDelegate {
+    private let scrollView = UIScrollView()
+    private let imageView = UIImageView()
+    private let maskLayer = CAShapeLayer()
+    private let scrimLayer = CAShapeLayer()
+    private let borderLayer = CAShapeLayer()
+    private let gridLayer = CAShapeLayer()
+    private var configuredSize: CGSize = .zero
+    private var configuredCropRect: CGRect = .zero
+    private var baseImageSize: CGSize = .zero
+    private var cropRect: CGRect = .zero
+    private var scrimAlpha: CGFloat = 0.42
+    private var showsScrim = true
+    private let sourceImage: UIImage
+
+    init(image: UIImage) {
+        self.sourceImage = image
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+
+        scrollView.delegate = self
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.bouncesZoom = true
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceVertical = true
+        scrollView.decelerationRate = .fast
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 4.0
+        addSubview(scrollView)
+
+        imageView.image = image
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = false
+        scrollView.addSubview(imageView)
+
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        scrollView.addGestureRecognizer(doubleTap)
+
+        maskLayer.fillRule = .evenOdd
+        maskLayer.fillColor = UIColor.black.withAlphaComponent(0.64).cgColor
+        layer.addSublayer(maskLayer)
+
+        scrimLayer.fillColor = UIColor.black.withAlphaComponent(scrimAlpha).cgColor
+        layer.addSublayer(scrimLayer)
+
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.28).cgColor
+        gridLayer.lineWidth = 0.75
+        gridLayer.fillColor = UIColor.clear.cgColor
+        gridLayer.opacity = 0
+        layer.addSublayer(gridLayer)
+
+        borderLayer.strokeColor = UIColor.white.withAlphaComponent(0.84).cgColor
+        borderLayer.lineWidth = 1.25
+        borderLayer.fillColor = UIColor.clear.cgColor
+        layer.addSublayer(borderLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(showScrim: Bool, scrimAlpha: CGFloat) {
+        self.showsScrim = showScrim
+        self.scrimAlpha = scrimAlpha
+        scrimLayer.fillColor = (showScrim ? UIColor.black.withAlphaComponent(scrimAlpha) : UIColor.clear).cgColor
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 40, bounds.height > 80 else { return }
+        let safe = EdgeInsets(
+            top: safeAreaInsets.top,
+            leading: safeAreaInsets.left,
+            bottom: safeAreaInsets.bottom,
+            trailing: safeAreaInsets.right
+        )
+        cropRect = RippleWallpaperCropper.cropFrame(fullSize: bounds.size, safeInsets: safe)
+        guard cropRect.width > 20, cropRect.height > 20 else { return }
+        scrollView.frame = bounds
+        updateOverlayPaths()
+
+        let geometryChanged = abs(configuredSize.width - bounds.width) > 0.5 ||
+                              abs(configuredSize.height - bounds.height) > 0.5 ||
+                              abs(configuredCropRect.width - cropRect.width) > 0.5 ||
+                              abs(configuredCropRect.height - cropRect.height) > 0.5 ||
+                              abs(configuredCropRect.origin.x - cropRect.origin.x) > 0.5 ||
+                              abs(configuredCropRect.origin.y - cropRect.origin.y) > 0.5
+        guard geometryChanged else { return }
+
+        let previousNorm = configuredCropRect.width > 0 ? normalizedCropRect() : nil
+        configuredSize = bounds.size
+        configuredCropRect = cropRect
+
+        let base = RippleWallpaperCropper.aspectFillSize(imageSize: sourceImage.size, targetSize: cropRect.size)
+        baseImageSize = base
+
+        scrollView.minimumZoomScale = 1.0
+        scrollView.maximumZoomScale = 4.0
+        scrollView.zoomScale = 1.0
+        imageView.transform = .identity
+        imageView.frame = CGRect(origin: .zero, size: base)
+        scrollView.contentSize = base
+        scrollView.contentInset = UIEdgeInsets(
+            top: cropRect.minY,
+            left: cropRect.minX,
+            bottom: max(0, bounds.height - cropRect.maxY),
+            right: max(0, bounds.width - cropRect.maxX)
+        )
+
+        if let norm = previousNorm, norm.width > 0.01, norm.height > 0.01 {
+            let scale = min(4.0, max(1.0, cropRect.width / (norm.width * base.width)))
+            scrollView.zoomScale = scale
+            let offsetX = norm.minX * base.width * scale - cropRect.minX
+            let offsetY = norm.minY * base.height * scale - cropRect.minY
+            scrollView.contentOffset = clampedOffset(CGPoint(x: offsetX, y: offsetY))
+        } else {
+            resetZoom(animated: false)
+        }
+    }
+
+    private func clampedOffset(_ raw: CGPoint) -> CGPoint {
+        let inset = scrollView.contentInset
+        let minX = -inset.left
+        let minY = -inset.top
+        let maxX = max(minX, scrollView.contentSize.width - scrollView.bounds.width + inset.right)
+        let maxY = max(minY, scrollView.contentSize.height - scrollView.bounds.height + inset.bottom)
+        return CGPoint(
+            x: min(maxX, max(minX, raw.x)),
+            y: min(maxY, max(minY, raw.y))
+        )
+    }
+
+    func resetZoom(animated: Bool) {
+        guard baseImageSize.width > 0, baseImageSize.height > 0, cropRect.width > 0 else { return }
+        let apply = {
+            self.scrollView.zoomScale = 1.0
+            let centerX = (self.baseImageSize.width - self.cropRect.width) / 2 - self.cropRect.minX
+            let centerY = (self.baseImageSize.height - self.cropRect.height) / 2 - self.cropRect.minY
+            self.scrollView.contentOffset = self.clampedOffset(CGPoint(x: centerX, y: centerY))
+        }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.86, initialSpringVelocity: 0.2, options: [.beginFromCurrentState]) {
+                apply()
+            }
+        } else {
+            apply()
+        }
+    }
+
+    // Convert cropRect directly from this container's bounds into imageView's unscaled bounds.
+    // This accounts automatically for zoomScale, contentOffset, and contentInset with zero drift.
+    func normalizedCropRect() -> CGRect {
+        guard baseImageSize.width > 0, baseImageSize.height > 0, cropRect.width > 0, cropRect.height > 0 else {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        let rectInImage = convert(cropRect, to: imageView)
+        let x = max(0, min(1, rectInImage.minX / baseImageSize.width))
+        let y = max(0, min(1, rectInImage.minY / baseImageSize.height))
+        let w = max(0.01, min(1 - x, rectInImage.width / baseImageSize.width))
+        let h = max(0.01, min(1 - y, rectInImage.height / baseImageSize.height))
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    private func updateOverlayPaths() {
+        let radius: CGFloat = 28
+        let framePath = UIBezierPath(roundedRect: cropRect, cornerRadius: radius)
+
+        let outer = UIBezierPath(rect: bounds.insetBy(dx: -400, dy: -400))
+        outer.append(framePath)
+        outer.usesEvenOddFillRule = true
+        maskLayer.frame = bounds
+        maskLayer.path = outer.cgPath
+
+        scrimLayer.frame = bounds
+        scrimLayer.path = framePath.cgPath
+
+        borderLayer.frame = bounds
+        borderLayer.path = framePath.cgPath
+
+        let grid = UIBezierPath()
+        for i in 1...2 {
+            let frac = CGFloat(i) / 3.0
+            let gx = cropRect.minX + cropRect.width * frac
+            let gy = cropRect.minY + cropRect.height * frac
+            grid.move(to: CGPoint(x: gx, y: cropRect.minY))
+            grid.addLine(to: CGPoint(x: gx, y: cropRect.maxY))
+            grid.move(to: CGPoint(x: cropRect.minX, y: gy))
+            grid.addLine(to: CGPoint(x: cropRect.maxX, y: gy))
+        }
+        gridLayer.frame = bounds
+        gridLayer.path = grid.cgPath
+    }
+
+    private func setGridVisible(_ visible: Bool) {
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(UIAccessibility.isReduceMotionEnabled ? 0 : 0.18)
+        gridLayer.opacity = visible ? 1 : 0
+        CATransaction.commit()
+    }
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        let animated = !UIAccessibility.isReduceMotionEnabled
+        if scrollView.zoomScale > 1.05 {
+            resetZoom(animated: animated)
+        } else {
+            let tapInImage = gesture.location(in: imageView)
+            let targetScale: CGFloat = 2.0
+            let zoomW = cropRect.width / targetScale
+            let zoomH = cropRect.height / targetScale
+            let targetRect = CGRect(
+                x: tapInImage.x - zoomW / 2,
+                y: tapInImage.y - zoomH / 2,
+                width: zoomW,
+                height: zoomH
+            )
+            scrollView.zoom(to: targetRect, animated: animated)
+        }
+    }
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) { setGridVisible(true) }
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { setGridVisible(false) }
+    }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { setGridVisible(false) }
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) { setGridVisible(true) }
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        setGridVisible(false)
+    }
+}
+
+private struct WallpaperCropCanvas: UIViewRepresentable {
+    let image: UIImage
+    let showScrim: Bool
+    let scrimAlpha: CGFloat
+    let controller: WallpaperCropController
+
+    func makeUIView(context: Context) -> WallpaperCropCanvasView {
+        let view = WallpaperCropCanvasView(image: image)
+        controller.canvas = view
+        view.update(showScrim: showScrim, scrimAlpha: scrimAlpha)
+        return view
+    }
+
+    func updateUIView(_ uiView: WallpaperCropCanvasView, context: Context) {
+        controller.canvas = uiView
+        uiView.update(showScrim: showScrim, scrimAlpha: scrimAlpha)
+    }
+}
+
 struct RippleWallpaperCropper: View {
     let image: UIImage
     let previewOpacity: Double
     let onFinish: (Data?) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var zoom: CGFloat = 1
-    @State private var livePinch: CGFloat = 1
-    @State private var offset: CGSize = .zero
-    @State private var dragBase: CGSize = .zero
+    @StateObject private var controller = WallpaperCropController()
     @State private var showScrim = true
     @State private var exporting = false
     @State private var exportTask: Task<Void, Never>?
 
-    private func frameSize(in container: CGSize) -> CGSize {
-        let safeW = max(160, container.width - 48)
-        let safeH = max(220, container.height - 200)
-        // Follow the current screen aspect clamped to phone-friendly bounds (works on iPad too).
-        let targetAspect = min(0.68, max(0.45, container.width / max(1, container.height)))
-        let width = min(safeW, safeH * targetAspect)
-        let height = width / targetAspect
-        return CGSize(width: width, height: height)
+    static func aspectFillSize(imageSize: CGSize, targetSize: CGSize) -> CGSize {
+        let iw = max(1, imageSize.width)
+        let ih = max(1, imageSize.height)
+        let scale = max(targetSize.width / iw, targetSize.height / ih)
+        return CGSize(width: iw * scale, height: ih * scale)
     }
 
-    private func baseImageSize(in frame: CGSize) -> CGSize {
-        let iw = max(1, image.size.width)
-        let ih = max(1, image.size.height)
-        let imgAspect = iw / ih
-        let frameAspect = frame.width / max(1, frame.height)
-        if imgAspect > frameAspect {
-            return CGSize(width: frame.height * imgAspect, height: frame.height)
-        }
-        return CGSize(width: frame.width, height: frame.width / imgAspect)
+    // Match the exact full-screen aspect ratio so CSS `background-size: cover` displays
+    // the cropped wallpaper 1:1 without unexpected horizontal or vertical clipping.
+    static func cropFrame(fullSize: CGSize, safeInsets: EdgeInsets) -> CGRect {
+        let topBar: CGFloat = safeInsets.top + 60
+        let bottomBar: CGFloat = safeInsets.bottom + 112
+        let availW = max(120, fullSize.width - 40)
+        let availH = max(180, fullSize.height - topBar - bottomBar)
+        let targetAspect = max(0.35, min(1.8, fullSize.width / max(1, fullSize.height)))
+        let width = min(availW, availH * targetAspect).rounded(.toNearestOrAwayFromZero)
+        let height = (width / targetAspect).rounded(.toNearestOrAwayFromZero)
+        let originX = ((fullSize.width - width) / 2).rounded(.toNearestOrAwayFromZero)
+        let originY = (topBar + (availH - height) / 2).rounded(.toNearestOrAwayFromZero)
+        return CGRect(x: originX, y: originY, width: width, height: height)
     }
 
-    private func clamped(_ raw: CGSize, zoom scale: CGFloat, frame: CGSize) -> CGSize {
-        let base = baseImageSize(in: frame)
-        let maxX = max(0, (base.width * scale - frame.width) / 2)
-        let maxY = max(0, (base.height * scale - frame.height) / 2)
-        return CGSize(
-            width: min(maxX, max(-maxX, raw.width)),
-            height: min(maxY, max(-maxY, raw.height))
+    // Orientation-safe pixel-exact renderer verified against the UIScrollView coordinate space.
+    nonisolated static func renderCroppedJPEG(
+        image: UIImage,
+        normalizedCrop: CGRect,
+        maxLongEdge: CGFloat = 1440
+    ) -> Data? {
+        let nx = max(0, min(0.99, normalizedCrop.minX))
+        let ny = max(0, min(0.99, normalizedCrop.minY))
+        let nw = max(0.01, min(1 - nx, normalizedCrop.width))
+        let nh = max(0.01, min(1 - ny, normalizedCrop.height))
+        let pixelW = max(1, image.size.width * image.scale)
+        let pixelH = max(1, image.size.height * image.scale)
+        let cropPxW = pixelW * nw
+        let cropPxH = pixelH * nh
+        let longest = max(cropPxW, cropPxH)
+        let down = min(1.0, maxLongEdge / max(1, longest))
+        let outSize = CGSize(
+            width: max(1, (cropPxW * down).rounded()),
+            height: max(1, (cropPxH * down).rounded())
         )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let drawRect = CGRect(
+            x: -(nx / nw) * outSize.width,
+            y: -(ny / nh) * outSize.height,
+            width: outSize.width / nw,
+            height: outSize.height / nh
+        )
+        return UIGraphicsImageRenderer(size: outSize, format: format).jpegData(withCompressionQuality: 0.90) { _ in
+            image.draw(in: drawRect)
+        }
     }
 
-    private func export(frame: CGSize) {
+    private func export() {
         guard !exporting else { return }
         exporting = true
-        let activeZoom = min(4, max(1, zoom))
-        let safeOffset = clamped(offset, zoom: activeZoom, frame: frame)
-        let base = baseImageSize(in: frame)
-        let dispW = base.width * activeZoom
-        let dispH = base.height * activeZoom
+        let norm = controller.normalizedCropRect()
         let source = image
         exportTask?.cancel()
         exportTask = Task {
             let result = await Task.detached(priority: .userInitiated) { () -> Data? in
-                guard !Task.isCancelled, let cg = source.cgImage else { return nil }
-                let cgW = CGFloat(cg.width)
-                let cgH = CGFloat(cg.height)
-                let scaleToPx = cgW / max(1, dispW)
-                let cropX = ((dispW - frame.width) / 2 - safeOffset.width) * scaleToPx
-                let cropY = ((dispH - frame.height) / 2 - safeOffset.height) * scaleToPx
-                let cropW = frame.width * scaleToPx
-                let cropH = frame.height * scaleToPx
-                var rect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH).integral
-                rect = rect.intersection(CGRect(x: 0, y: 0, width: cgW, height: cgH))
-                guard !rect.isEmpty, let cropped = cg.cropping(to: rect), !Task.isCancelled else { return nil }
-                let longest = max(cropped.width, cropped.height)
-                let down = min(1.0, 1440.0 / CGFloat(max(1, longest)))
-                let outSize = CGSize(
-                    width: max(1, (CGFloat(cropped.width) * down).rounded()),
-                    height: max(1, (CGFloat(cropped.height) * down).rounded())
-                )
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = 1
-                format.opaque = true
-                return UIGraphicsImageRenderer(size: outSize, format: format).jpegData(withCompressionQuality: 0.90) { _ in
-                    UIImage(cgImage: cropped).draw(in: CGRect(origin: .zero, size: outSize))
+                guard !Task.isCancelled else { return nil }
+                return autoreleasepool {
+                    Self.renderCroppedJPEG(image: source, normalizedCrop: norm)
                 }
             }.value
             guard !Task.isCancelled else {
@@ -1110,160 +1397,78 @@ struct RippleWallpaperCropper: View {
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let frame = frameSize(in: geo.size)
-            let base = baseImageSize(in: frame)
-            let currentZoom = min(4, max(1, zoom * livePinch))
-            let previewOffset = clamped(offset, zoom: currentZoom, frame: frame)
+        let scrimAlpha = max(0.08, 1 - previewOpacity / 100) * 0.65
+        ZStack {
+            // Fill the full physical screen via UIKit bounds + safeAreaInsets directly
+            // so the crop cutout, scrollView contentInset and export share exact 1:1 coordinates.
+            WallpaperCropCanvas(
+                image: image,
+                showScrim: showScrim,
+                scrimAlpha: scrimAlpha,
+                controller: controller
+            )
+            .ignoresSafeArea()
 
-            ZStack {
-                Color.black.ignoresSafeArea()
-                Image(uiImage: image)
-                    .resizable()
-                    .frame(width: base.width, height: base.height)
-                    .scaleEffect(currentZoom)
-                    .offset(previewOffset)
-                    .allowsHitTesting(false)
-                // Dim everything outside the phone-aspect crop frame while keeping cutout aligned with geo.size.
-                Path { p in
-                    p.addRect(CGRect(origin: .zero, size: geo.size).insetBy(dx: -1000, dy: -1000))
-                    let origin = CGPoint(x: (geo.size.width - frame.width) / 2,
-                                         y: (geo.size.height - frame.height) / 2)
-                    p.addRoundedRect(in: CGRect(origin: origin, size: frame),
-                                     cornerSize: CGSize(width: 28, height: 28))
-                }
-                .fill(Color.black.opacity(0.64), style: FillStyle(eoFill: true))
-                .allowsHitTesting(false)
-
-                RoundedRectangle(cornerRadius: 28, style: .continuous)
-                    .fill(showScrim ? Color.black.opacity(max(0.08, 1 - previewOpacity / 100) * 0.65) : .clear)
-                    .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.72), lineWidth: 1.2))
-                    .frame(width: frame.width, height: frame.height)
-                    .allowsHitTesting(false)
-
-                Color.clear
+            VStack {
+                HStack {
+                    Button("取消") {
+                        exportTask?.cancel()
+                        exportTask = nil
+                        onFinish(nil)
+                    }
+                    .disabled(exporting)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
-                    .ripplePinch(
-                        updating: { value in livePinch = value },
-                        ended: { value in
-                            let next = min(4, max(1, zoom * value))
-                            zoom = next
-                            livePinch = 1
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                                offset = clamped(offset, zoom: next, frame: frame)
-                                dragBase = offset
-                            }
-                        }
-                    )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 2)
-                            .onChanged { value in
-                                let activeZoom = min(4, max(1, zoom * livePinch))
-                                let raw = CGSize(width: dragBase.width + value.translation.width,
-                                                 height: dragBase.height + value.translation.height)
-                                offset = clamped(raw, zoom: activeZoom, frame: frame)
-                            }
-                            .onEnded { _ in
-                                let activeZoom = min(4, max(1, zoom * livePinch))
-                                dragBase = clamped(offset, zoom: activeZoom, frame: frame)
-                                offset = dragBase
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.85)) {
-                            if zoom > 1.05 {
-                                zoom = 1
-                                offset = .zero
-                                dragBase = .zero
-                            } else {
-                                zoom = 2
-                            }
+                    Spacer()
+                    Text("框选壁纸位置")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        export()
+                    } label: {
+                        if exporting {
+                            ProgressView().tint(.white)
+                        } else {
+                            Text("设为壁纸").fontWeight(.semibold)
                         }
                     }
-                    .accessibilityElement()
-                    .accessibilityLabel("壁纸裁剪区域，缩放 \(Int((zoom * 100).rounded()))%")
-                    .accessibilityHint("上下轻扫可缩放壁纸，或双指缩放并拖动调整位置")
-                    .accessibilityAdjustableAction { direction in
-                        withAnimation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.86)) {
-                            switch direction {
-                            case .increment:
-                                zoom = min(4, zoom + 0.25)
-                            case .decrement:
-                                zoom = max(1, zoom - 0.25)
-                            @unknown default:
-                                break
-                            }
-                            offset = clamped(offset, zoom: zoom, frame: frame)
-                            dragBase = offset
-                        }
-                    }
-
-                VStack {
-                    HStack {
-                        Button("取消") {
-                            exportTask?.cancel()
-                            exportTask = nil
-                            onFinish(nil)
-                        }
-                            .disabled(exporting)
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                        Spacer()
-                        Text("框选壁纸位置")
-                            .font(.headline)
-                        Spacer()
+                    .disabled(exporting)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                Spacer()
+                VStack(spacing: 10) {
+                    Text("拖动移动位置 · 双指缩放大小 · 双击还原")
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.84))
+                    HStack(spacing: 16) {
                         Button {
-                            export(frame: frame)
+                            showScrim.toggle()
+                            RippleHaptic.selection()
                         } label: {
-                            if exporting {
-                                ProgressView().tint(.white)
-                            } else {
-                                Text("设为壁纸").fontWeight(.semibold)
-                            }
+                            Label(showScrim ? "隐藏压暗预览" : "预览压暗效果", systemImage: showScrim ? "eye.slash" : "eye")
+                                .font(.subheadline)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(.white.opacity(0.16), in: Capsule())
                         }
-                        .disabled(exporting)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+                        Button {
+                            RippleHaptic.light()
+                            controller.reset(animated: true)
+                        } label: {
+                            Label("重置", systemImage: "arrow.counterclockwise")
+                                .font(.subheadline)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .background(.white.opacity(0.16), in: Capsule())
+                        }
                     }
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                    Spacer()
-                    VStack(spacing: 10) {
-                        Text("拖动移动位置 · 双指缩放大小 · 双击还原")
-                            .font(.footnote)
-                            .foregroundStyle(.white.opacity(0.84))
-                        HStack(spacing: 16) {
-                            Button {
-                                showScrim.toggle()
-                                RippleHaptic.selection()
-                            } label: {
-                                Label(showScrim ? "隐藏压暗预览" : "预览压暗效果", systemImage: showScrim ? "eye.slash" : "eye")
-                                    .font(.subheadline)
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 44)
-                                    .background(.white.opacity(0.16), in: Capsule())
-                            }
-                            Button {
-                                RippleHaptic.light()
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)) {
-                                    zoom = 1
-                                    offset = .zero
-                                    dragBase = .zero
-                                }
-                            } label: {
-                                Label("重置", systemImage: "arrow.counterclockwise")
-                                    .font(.subheadline)
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 44)
-                                    .background(.white.opacity(0.16), in: Capsule())
-                            }
-                        }
-                        .foregroundStyle(.white)
-                    }
-                    .padding(.bottom, 18)
                 }
+                .padding(.bottom, 18)
             }
         }
         .environment(\.colorScheme, .dark)

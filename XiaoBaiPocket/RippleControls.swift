@@ -9,7 +9,7 @@ enum RippleGlyph: String, CaseIterable {
     case newChat = "square.and.pencil", refresh = "arrow.clockwise", layers = "square.3.layers.3d"
     case back = "chevron.backward", forward = "chevron.forward", up = "chevron.up", down = "chevron.down"
     case phone = "iphone", terminal, desktop = "desktopcomputer", sliders = "slider.horizontal.3", camera
-    case photo, plus = "plus.circle", close = "xmark", remove = "xmark.circle", voice = "waveform.circle"
+    case photo, plus = "plus.circle", add = "plus", close = "xmark", remove = "xmark.circle", voice = "waveform.circle", mic = "mic", micFilled = "mic.fill"
     case clip = "paperclip", send = "arrow.up", stop = "stop.fill", more = "ellipsis", options = "ellipsis.circle"
     case news = "newspaper", coffee = "cup.and.saucer", bag, check = "checkmark"
     case checked = "checkmark.circle", circle, timer, archive = "archivebox", trash

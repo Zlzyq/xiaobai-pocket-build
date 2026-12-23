@@ -6,30 +6,63 @@ import UIKit
 // take over the system's delegate or replace its keyboard/gesture handling.
 private struct TimelineViewport: UIViewRepresentable {
     let follow: TimelineFollow
+    let onBlankTap: () -> Void
 
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
         view.isUserInteractionEnabled = false
         view.follow = follow
+        view.onBlankTap = onBlankTap
         return view
     }
 
     func updateUIView(_ view: Probe, context: Context) {
         view.follow = follow
+        view.onBlankTap = onBlankTap
         view.schedule()
     }
 
-    final class Probe: UIView {
+    final class Probe: UIView, UIGestureRecognizerDelegate {
         weak var follow: TimelineFollow?
+        var onBlankTap: (() -> Void)?
         private weak var scroll: UIScrollView?
+        private weak var blankTap: UITapGestureRecognizer?
         private var observations: [NSKeyValueObservation] = []
         private var pending = false
 
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
+        private func detachScroll() {
+            if let tap = blankTap {
+                tap.delegate = nil
+                scroll?.removeGestureRecognizer(tap)
+                blankTap = nil
+            }
             observations.removeAll()
             scroll = nil
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            detachScroll()
             if window != nil { schedule() }
+        }
+
+        deinit {
+            if let tap = blankTap { scroll?.removeGestureRecognizer(tap) }
+        }
+
+        @objc private func handleBlankTap(_ sender: UITapGestureRecognizer) {
+            guard sender.state == .ended else { return }
+            onBlankTap?()
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if touch.view is UIControl { return false }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            true
         }
 
         override func layoutSubviews() {
@@ -63,6 +96,15 @@ private struct TimelineViewport: UIViewRepresentable {
                 while let view = parent, !(view is UIScrollView) { parent = view.superview }
                 guard let viewport = parent as? UIScrollView else { return }
                 scroll = viewport
+                // Tap anywhere on the scroll view (including empty space below short chats)
+                // to dismiss the keyboard and attachment tray without blocking buttons or links.
+                let tap = UITapGestureRecognizer(target: self, action: #selector(handleBlankTap(_:)))
+                tap.cancelsTouchesInView = false
+                tap.delaysTouchesBegan = false
+                tap.delaysTouchesEnded = false
+                tap.delegate = self
+                viewport.addGestureRecognizer(tap)
+                blankTap = tap
                 observations = [
                     viewport.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
                     // Only react to viewport size changes; ignore per-frame scroll origin shifts.
@@ -238,7 +280,10 @@ struct RippleTimeline: View {
                 }
                 .frame(maxWidth: 720).padding(.horizontal, 21).padding(.top, 14)
                 .frame(maxWidth: .infinity).contentShape(Rectangle())
-                .background(TimelineViewport(follow: follow).allowsHitTesting(false))
+                .background(TimelineViewport(follow: follow) {
+                    scene.input.field.closeTray()
+                    scene.input.field.endEditing(true)
+                }.allowsHitTesting(false))
             }
             .trackKeyboard(pinned: follow.pinned && focus == nil)
             .scrollDismissesKeyboard(.interactively)

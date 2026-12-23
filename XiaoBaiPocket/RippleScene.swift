@@ -46,6 +46,7 @@ struct RippleMeta: Decodable {
     static let allModes = ["dsh", "life", "muse"]
     static let displayKey = "RippleCachedAppearance"
     static let modesKey = "RippleEnabledModes"
+    static let voiceCallEnabledKey = "ripple.voice.callEnabled"
     var enabledModes: [String]?
     var modes: [String] { enabledModes ?? Self.allModes }
     var desktop: Bool { mode == "dsh" }
@@ -60,13 +61,66 @@ struct RippleMeta: Decodable {
         isChromaticAccent ? tint : RippleInk.text
     }
     var tint: Color {
+        isChromaticAccent ? Color(uiColor: Self.sendPalette(for: accent).fill) : .primary
+    }
+
+    struct SendPalette {
+        let fill: UIColor
+        let foreground: UIColor
+        let cursor: UIColor
+    }
+
+    private static func dynamicColor(dark: Int, light: Int) -> UIColor {
+        UIColor { traits in
+            let hex = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(
+                red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+                green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+                blue: CGFloat(hex & 0xFF) / 255.0,
+                alpha: 1
+            )
+        }
+    }
+
+    static func sendPalette(for accent: String) -> SendPalette {
         switch accent {
-        case "mist": return Color(red: 0.37, green: 0.53, blue: 0.92)
-        case "daiqing": return .cyan
-        case "dusk": return .purple
-        case "turquoise": return .teal
-        case "amber": return .orange
-        default: return .primary
+        case "mist":
+            return SendPalette(
+                fill: dynamicColor(dark: 0x5E83E6, light: 0x4B67B4),
+                foreground: .white,
+                cursor: dynamicColor(dark: 0x89A8F5, light: 0x4B67B4)
+            )
+        case "daiqing":
+            return SendPalette(
+                fill: dynamicColor(dark: 0x4592B8, light: 0x236185),
+                foreground: .white,
+                cursor: dynamicColor(dark: 0x74B4D6, light: 0x236185)
+            )
+        case "dusk":
+            return SendPalette(
+                fill: dynamicColor(dark: 0x937DC2, light: 0x726291),
+                foreground: .white,
+                cursor: dynamicColor(dark: 0xB4A3DB, light: 0x726291)
+            )
+        case "turquoise":
+            return SendPalette(
+                fill: dynamicColor(dark: 0x44A396, light: 0x34766F),
+                foreground: .white,
+                cursor: dynamicColor(dark: 0x76C4B9, light: 0x34766F)
+            )
+        case "amber":
+            return SendPalette(
+                fill: dynamicColor(dark: 0xC28D4A, light: 0x8D6636),
+                foreground: .white,
+                cursor: dynamicColor(dark: 0xD9AB6F, light: 0x8D6636)
+            )
+        default:
+            // Monochrome "墨白": high-contrast inverted pill matching Apple/DeepSeek dark & light standards.
+            return SendPalette(
+                fill: dynamicColor(dark: 0xFFFFFF, light: 0x141416),
+                foreground: dynamicColor(dark: 0x0A0A0A, light: 0xFFFFFF),
+                cursor: dynamicColor(dark: 0xEAEAEC, light: 0x141416)
+            )
         }
     }
 }
@@ -111,6 +165,7 @@ private struct RipplePatch: Decodable {
 // Keep input, selection and undo history outside the SwiftUI update cycle.
 @MainActor final class RippleEditorFocus: ObservableObject {
     @Published var active = false
+    @Published var trayOpen = false
 }
 
 @MainActor final class RippleInput: ObservableObject {
@@ -121,8 +176,13 @@ private struct RipplePatch: Decodable {
 
     init() {
         field.focusChanged = { [weak self] value in self?.focus.active = value }
+        field.trayChanged = { [weak self] value in self?.focus.trayOpen = value }
     }
     private var pending: [String: Any]?
+
+    func setAccent(_ accent: String) {
+        field.setAccent(accent)
+    }
 
     func receive(_ packet: [String: Any]) {
         pending = field.window == nil ? packet : nil
@@ -435,7 +495,10 @@ struct RippleCropPayload: Identifiable {
         if patch.meta == nil && patch.order == nil && patch.lines == nil && patch.focus == nil { objectWillChange.send() }
         generation = patch.generation
         token = patch.token
-        if let next = patch.meta { meta = next }
+        if let next = patch.meta {
+            meta = next
+            input.setAccent(next.accent)
+        }
         var mediaChanged = patch.order != nil
         if patch.order == nil, let updates = patch.lines {
             for line in updates {

@@ -22,24 +22,37 @@ private final class MessageTextView: UITextView {
 private final class SendButton: UIButton {
     // Draw foreground and background together. A hosting view's inherited tint
     // cannot turn a template arrow into an invisible white-on-white symbol.
-    static let sendArtwork: UIImage = {
+    private static var artworkCache: [String: UIImage] = [:]
+
+    static func sendArtwork(fill: UIColor, stroke: UIColor, traits: UITraitCollection) -> UIImage {
+        let resolvedFill = fill.resolvedColor(with: traits)
+        let resolvedStroke = stroke.resolvedColor(with: traits)
+        var fr: CGFloat = 0, fg: CGFloat = 0, fb: CGFloat = 0, fa: CGFloat = 0
+        var sr: CGFloat = 0, sg: CGFloat = 0, sb: CGFloat = 0, sa: CGFloat = 0
+        resolvedFill.getRed(&fr, green: &fg, blue: &fb, alpha: &fa)
+        resolvedStroke.getRed(&sr, green: &sg, blue: &sb, alpha: &sa)
+        let key = String(format: "%.3f,%.3f,%.3f,%.3f|%.3f,%.3f,%.3f,%.3f", fr, fg, fb, fa, sr, sg, sb, sa)
+        if let cached = artworkCache[key] { return cached }
         let size = CGSize(width: 34, height: 34)
-        return UIGraphicsImageRenderer(size: size).image { context in
+        let image = UIGraphicsImageRenderer(size: size).image { context in
             let g = context.cgContext
-            g.setFillColor(UIColor(red: 0.16, green: 0.40, blue: 0.94, alpha: 1).cgColor)
+            g.setFillColor(resolvedFill.cgColor)
             g.fillEllipse(in: CGRect(origin: .zero, size: size))
-            g.setStrokeColor(UIColor.white.cgColor)
-            g.setLineWidth(2.5)
+            g.setStrokeColor(resolvedStroke.cgColor)
+            g.setLineWidth(2.4)
             g.setLineCap(.round)
             g.setLineJoin(.round)
-            g.move(to: CGPoint(x: 17, y: 25))
-            g.addLine(to: CGPoint(x: 17, y: 9))
-            g.move(to: CGPoint(x: 10, y: 16))
-            g.addLine(to: CGPoint(x: 17, y: 9))
-            g.addLine(to: CGPoint(x: 24, y: 16))
+            g.move(to: CGPoint(x: 17, y: 24.5))
+            g.addLine(to: CGPoint(x: 17, y: 9.5))
+            g.move(to: CGPoint(x: 10.5, y: 16))
+            g.addLine(to: CGPoint(x: 17, y: 9.5))
+            g.addLine(to: CGPoint(x: 23.5, y: 16))
             g.strokePath()
         }.withRenderingMode(.alwaysOriginal)
-    }()
+        if artworkCache.count > 24 { artworkCache.removeAll() }
+        artworkCache[key] = image
+        return image
+    }
 
     override var isHighlighted: Bool {
         didSet {
@@ -136,14 +149,41 @@ final class RippleComposer: UIView, UITextViewDelegate {
     private var streaming = false
     private var submitting = false
     private var awaitingRevision = -1
+    private var accentName = "deepseek"
     var focusChanged: ((Bool) -> Void)?
+    var trayChanged: ((Bool) -> Void)?
 
     // The composer and its text view are separate responders. UIKit exchanges
     // input views in one transition and keeps the editor's draft and selection.
     private var tray: UIInputView?
     private var trayDismissed: (() -> Void)?
+    var isTrayOpen: Bool { tray != nil }
     override var canBecomeFirstResponder: Bool { tray != nil }
     override var inputView: UIView? { tray }
+
+    func setAccent(_ accent: String) {
+        let normalized = accent.isEmpty ? "deepseek" : accent
+        guard normalized != accentName else { return }
+        accentName = normalized
+        applyThemeColors()
+    }
+
+    private func applyThemeColors() {
+        let palette = RippleMeta.sendPalette(for: accentName)
+        editor.tintColor = palette.cursor
+        if displayed == .send {
+            UIView.performWithoutAnimation {
+                action.setImage(SendButton.sendArtwork(fill: palette.fill, stroke: palette.foreground, traits: traitCollection), for: .normal)
+            }
+        }
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            applyThemeColors()
+        }
+    }
 
     func openTray(content: UIView, onDismiss: @escaping () -> Void) -> Bool {
         guard tray == nil, window != nil, !isHidden, !owner.isEmpty else { return false }
@@ -165,6 +205,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
             return false
         }
         trayDismissed = onDismiss
+        trayChanged?(true)
         return true
     }
 
@@ -177,6 +218,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         let notify = trayDismissed
         trayDismissed = nil
         tray = nil
+        trayChanged?(false)
         notify?()
         return true
     }
@@ -202,7 +244,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
         editor.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         editor.backgroundColor = .clear
         editor.textColor = .label
-        editor.tintColor = UIColor(RippleInk.accent)
+        editor.tintColor = RippleMeta.sendPalette(for: accentName).cursor
         editor.font = .preferredFont(forTextStyle: .body)
         editor.adjustsFontForContentSizeCategory = true
         editor.textContainer.lineFragmentPadding = 0
@@ -302,10 +344,18 @@ final class RippleComposer: UIView, UITextViewDelegate {
             action.isHidden = next == .hidden
             guard next != .hidden else { return }
             let stop = next == .stop
-            action.setImage(stop ? RippleGlyph.stop.template(size: 22) : SendButton.sendArtwork, for: .normal)
-            action.accessibilityIdentifier = stop ? "ripple.stop" : "ripple.send"
-            action.backgroundColor = stop ? .tertiarySystemFill : .clear
-            action.tintColor = .label
+            if stop {
+                action.setImage(RippleGlyph.stop.template(size: 22), for: .normal)
+                action.accessibilityIdentifier = "ripple.stop"
+                action.backgroundColor = .tertiarySystemFill
+                action.tintColor = .label
+            } else {
+                let palette = RippleMeta.sendPalette(for: accentName)
+                action.setImage(SendButton.sendArtwork(fill: palette.fill, stroke: palette.foreground, traits: traitCollection), for: .normal)
+                action.accessibilityIdentifier = "ripple.send"
+                action.backgroundColor = .clear
+                action.tintColor = .label
+            }
         }
         setNeedsLayout()
     }
@@ -511,8 +561,9 @@ final class RippleComposer: UIView, UITextViewDelegate {
         }
         guard changed || (state["revision"] as? Int ?? 0) >= revision else { return }
         let value = state["text"] as? String ?? ""
-        hint.text = voice == nil ? (state["placeholder"] as? String ?? "发消息…") : "发消息或按住说话"
-        editor.accessibilityHint = voice == nil ? nil : "轻点输入，按住说话，上滑取消"
+        let rawHint = (state["placeholder"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        hint.text = rawHint.isEmpty ? "发消息…" : rawHint
+        editor.accessibilityHint = voice == nil ? nil : "轻点输入，长按也可语音输入"
         editor.accessibilityCustomActions = voice == nil ? nil : [
             UIAccessibilityCustomAction(name: "语音输入", target: self, selector: #selector(voiceFromAccessibility))
         ]

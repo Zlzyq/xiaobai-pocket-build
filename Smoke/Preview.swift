@@ -52,6 +52,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         for glyph in RippleGlyph.allCases {
             precondition(glyph.template(size: 22).size.width > 0, "Missing icon: " + glyph.rawValue)
         }
+        verifyB67Invariants()
         if ProcessInfo.processInfo.arguments.contains("-dshOnly") {
             Task { @MainActor in await previewDesktop() }
             return true
@@ -391,6 +392,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             window.rootViewController = UIHostingController(rootView: RippleSettings(scene: scene))
             await capture("settings")
             window.overrideUserInterfaceStyle = .light
+            await capture("settings-light")
             load()
             await capture("light")
             load(true)
@@ -888,6 +890,61 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 RippleWallpaperCropper(image: cropSample, previewOpacity: 35) { _ in })
             await capture("wallpaper-cropper")
         }
+    }
+
+    private func verifyB67Invariants() {
+        let dark = UITraitCollection(userInterfaceStyle: .dark)
+        let light = UITraitCollection(userInterfaceStyle: .light)
+        let themes = ["deepseek", "mist", "daiqing", "dusk", "turquoise", "amber"]
+        var darkSwatches = Set<String>()
+        for theme in themes {
+            let p = RippleMeta.sendPalette(for: theme)
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            precondition(p.fill.resolvedColor(with: dark).getRed(&r, green: &g, blue: &b, alpha: &a) && a > 0.99)
+            darkSwatches.insert(String(format: "%.2f,%.2f,%.2f", r, g, b))
+            precondition(p.fill.resolvedColor(with: light).getRed(&r, green: &g, blue: &b, alpha: &a) && a > 0.99)
+        }
+        precondition(darkSwatches.count == themes.count, "Every theme must produce a distinct Send button color")
+        let mono = RippleMeta.sendPalette(for: "deepseek")
+        var mr: CGFloat = 0, mg: CGFloat = 0, mb: CGFloat = 0, ma: CGFloat = 0
+        mono.fill.resolvedColor(with: dark).getRed(&mr, green: &mg, blue: &mb, alpha: &ma)
+        precondition(mr > 0.95 && mg > 0.95 && mb > 0.95, "Dark monochrome Send button must be high-contrast light")
+        mono.fill.resolvedColor(with: light).getRed(&mr, green: &mg, blue: &mb, alpha: &ma)
+        precondition(mr < 0.15 && mg < 0.15 && mb < 0.15, "Light monochrome Send button must be high-contrast dark")
+        precondition(!RippleMeta.voiceCallEnabledKey.isEmpty)
+
+        // Wallpaper crop frame must match the full screen aspect ratio and remain horizontally centered.
+        let full = CGSize(width: 393, height: 852)
+        let safe = EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)
+        let crop = RippleWallpaperCropper.cropFrame(fullSize: full, safeInsets: safe)
+        precondition(abs((crop.width / crop.height) - (full.width / full.height)) < 0.02, "Crop aspect mismatch")
+        precondition(abs(crop.midX - full.width / 2) <= 1, "Crop frame must be centered")
+
+        // Quadrant pixel test: verify normalized crop coordinates map 1:1 without Y-flip or drift.
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let sample = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 200), format: format).image { ctx in
+            UIColor.red.setFill(); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 100))
+            UIColor.green.setFill(); ctx.fill(CGRect(x: 100, y: 0, width: 100, height: 100))
+            UIColor.blue.setFill(); ctx.fill(CGRect(x: 0, y: 100, width: 100, height: 100))
+            UIColor.yellow.setFill(); ctx.fill(CGRect(x: 100, y: 100, width: 100, height: 100))
+        }
+        guard let croppedData = RippleWallpaperCropper.renderCroppedJPEG(
+            image: sample,
+            normalizedCrop: CGRect(x: 0.5, y: 0.5, width: 0.5, height: 0.5)
+        ), let decoded = UIImage(data: croppedData), let cg = decoded.cgImage else {
+            fatalError("Wallpaper crop export failed")
+        }
+        precondition(cg.width == 100 && cg.height == 100, "Unexpected cropped size \(cg.width)x\(cg.height)")
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let probeCtx = CGContext(
+            data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { fatalError("Missing pixel probe context") }
+        probeCtx.draw(cg, in: CGRect(x: -50, y: -50, width: 100, height: 100))
+        precondition(pixel[0] > 200 && pixel[1] > 200 && pixel[2] < 60, "Cropped quadrant color drift: \(pixel)")
     }
 
     private func timeline(in view: UIView) -> UIScrollView? {

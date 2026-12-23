@@ -41,6 +41,18 @@ final class RippleDocument: NSObject, QLPreviewControllerDataSource {
 
 private final class DocumentPreview: QLPreviewController {
     var document: RippleDocument?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        view.isOpaque = true
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        view.backgroundColor = .systemBackground
+        view.isOpaque = true
+    }
 }
 
 extension WebViewController {
@@ -121,9 +133,14 @@ extension WebViewController {
                     let shareOnly = load?.shareOnly == true
                     if let ticket { load?.finish(ticket) }
                     if ticket != nil && !shareOnly && QLPreviewController.canPreview(file as NSURL) {
+                        self.view.endEditing(true)
+                        presenter.view.endEditing(true)
                         let sheet = DocumentPreview()
                         sheet.document = RippleDocument(file: file)
                         sheet.dataSource = sheet.document
+                        sheet.modalPresentationStyle = .fullScreen
+                        sheet.overrideUserInterfaceStyle = self.overrideUserInterfaceStyle
+                        sheet.view.backgroundColor = .systemBackground
                         presenter.present(sheet, animated: true)
                         return
                     }
