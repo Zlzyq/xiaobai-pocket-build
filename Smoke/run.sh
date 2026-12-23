@@ -6,8 +6,6 @@ devices = [d for runtime in json.load(sys.stdin)["devices"].values() for d in ru
 preferred = [d for d in devices if d["name"].startswith(("iPhone 17", "iPhone 16"))]
 print((preferred or devices)[0]["udid"])
 ')
-xcrun simctl boot "$UDID"
-trap 'xcrun simctl shutdown "$UDID"' EXIT
 APP="$PWD/Preview.app"
 mkdir -p "$APP" previews
 cat > "$APP/Info.plist" <<'EOF'
@@ -25,7 +23,9 @@ cat > "$APP/Info.plist" <<'EOF'
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 </dict></plist>
 EOF
-xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 \
+# Compile the fixtures once before booting CoreSimulator to avoid competing for RAM.
+echo "Compiling native fixtures for $(uname -m)"
+xcrun --sdk iphonesimulator swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 5 \
     -target "$(uname -m)-apple-ios16.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
     XiaoBaiPocket/Ripple{History,Controls,Scene,Composer,Chat,Timeline,Library,Settings,Picker,Markdown,Activity,LaunchEntry,Drawing,TaskNotice}.swift \
     XiaoBaiPocket/RippleUsage.swift XiaoBaiPocket/RippleVoiceBackdrop.swift \
@@ -33,6 +33,9 @@ xcrun --sdk iphonesimulator swiftc -parse-as-library -swift-version 5 \
     XiaoBaiPocket/LaunchAnimationView.swift Smoke/Preview.swift -o "$APP/Preview"
 cp XiaoBaiPocket/voices.json "$APP/voices.json"
 codesign --force -s - "$APP"
+echo "Booting simulator for the regression suite"
+xcrun simctl boot "$UDID"
+trap 'xcrun simctl shutdown "$UDID"' EXIT
 xcrun simctl bootstatus "$UDID" -b
 # Isolate each preview run so leftover ready markers and PNGs cannot pass a failed launch.
 xcrun simctl install "$UDID" "$APP"
@@ -60,6 +63,7 @@ done
 if test -s "$RESULTS/viewport.txt"; then cat "$RESULTS/viewport.txt"; fi
 if ! test -f "$RESULTS/ready"; then
   tail -40 preview-stderr.log || true
+  if compgen -G "$RESULTS/*.png" > /dev/null; then cp "$RESULTS/"*.png previews/; fi
   xcrun simctl spawn "$UDID" log show --last 3m --predicate 'process == "Preview" AND (messageType == error OR messageType == fault)' --style compact | tail -30 || true
   exit 1
 fi

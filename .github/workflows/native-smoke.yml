@@ -10,7 +10,7 @@ on:
 jobs:
   preview:
     runs-on: macos-26-intel
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -25,5 +25,7 @@ jobs:
         if: always()
         with:
           name: Native-Previews
-          path: previews/*.png
+          path: |
+            previews/*.png
+            previews/keyboard.csv
           retention-days: 1
