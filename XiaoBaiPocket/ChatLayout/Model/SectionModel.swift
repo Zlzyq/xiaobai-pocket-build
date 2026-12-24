@@ -53,12 +53,12 @@ struct SectionModel<Layout: ChatLayoutRepresentation> {
     }
 
     init(
-        id: UInt64 = ModelIdentifierGenerator.make(),
+        id: UInt64? = nil,
         interSectionSpacing: CGFloat,
         items: ContiguousArray<ItemModel> = [],
         collectionLayout: Layout
     ) {
-        self.id = id
+        self.id = id ?? ModelIdentifierGenerator.make()
         self.interSectionSpacing = interSectionSpacing
         self.items = items
         self.collectionLayout = collectionLayout

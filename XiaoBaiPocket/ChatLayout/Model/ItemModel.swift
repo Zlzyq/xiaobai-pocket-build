@@ -56,8 +56,8 @@ struct ItemModel {
         CGRect(origin: CGPoint(x: 0, y: offsetY), size: size)
     }
 
-    init(id: UInt64 = ModelIdentifierGenerator.make(), with configuration: Configuration) {
-        self.id = id
+    init(id: UInt64? = nil, with configuration: Configuration) {
+        self.id = id ?? ModelIdentifierGenerator.make()
         alignment = configuration.alignment
         preferredSize = configuration.preferredSize
         interItemSpacing = configuration.interItemSpacing
