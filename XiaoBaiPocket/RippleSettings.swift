@@ -14,6 +14,7 @@ struct RippleSettings: View {
     @State private var notificationsDenied = false
     @Environment(\.scenePhase) private var phase
     @AppStorage("ripple.voice.release") private var releaseSends = true
+    @AppStorage(RippleSpeechMode.storageKey) private var speechModeRaw = RippleSpeechMode.cloud.rawValue
     @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
     @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
     @AppStorage("ripple.progress.expand") private var expandProgress = true
@@ -147,6 +148,7 @@ struct RippleSettings: View {
         case "hand.raised": return .indigo
         case "chart.line.uptrend.xyaxis", "bell.fill": return .orange
         case "link", "terminal", "phone": return .green
+        case "mic.fill": return .blue
         default: return .blue
         }
     }
@@ -272,6 +274,7 @@ struct RippleSettings: View {
         }
         .tint(Color(uiColor: .systemGreen))
         .accessibilityIdentifier("ripple.settings.voiceCall")
+        speechRecognitionSettings
         Toggle(isOn: $releaseSends) {
             rowLabel("语音松手发送", "waveform")
         }
@@ -280,6 +283,56 @@ struct RippleSettings: View {
         if !scene.local && meta.mode != "muse" {
             progressSettings
         }
+    }
+
+    private var selectedSpeechMode: RippleSpeechMode {
+        RippleSpeechMode(rawValue: speechModeRaw) ?? .cloud
+    }
+
+    private var speechRecognitionSettings: some View {
+        NavigationLink {
+            Form {
+                Section {
+                    ForEach(RippleSpeechMode.allCases) { mode in
+                        Button {
+                            RippleHaptic.selection()
+                            speechModeRaw = mode.rawValue
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(mode.title)
+                                        .font(.body)
+                                        .foregroundStyle(Color(uiColor: .label))
+                                    Text(mode.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(Color(uiColor: .secondaryLabel))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer(minLength: 8)
+                                if selectedSpeechMode == mode {
+                                    Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.top, 2)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedSpeechMode == mode ? [.isSelected] : [])
+                    }
+                } header: {
+                    Text("识别引擎")
+                } footer: {
+                    Text("默认使用云端高精度转写并同步提供实时预览，临时录音转写后立即清理；云端未配置或网络波动时自动回退 Apple 联网识别。")
+                }
+            }
+            .navigationTitle("语音识别")
+        } label: {
+            rowLabel("语音识别", "mic.fill", selectedSpeechMode.shortTitle)
+        }
+        .accessibilityIdentifier("ripple.settings.speechMode")
     }
 
     private var progressSettings: some View {

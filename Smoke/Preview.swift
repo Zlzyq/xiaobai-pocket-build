@@ -1271,6 +1271,33 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         let afterGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
         precondition(abs(cv.contentOffset.y - lockedY) <= 2 && afterGap > 200, "Reading position jumped on completion: offset=\(cv.contentOffset.y) locked=\(lockedY) gap=\(afterGap)")
 
+        // 3b. B71 Manual scroll to bottom (without tapping ↓) + keyboard rising must push bottom messages up.
+        let manualBottomY = max(-cv.adjustedContentInset.top, cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.height - 10)
+        cv.setContentOffset(CGPoint(x: 0, y: manualBottomY), animated: false)
+        cv.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        chatHost.additionalSafeAreaInsets.bottom = 280
+        window?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let kbPushGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
+        precondition(abs(kbPushGap) <= 2, "Manual scroll to bottom did not push up on keyboard rise: gap=\(kbPushGap)")
+        chatHost.additionalSafeAreaInsets.bottom = 0
+        window?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // 3c. B71 Hybrid speech mode defaults to cloud, persists cleanly, and VAD threshold stays sensitive.
+        let speechDefaults = UserDefaults.standard
+        let savedSpeechMode = speechDefaults.string(forKey: RippleSpeechMode.storageKey)
+        speechDefaults.removeObject(forKey: RippleSpeechMode.storageKey)
+        precondition(RippleSpeechMode.current == .cloud, "Default speech mode must be .cloud")
+        RippleSpeechMode.current = .appleCloud
+        precondition(RippleSpeechMode.current == .appleCloud, "Speech mode did not persist")
+        RippleSpeechMode.current = .onDevice
+        precondition(RippleSpeechMode.current == .onDevice)
+        if let savedSpeechMode { speechDefaults.set(savedSpeechMode, forKey: RippleSpeechMode.storageKey) }
+        else { speechDefaults.removeObject(forKey: RippleSpeechMode.storageKey) }
+        precondition(RippleVADConfig().speechThreshold <= 0.16, "Voice call VAD threshold too insensitive")
+
         // 4. B70 Apple swift-markdown GFM nested lists, strikethrough, inline code & rich table cells.
         let nested = """
         - 外层 **加粗**

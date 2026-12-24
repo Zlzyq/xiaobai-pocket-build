@@ -148,6 +148,62 @@ struct RippleWatch: Decodable, Equatable {
     var receipt, title: String?
 }
 
+/// Industry-standard hybrid speech engine preference shared across dictation,
+/// voice calls, Settings, and Preview targets.
+enum RippleSpeechMode: String, CaseIterable, Identifiable {
+    /// Dual-track: upload audio to server `/api/stt` (SenseVoice / Whisper) while
+    /// streaming Apple online captions, with seamless Apple online fallback.
+    case cloud
+    /// Apple server-assisted online recognition (`requiresOnDeviceRecognition = false`).
+    case appleCloud
+    /// Pure Apple on-device offline recognition (`requiresOnDeviceRecognition = true`).
+    case onDevice
+
+    static let storageKey = "ripple.speech.mode"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cloud: return "云端高精度（推荐）"
+        case .appleCloud: return "Apple 联网识别"
+        case .onDevice: return "仅本机离线"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .cloud: return "云端高精度"
+        case .appleCloud: return "Apple 联网"
+        case .onDevice: return "本机离线"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .cloud:
+            return "松手后由云端模型（SenseVoice / Whisper）精转，轻声、方言和长句更灵敏准确；云端不可用时自动无缝回退 Apple 联网识别。"
+        case .appleCloud:
+            return "使用 Apple 云端语音识别，比本机离线更灵敏，支持实时上屏与自动标点。"
+        case .onDevice:
+            return "语音仅在本机识别，不上传音频，适合断网或注重离线隐私时使用。"
+        }
+    }
+
+    static var current: RippleSpeechMode {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: storageKey),
+                  let mode = RippleSpeechMode(rawValue: raw) else {
+                return .cloud
+            }
+            return mode
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: storageKey)
+        }
+    }
+}
+
 struct RippleArchiveResult: Decodable {
     let ticket, error: String
     let restored: Bool

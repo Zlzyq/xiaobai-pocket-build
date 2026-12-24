@@ -332,6 +332,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var dragStartOffsetY: CGFloat = 0
     private var lastDragOffsetY: CGFloat = 0
     private var downwardDragPoints: CGFloat = 0
+    private var upwardDragPoints: CGFloat = 0
+    private var reachedBottomDuringGesture = false
     private var isProgrammaticScroll = false
     private var pendingReconfigureIDs = Set<TimelineItemID>()
     private var reconfigureScheduled = false
@@ -427,9 +429,11 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             chatLayout.settings.additionalInsets = desiredInsets
         }
 
+        let prevHeight = lastBoundsHeight
+        let prevInset = lastAdjustedInset
         let widthChanged = abs(width - lastBoundsWidth) > 0.5
-        let heightChanged = abs(height - lastBoundsHeight) > 0.5
-        let insetChanged = collectionView.adjustedContentInset != lastAdjustedInset
+        let heightChanged = abs(height - prevHeight) > 0.5
+        let insetChanged = collectionView.adjustedContentInset != prevInset
         lastBoundsWidth = width
         lastBoundsHeight = height
         lastAdjustedInset = collectionView.adjustedContentInset
@@ -450,9 +454,26 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             return
         }
 
+        // When the keyboard rises or composer grows while the reader is already
+        // visually at the bottom (including after manually scrolling down without
+        // tapping the return arrow), re-pin and push the bottom messages above the bar.
+        let viewportShrank = (prevHeight > 1 && height < prevHeight - 0.5) ||
+            (collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5)
+        let wasVisuallyAtBottom: Bool = {
+            guard prevHeight > 1 else { return false }
+            let prevMinY = -prevInset.top
+            let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - prevHeight)
+            let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
+            return prevGap <= 36
+        }()
+        if viewportShrank && !follow.pinned && wasVisuallyAtBottom && !itemOrder.isEmpty {
+            follow.resume(explicit: true)
+            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+        }
+
         // Keep the latest message pinned cleanly across keyboard transitions,
         // safe-area bar updates, dock height changes, and rotation when follow is active.
-        if (heightChanged || widthChanged || insetChanged) && follow.pinned && !isUserInteracting && !itemOrder.isEmpty {
+        if (heightChanged || widthChanged || insetChanged) && follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
             if widthChanged {
                 collectionView.layoutIfNeeded()
             }
@@ -465,9 +486,20 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         guard isViewLoaded, collectionView.bounds.height > 1 else { return }
-        if collectionView.adjustedContentInset != lastAdjustedInset {
+        let prevInset = lastAdjustedInset
+        if collectionView.adjustedContentInset != prevInset {
+            let insetGrew = collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5
+            if insetGrew && !follow.pinned && !itemOrder.isEmpty {
+                let prevMinY = -prevInset.top
+                let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - collectionView.bounds.height)
+                let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
+                if prevGap <= 36 {
+                    follow.resume(explicit: true)
+                    chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+                }
+            }
             lastAdjustedInset = collectionView.adjustedContentInset
-            if follow.pinned && !isUserInteracting && !itemOrder.isEmpty {
+            if follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
                 anchorToBottomSynchronously()
             } else {
                 syncMetricsFromScrollView()
@@ -542,6 +574,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             pendingFocusID = nil
             isUserInteracting = false
             downwardDragPoints = 0
+            upwardDragPoints = 0
+            reachedBottomDuringGesture = false
             follow.resetForConversation(liveID: liveID)
         } else {
             follow.track(liveID)
@@ -871,12 +905,18 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     }
 
     private func applyDockInset(_ inset: CGFloat) {
-        let wasPinned = follow.pinned && !isUserInteracting
+        let grew = inset > collectionView.contentInset.bottom + 0.5
+        let wasAtBottom = collectionView.bounds.height > 1 && distanceToBottom() <= 36
+        if grew && !follow.pinned && wasAtBottom && !itemOrder.isEmpty {
+            follow.resume(explicit: true)
+            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+        }
+        let shouldPin = follow.pinned && (!isUserInteracting || reachedBottomDuringGesture)
         isProgrammaticScroll = true
         collectionView.contentInset.bottom = inset
         collectionView.verticalScrollIndicatorInsets.bottom = inset
         isProgrammaticScroll = false
-        if wasPinned && !itemOrder.isEmpty && collectionView.bounds.height > 1 {
+        if shouldPin && !itemOrder.isEmpty && collectionView.bounds.height > 1 {
             anchorToBottomSynchronously()
         } else {
             syncMetricsFromScrollView()
@@ -969,9 +1009,13 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         dragStartOffsetY = scrollView.contentOffset.y
         lastDragOffsetY = scrollView.contentOffset.y
         downwardDragPoints = 0
-        // If finger already started pulling content downward (reading older history), pause immediately.
+        upwardDragPoints = 0
+        reachedBottomDuringGesture = false
+        // Only pause immediately if pulling upward away from the bottom (not rubber-banding at bottom).
         let pan = scrollView.panGestureRecognizer
-        if pan.translation(in: scrollView).y > 0.5 || pan.velocity(in: scrollView).y > 10 {
+        let maxY = maxOffsetY()
+        if (pan.translation(in: scrollView).y > 0.5 || pan.velocity(in: scrollView).y > 10) &&
+           scrollView.contentOffset.y < maxY - 2 {
             follow.pause()
             chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
         }
@@ -986,24 +1030,41 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard !isProgrammaticScroll else { return }
         let currentY = scrollView.contentOffset.y
-        let gap = distanceToBottom()
+        let maxY = maxOffsetY()
+        let gap = max(0, maxY - currentY)
 
         if scrollView.isDragging || scrollView.isTracking {
             let delta = currentY - lastDragOffsetY
-            if delta < -0.5 {
-                // Any upward scroll (straight, diagonal, or scrollbar drag) pauses auto-follow immediately.
+            if delta < -0.5 && currentY < maxY - 2 {
+                // Genuine upward scroll into history (ignore bottom overscroll rubber-band rebound).
+                upwardDragPoints += -delta
                 downwardDragPoints = 0
+                reachedBottomDuringGesture = false
                 if follow.pinned {
                     follow.pause()
                     chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
                 }
             } else if delta > 0.5 {
                 downwardDragPoints += delta
+                if gap <= 24 {
+                    reachedBottomDuringGesture = true
+                }
             }
             lastDragOffsetY = currentY
-        } else if scrollView.isDecelerating && follow.pinned && gap > 16 {
-            follow.pause()
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
+        } else if scrollView.isDecelerating {
+            if downwardDragPoints >= 4 && gap <= 24 {
+                reachedBottomDuringGesture = true
+            } else if follow.pinned && gap > 24 && upwardDragPoints > 4 {
+                follow.pause()
+                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
+            }
+        }
+
+        // Re-pin promptly once a manual downward scroll reaches the physical bottom
+        // so immediately tapping the composer pushes messages up without waiting for full settle.
+        if !follow.pinned && reachedBottomDuringGesture && gap <= 4 && !scrollView.isDragging {
+            follow.resume(explicit: true)
+            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
         }
 
         syncMetricsFromScrollView()
@@ -1023,12 +1084,14 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         isUserInteracting = false
         let gap = distanceToBottom()
         let netDownward = scrollView.contentOffset.y - dragStartOffsetY
-        // Only resume auto-follow if the reader deliberately scrolled downward to the physical end.
-        if !follow.pinned && downwardDragPoints >= 12 && netDownward >= 8 && gap <= 2 && follow.canScroll {
+        // Re-pin whenever the reader manually scrolled down to the bottom (tolerating rubber-band settle).
+        if !follow.pinned && gap <= 28 && (reachedBottomDuringGesture || downwardDragPoints >= 6 || netDownward >= 4 || gap <= 4) && follow.canScroll {
             follow.resume(explicit: true)
             chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
         }
         downwardDragPoints = 0
+        upwardDragPoints = 0
+        reachedBottomDuringGesture = false
         syncMetricsFromScrollView()
     }
 

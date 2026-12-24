@@ -44,6 +44,14 @@ jobs:
             "$XG_DIR/xcodegen/bin/xcodegen" generate
           fi
 
+      - name: Cache SwiftPM source packages
+        uses: actions/cache@v4
+        with:
+          path: build/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
       - name: Build unsigned Release iphoneos app
         run: |
           set -uo pipefail
@@ -55,6 +63,7 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            -clonedSourcePackagesDirPath build/SourcePackages \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \

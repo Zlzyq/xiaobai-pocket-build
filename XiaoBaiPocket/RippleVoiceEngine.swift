@@ -196,10 +196,10 @@ final class RippleSentenceChunker {
 // MARK: - VAD Endpointing Detector (Speech Start / Silence Finish / Optional Barge-In)
 
 struct RippleVADConfig {
-    var speechThreshold: Double = 0.24
-    var bargeInThreshold: Double = 0.42
+    var speechThreshold: Double = 0.15
+    var bargeInThreshold: Double = 0.40
     var silenceHangover: TimeInterval = 0.95
-    var minSpeechDuration: TimeInterval = 0.28
+    var minSpeechDuration: TimeInterval = 0.22
 }
 
 final class RippleVADDetector {
@@ -580,9 +580,12 @@ final class RippleAppleASREngine: NSObject, RippleASREngining {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
             req.taskHint = .dictation
-            let onDevice = rec.supportsOnDeviceRecognition
-            if onDevice {
-                req.requiresOnDeviceRecognition = true
+            req.addsPunctuation = true
+            let speechMode = RippleSpeechMode.current
+            let onDevice = (speechMode == .onDevice) && rec.supportsOnDeviceRecognition
+            req.requiresOnDeviceRecognition = onDevice
+            if locale.lowercased().hasPrefix("zh") {
+                req.contextualStrings = ["小白", "酒馆", "人物卡", "工作区", "DeepSeek", "Ripple", "白璃", "星霜书屋"]
             }
             request = req
             engine = audio

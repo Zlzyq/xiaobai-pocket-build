@@ -76,7 +76,7 @@ final class WebViewController: UIViewController {
         "__onNativeSpeechError", "__onNativeSpeechReady", "__onNativeSpeechEnd"
     ]
 
-    private lazy var speech = SpeechCapture { [weak self] callback, value, id in
+    private lazy var speech = SpeechCapture(serverOrigin: { [weak self] in self?.resolvedServerURL() }) { [weak self] callback, value, id in
         guard Self.allowedSpeechCallbacks.contains(callback),
               let data = try? JSONSerialization.data(withJSONObject: [value, id]),
               let args = String(data: data, encoding: .utf8) else { return }
@@ -273,6 +273,7 @@ final class WebViewController: UIViewController {
             window.__XIAOBAI_NATIVE_RECENT_PHOTOS__ = true;
             window.__XIAOBAI_NATIVE_SPEECH__ = true;
             window.__XIAOBAI_SPEECH_VERSION__ = 2;
+            window.__RIPPLE_CLOUD_SPEECH__ = 1;
             if (document.documentElement) {
               document.documentElement.classList.add('native-ios-app');
               \(bootBgLine)
@@ -1243,6 +1244,47 @@ extension WebViewController: WKScriptMessageHandler {
                         popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 60, width: 1, height: 1)
                     }
                     presenter.present(activity, animated: true)
+                }
+            }
+
+        case "shareTextFile":
+            guard let content = body["content"] as? String,
+                  content.utf8.count <= 16_000_000 else { return }
+            let rawName = (body["filename"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "export.txt"
+            let safeName = Self.sanitizedFilename(rawName)
+            let isBase64 = (body["base64"] as? Bool) == true
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let data: Data?
+                if isBase64 {
+                    data = Data(base64Encoded: content)
+                } else {
+                    data = content.data(using: .utf8)
+                }
+                guard let data, data.count <= 16_000_000 else { return }
+                let files = FileManager.default
+                let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                let file = folder.appendingPathComponent(safeName)
+                do {
+                    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                    try data.write(to: file, options: [.atomic])
+                } catch {
+                    try? files.removeItem(at: folder)
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    guard let self, let presenter = self.topPresenter else {
+                        try? files.removeItem(at: folder)
+                        return
+                    }
+                    let sheet = UIActivityViewController(activityItems: [file], applicationActivities: nil)
+                    sheet.completionWithItemsHandler = { _, _, _, _ in try? files.removeItem(at: folder) }
+                    if let popover = sheet.popoverPresentationController {
+                        popover.sourceView = presenter.view
+                        let safe = presenter.view.safeAreaLayoutGuide.layoutFrame
+                        popover.sourceRect = CGRect(x: safe.midX, y: max(safe.minY + 1, safe.maxY - 24), width: 1, height: 1)
+                        popover.permittedArrowDirections = [.down]
+                    }
+                    presenter.present(sheet, animated: true)
                 }
             }
 

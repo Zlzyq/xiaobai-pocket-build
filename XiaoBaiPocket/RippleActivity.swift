@@ -105,6 +105,7 @@ private struct ActivityDetailTextView: UIViewRepresentable {
         view.showsHorizontalScrollIndicator = false
         view.showsVerticalScrollIndicator = true
         view.backgroundColor = .clear
+        view.contentInsetAdjustmentBehavior = .never
         view.dataDetectorTypes = []
         view.adjustsFontForContentSizeCategory = true
         view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
