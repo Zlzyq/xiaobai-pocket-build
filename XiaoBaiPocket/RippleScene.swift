@@ -749,7 +749,14 @@ struct RippleCropPayload: Identifiable {
             }
         }
         if let rows = patch.recent {
-            let batch = Array(rows.prefix(24))
+            // A selection change carries only stable IDs. Keep the bytes
+            // through a pending decode, including rapid successive taps.
+            let previous = recent
+            var batch = Array(rows.prefix(24))
+            for i in batch.indices where batch[i].detail == nil {
+                let identifier = batch[i].id
+                batch[i].detail = previous.first { $0.id == identifier }?.detail
+            }
             recent = batch
             recentBatchID += 1
             let currentBatch = recentBatchID

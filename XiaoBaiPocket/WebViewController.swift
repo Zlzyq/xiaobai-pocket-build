@@ -257,6 +257,7 @@ final class WebViewController: UIViewController {
             window.__RIPPLE_MESSAGE_MENU__ = 1;
             window.__RIPPLE_DELTA__ = 1;
             window.__RIPPLE_TEXT_APPEND__ = 1;
+            window.__RIPPLE_RECENT_IDS__ = 1;
             window.__RIPPLE_RECEIPTS__ = 1;
             window.__RIPPLE_TASK_LINKS__ = 1;
             window.__RIPPLE_VOICE_SEND__ = \(UserDefaults.standard.object(forKey: "ripple.voice.release") as? Bool == false ? 0 : 1);
