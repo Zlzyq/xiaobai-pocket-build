@@ -1272,9 +1272,14 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(abs(cv.contentOffset.y - lockedY) <= 2 && afterGap > 200, "Reading position jumped on completion: offset=\(cv.contentOffset.y) locked=\(lockedY) gap=\(afterGap)")
 
         // 3b. B71 Manual scroll to bottom (without tapping ↓) + keyboard rising must push bottom messages up.
-        let manualBottomY = max(-cv.adjustedContentInset.top, cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.height - 10)
-        cv.setContentOffset(CGPoint(x: 0, y: manualBottomY), animated: false)
-        cv.layoutIfNeeded()
+        // Settle twice so newly-streamed off-screen bottom cells finish self-sizing before simulating keyboard rise.
+        for _ in 0..<3 {
+            let manualBottomY = max(-cv.adjustedContentInset.top, cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.height - 10)
+            cv.setContentOffset(CGPoint(x: 0, y: manualBottomY), animated: false)
+            cv.layoutIfNeeded()
+        }
+        let preKbGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
+        precondition(preKbGap <= 20, "Manual bottom fixture did not settle near bottom: preKbGap=\(preKbGap)")
         try? await Task.sleep(nanoseconds: 120_000_000)
         chatHost.additionalSafeAreaInsets.bottom = 280
         window?.layoutIfNeeded()

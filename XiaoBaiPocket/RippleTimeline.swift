@@ -337,6 +337,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var isProgrammaticScroll = false
     private var pendingReconfigureIDs = Set<TimelineItemID>()
     private var reconfigureScheduled = false
+    private var keyboardObserver: NSObjectProtocol?
 
     private var latestMeta: RippleMeta
     private var latestLines: [RippleLine] = []
@@ -415,6 +416,30 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             cell.configure(view: self.makeCellView(for: sig), parent: self)
             return cell
         })
+
+        // Pre-pin BEFORE UIKit's keyboard spring animation starts whenever the reader
+        // is visually at the bottom (including after manually scrolling down without
+        // tapping ↓), so messages push up in 120Hz lockstep with the keyboard.
+        keyboardObserver = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isViewLoaded, self.collectionView.bounds.height > 1,
+                      !self.follow.pinned, !self.itemOrder.isEmpty else { return }
+                if self.distanceToBottom() <= 64 {
+                    self.follow.resume(explicit: true)
+                    self.chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let keyboardObserver {
+            NotificationCenter.default.removeObserver(keyboardObserver)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -464,7 +489,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             let prevMinY = -prevInset.top
             let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - prevHeight)
             let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
-            return prevGap <= 36
+            return prevGap <= 64
         }()
         if viewportShrank && !follow.pinned && wasVisuallyAtBottom && !itemOrder.isEmpty {
             follow.resume(explicit: true)
@@ -493,7 +518,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                 let prevMinY = -prevInset.top
                 let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - collectionView.bounds.height)
                 let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
-                if prevGap <= 36 {
+                if prevGap <= 64 {
                     follow.resume(explicit: true)
                     chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
                 }
@@ -906,7 +931,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
 
     private func applyDockInset(_ inset: CGFloat) {
         let grew = inset > collectionView.contentInset.bottom + 0.5
-        let wasAtBottom = collectionView.bounds.height > 1 && distanceToBottom() <= 36
+        let wasAtBottom = collectionView.bounds.height > 1 && distanceToBottom() <= 64
         if grew && !follow.pinned && wasAtBottom && !itemOrder.isEmpty {
             follow.resume(explicit: true)
             chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
@@ -1084,8 +1109,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         isUserInteracting = false
         let gap = distanceToBottom()
         let netDownward = scrollView.contentOffset.y - dragStartOffsetY
-        // Re-pin whenever the reader manually scrolled down to the bottom (tolerating rubber-band settle).
-        if !follow.pinned && gap <= 28 && (reachedBottomDuringGesture || downwardDragPoints >= 6 || netDownward >= 4 || gap <= 4) && follow.canScroll {
+        // Re-pin whenever the reader manually scrolled down to the bottom (tolerating rubber-band settle & bottom padding).
+        if !follow.pinned && gap <= 44 && (reachedBottomDuringGesture || downwardDragPoints >= 6 || netDownward >= 4 || gap <= 8) && follow.canScroll {
             follow.resume(explicit: true)
             chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
         }
