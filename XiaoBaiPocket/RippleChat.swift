@@ -479,26 +479,21 @@ struct RippleChat: View {
     }
 
     private func transcript(_ meta: RippleMeta) -> some View {
-        // A cache hit and its authoritative update share the same timeline.
-        // Only switching conversations should restart scrolling or fade in.
-        let page = scene.generation
+        // Keep the UICollectionView alive across conversation switches so
+        // ChatLayout reloads and lands cleanly on the last message without
+        // SwiftUI spring-transition blank frames.
         let clearGlass = meta.photo == true
         return ZStack {
-            Group {
-                if meta.loadingHistory == true && scene.lines.isEmpty && !meta.streaming {
-                    Color.clear.accessibilityLabel("正在同步对话")
-                } else if scene.lines.isEmpty && !meta.streaming && !meta.approval && meta.queued.isEmpty && (scene.local || meta.wait.isEmpty) {
-                    RippleHome(scene: scene, meta: meta)
-                } else {
-                    RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
-                                   revision: scene.revision, focus: scene.focus)
-                }
+            if meta.loadingHistory == true && scene.lines.isEmpty && !meta.streaming {
+                Color.clear.accessibilityLabel("正在同步对话")
+            } else if scene.lines.isEmpty && !meta.streaming && !meta.approval && meta.queued.isEmpty && (scene.local || meta.wait.isEmpty) {
+                RippleHome(scene: scene, meta: meta)
+            } else {
+                RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
+                               revision: scene.revision, focus: scene.focus)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .id(page)
-            .transition(.opacity)
         }
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.90), value: page)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .rippleSafeAreaBar(edge: .top, spacing: 0) {
             VStack(spacing: 6) {
                 if meta.mode == "muse" {
@@ -1754,7 +1749,17 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
                 .offset(x: reveal)
                 .accessibilityHidden(drawer)
                 .allowsHitTesting(!drawer)
-                .simultaneousGesture(edgeSwipe(), including: !drawer && enabled ? .all : .subviews)
+            // Keep vertical chat touches 100% native to UICollectionView; only
+            // attach the edge drag recognizer to a narrow leading strip away from top/bottom buttons.
+            if !drawer && enabled {
+                Color.clear
+                    .frame(width: 20)
+                    .frame(maxHeight: .infinity)
+                    .padding(.vertical, 92)
+                    .contentShape(Rectangle())
+                    .gesture(edgeSwipe())
+                    .accessibilityHidden(true)
+            }
             if drawer || drag > 0 {
                 Color.black.opacity(0.28 * Double(reveal / max(1, side)))
                     .ignoresSafeArea().onTapGesture { onToggle(false) }

@@ -16,7 +16,7 @@ cat > "$APP/Info.plist" <<'EOF'
 <key>CFBundleName</key><string>Preview</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>67</string>
+<key>CFBundleVersion</key><string>69.8</string>
 <key>CADisableMinimumFrameDurationOnPhone</key><true/>
 <key>MinimumOSVersion</key><string>16.0</string>
 <key>UILaunchScreen</key><dict/>
@@ -27,6 +27,7 @@ EOF
 echo "Compiling native fixtures for $(uname -m)"
 xcrun --sdk iphonesimulator swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 5 \
     -target "$(uname -m)-apple-ios16.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+    XiaoBaiPocket/ChatLayout/*.swift XiaoBaiPocket/ChatLayout/Extensions/*.swift XiaoBaiPocket/ChatLayout/Model/*.swift \
     XiaoBaiPocket/Ripple{History,Controls,Scene,Composer,Chat,Timeline,Library,Settings,Picker,Markdown,Activity,LaunchEntry,Drawing,TaskNotice}.swift \
     XiaoBaiPocket/RippleUsage.swift XiaoBaiPocket/RippleVoiceBackdrop.swift \
     XiaoBaiPocket/RippleVoiceKit.swift XiaoBaiPocket/RippleVoiceEngine.swift XiaoBaiPocket/DirectDownload.swift \

@@ -1,0 +1,1319 @@
+//
+// ChatLayout
+// StateController.swift
+// https://github.com/ekazaev/ChatLayout
+//
+// Created by Eugene Kazaev in 2020-2026.
+// Distributed under the MIT license.
+//
+// Become a sponsor:
+// https://github.com/sponsors/ekazaev
+//
+
+import Foundation
+import UIKit
+
+/// This protocol exists only to serve an ability to unit test `StateController`.
+@MainActor
+protocol ChatLayoutRepresentation: AnyObject, Sendable {
+    var settings: ChatLayoutSettings { get }
+
+    var viewSize: CGSize { get }
+
+    var visibleBounds: CGRect { get }
+
+    var layoutFrame: CGRect { get }
+
+    var adjustedContentInset: UIEdgeInsets { get }
+
+    var keepContentOffsetAtBottomOnBatchUpdates: Bool { get }
+
+    var keepContentAtBottomOfVisibleArea: Bool { get }
+
+    var processOnlyVisibleItemsOnAnimatedBatchUpdates: Bool { get }
+
+    func numberOfItems(in section: Int) -> Int
+
+    func configuration(at indexPath: IndexPath) -> ItemModel.Configuration
+
+    func interSectionSpacing(at sectionIndex: Int) -> CGFloat
+}
+
+@MainActor
+final class StateController<Layout: ChatLayoutRepresentation> {
+    /// Helps to reduce the amount of looses in bridging calls to objc `UICollectionView` getter methods.
+    @MainActor
+    struct AdditionalLayoutAttributes {
+        fileprivate let additionalInsets: UIEdgeInsets
+
+        fileprivate let viewSize: CGSize
+
+        fileprivate let adjustedContentInsets: UIEdgeInsets
+
+        fileprivate let visibleBounds: CGRect
+
+        fileprivate let layoutFrame: CGRect
+
+        fileprivate init(_ layoutRepresentation: ChatLayoutRepresentation) {
+            viewSize = layoutRepresentation.viewSize
+            adjustedContentInsets = layoutRepresentation.adjustedContentInset
+            visibleBounds = layoutRepresentation.visibleBounds
+            layoutFrame = layoutRepresentation.layoutFrame
+            additionalInsets = layoutRepresentation.settings.additionalInsets
+        }
+    }
+
+    private struct ItemToRestore {
+        var globalIndex: Int
+        var offset: CGFloat
+    }
+
+    private enum GlobalIndexModel {
+        case beforeUpdate
+        case model(LayoutModel<Layout>)
+
+        var layout: LayoutModel<Layout>? {
+            guard case let .model(layout) = self else {
+                return nil
+            }
+            return layout
+        }
+    }
+
+    private enum CompensatingAction {
+        case insert(spacing: CGFloat)
+        case delete(spacing: CGFloat)
+        case frameUpdate(previousFrame: CGRect, newFrame: CGRect, previousSpacing: CGFloat, newSpacing: CGFloat)
+    }
+
+    private enum TraverseState {
+        case notFound
+        case found
+        case done
+    }
+
+    /// This thing exists here as `UICollectionView` calls `targetContentOffset(forProposedContentOffset proposedContentOffset: CGPoint)`
+    /// only once at the beginning of the animated updates. But we must compensate the other changes that happened during the update.
+    var batchUpdateCompensatingOffset: CGFloat = 0
+
+    var reconfigureCompensatingOffset: CGFloat = 0
+
+    var proposedCompensatingOffset: CGFloat = 0
+
+    var totalProposedCompensatingOffset: CGFloat = 0
+
+    var isAnimatedBoundsChange = false
+
+    private(set) var reloadedIndexes: Set<IndexPath> = []
+
+    private(set) var reconfiguredIndexes: Set<IndexPath> = []
+
+    private(set) var insertedIndexes: Set<IndexPath> = []
+
+    private(set) var movedIndexes: Set<IndexPath> = []
+
+    private(set) var deletedIndexes: Set<IndexPath> = []
+
+    private(set) var reloadedSectionsIndexes: Set<Int> = []
+
+    private(set) var insertedSectionsIndexes: Set<Int> = []
+
+    private(set) var deletedSectionsIndexes: Set<Int> = []
+
+    private(set) var movedSectionsIndexes: Set<Int> = []
+
+    private var cachedAttributesState: (rect: CGRect, attributes: [ChatLayoutAttributes])?
+
+    private var cachedAttributeObjects: [ModelState: [ItemPath: ChatLayoutAttributes]] = [:]
+
+    private var layoutBeforeUpdate: LayoutModel<Layout>
+
+    private var layoutAfterUpdate: LayoutModel<Layout>?
+
+    private unowned var layoutRepresentation: Layout
+
+    private(set) var pinnedIndexPaths: [ChatItemPinningType: PinnedIndexes] = [:]
+
+    struct PinnedIndexes {
+        var current: IndexPath
+        var next: IndexPath?
+
+        init(current: IndexPath, next: IndexPath?) {
+            self.current = current
+            self.next = next
+        }
+    }
+
+    init(layoutRepresentation: Layout) {
+        self.layoutRepresentation = layoutRepresentation
+        layoutBeforeUpdate = LayoutModel(sections: [], collectionLayout: self.layoutRepresentation)
+        resetCachedAttributeObjects()
+    }
+
+    func set(
+        _ sections: ContiguousArray<SectionModel<Layout>>,
+        at state: ModelState
+    ) {
+        let layoutModel = LayoutModel(sections: sections, collectionLayout: layoutRepresentation)
+        layoutModel.assembleLayout()
+        switch state {
+        case .beforeUpdate:
+            layoutBeforeUpdate = layoutModel
+        case .afterUpdate:
+            layoutAfterUpdate = layoutModel
+        }
+    }
+
+    func contentHeight(at state: ModelState) -> CGFloat {
+        let locationHeight: CGFloat?
+        switch state {
+        case .beforeUpdate:
+            locationHeight = layoutBeforeUpdate.sections.withUnsafeBufferPointer { $0.last?.locationHeight }
+        case .afterUpdate:
+            locationHeight = layoutAfterUpdate?.sections.withUnsafeBufferPointer { $0.last?.locationHeight }
+        }
+
+        guard let locationHeight else {
+            return 0
+        }
+        return locationHeight + layoutRepresentation.settings.additionalInsets.bottom
+    }
+
+    func layoutAttributesForElements(
+        in rect: CGRect,
+        state: ModelState,
+        ignoreCache: Bool = false
+    ) -> [ChatLayoutAttributes] {
+        let predicate: (ChatLayoutAttributes) -> ComparisonResult = { attributes in
+            if attributes.frame.intersects(rect) {
+                return .orderedSame
+            } else if attributes.frame.minY >= rect.maxY {
+                return .orderedDescending
+            } else if attributes.frame.maxY <= rect.minY {
+                return .orderedAscending
+            }
+            return .orderedSame
+        }
+
+        if !ignoreCache,
+           let cachedAttributesState,
+           cachedAttributesState.rect.contains(rect) {
+            return !pinnedIndexPaths.isEmpty
+                ? cachedAttributesState.attributes.withUnsafeBufferPointer { $0.filter { $0.frame.intersects(rect) } }
+                : cachedAttributesState.attributes.withUnsafeBufferPointer { $0.binarySearchRange(predicate) }
+        } else {
+            let totalRect: CGRect
+            switch state {
+            case .beforeUpdate:
+                totalRect = rect.inset(by: UIEdgeInsets(top: -rect.height / 2, left: -rect.width / 2, bottom: -rect.height / 2, right: -rect.width / 2))
+            case .afterUpdate:
+                totalRect = rect
+            }
+            let attributes = allAttributes(at: state, visibleRect: totalRect, withPining: !ignoreCache)
+            if !ignoreCache {
+                cachedAttributesState = (rect: totalRect, attributes: attributes)
+            }
+
+            let visibleAttributes: [ChatLayoutAttributes]
+            if rect == totalRect {
+                visibleAttributes = attributes
+            } else if !pinnedIndexPaths.isEmpty {
+                visibleAttributes = attributes.withUnsafeBufferPointer { $0.filter { $0.frame.intersects(rect) } }
+            } else {
+                visibleAttributes = attributes.withUnsafeBufferPointer { $0.binarySearchRange(predicate) }
+            }
+            return visibleAttributes
+        }
+    }
+
+    func resetCachedAttributes() {
+        cachedAttributesState = nil
+    }
+
+    func resetCachedAttributeObjects() {
+        for state in ModelState.allCases {
+            resetCachedAttributeObjects(at: state)
+        }
+    }
+
+    func updatePinnedInfo(at state: ModelState) {
+        let layout = layout(at: state)
+        guard layout.hasPinnedItems else {
+            pinnedIndexPaths = [:]
+            return
+        }
+        let visibleBounds = layoutRepresentation.visibleBounds.inset(by: layoutRepresentation.settings.additionalInsets)
+
+        func getVisibleItems() throws -> [(indexPath: IndexPath, frame: CGRect, pinningType: ChatItemPinningType?)] {
+            let cumulativeCounts = layout.sections.reduce(into: [0]) { result, section in
+                result.append((result.last ?? 0) + section.items.count)
+            }
+
+            guard let totalItemCount = cumulativeCounts.last,
+                  totalItemCount > 0 else {
+                return []
+            }
+
+            func itemPath(for globalIndex: Int) throws -> ItemPath {
+                guard let section = cumulativeCounts.withUnsafeBufferPointer({ $0.lowerBound({ $0 > globalIndex }) }).map({ $0 - 1 }) else {
+                    assertionFailure("Internal inconsistency.")
+                    throw NSError(domain: "ie.ekazaev.error", code: 1, userInfo: [NSLocalizedDescriptionKey: "Internal inconsistency."])
+                }
+
+                let item = globalIndex - cumulativeCounts[section]
+                return ItemPath(item: item, section: section)
+            }
+
+            let visibleIndices = try (0..<totalItemCount).binarySearchRange { globalIndex in
+                let itemPath = try itemPath(for: globalIndex)
+                guard let frame = itemFrame(for: itemPath, at: state) else {
+                    assertionFailure("Internal inconsistency.")
+                    throw NSError(domain: "ie.ekazaev.error", code: 1, userInfo: [NSLocalizedDescriptionKey: "Internal inconsistency."])
+                }
+                if frame.maxY < visibleBounds.minY {
+                    return .orderedAscending
+                } else if frame.minY > visibleBounds.maxY {
+                    return .orderedDescending
+                } else {
+                    return .orderedSame
+                }
+            }
+
+            return try visibleIndices.map { globalIndex in
+                let itemPath = try itemPath(for: globalIndex)
+                guard let frame = itemFrame(for: itemPath, at: state) else {
+                    assertionFailure("Internal inconsistency.")
+                    throw NSError(domain: "ie.ekazaev.error", code: 1, userInfo: [NSLocalizedDescriptionKey: "Internal inconsistency."])
+                }
+                return (
+                    indexPath: itemPath.indexPath,
+                    frame: frame,
+                    pinningType: layout.sections[itemPath.section].items[itemPath.item].pinningType
+                )
+            }
+        }
+
+        guard let visibleItems = (try? getVisibleItems()) else {
+            pinnedIndexPaths = [:]
+            return
+        }
+
+        visibleItems.withUnsafeBufferPointer { visibleItems in
+            @MainActor
+            func checkExistingPinnedHeaderIndex() {
+                if let pinnedIndexPaths = pinnedIndexPaths[.top] {
+                    guard let currentPinnedItem = visibleItems.binarySearch({ $0.indexPath.compare(pinnedIndexPaths.current) }).flatMap({ visibleItems[$0] }) else {
+                        self.pinnedIndexPaths[.top] = nil
+                        return
+                    }
+                    guard currentPinnedItem.frame.minY <= visibleBounds.minY else {
+                        self.pinnedIndexPaths[.top] = nil
+                        return
+                    }
+                }
+            }
+
+            @MainActor
+            func findNewPinnedHeaderIndex() {
+                if pinnedIndexPaths[.top] == nil {
+                    if let item = visibleItems.first(where: { $0.pinningType == .top && $0.frame.minY <= visibleBounds.minY }) {
+                        pinnedIndexPaths[.top] = PinnedIndexes(current: item.indexPath, next: nil)
+                        return
+                    }
+
+                    if let firstVisibleIndexPath = visibleItems.first?.indexPath,
+                       let firstPinnedIndex = layout.findPinnedItemBefore(firstVisibleIndexPath, pinningType: .top) {
+                        pinnedIndexPaths[.top] = PinnedIndexes(current: firstPinnedIndex, next: nil)
+                        return
+                    }
+                }
+            }
+
+            @MainActor
+            func findNextPinnedHeaderIndex() {
+                if let pinnedIndexPaths = pinnedIndexPaths[.top],
+                   pinnedIndexPaths.next == nil,
+                   let nextPinnedIndex = layout.findPinnedItemAfter(pinnedIndexPaths.current, pinningType: .top) {
+                    self.pinnedIndexPaths[.top]?.next = nextPinnedIndex
+                }
+            }
+
+            @MainActor
+            func checkExistingPinnedFooterIndex() {
+                if let pinnedIndexPaths = pinnedIndexPaths[.bottom] {
+                    guard let currentPinnedItem = visibleItems.binarySearch({ $0.indexPath.compare(pinnedIndexPaths.current) }).flatMap({ visibleItems[$0] }) else {
+                        self.pinnedIndexPaths[.bottom] = nil
+                        return
+                    }
+
+                    guard currentPinnedItem.frame.minY >= visibleBounds.maxY else {
+                        self.pinnedIndexPaths[.bottom] = nil
+                        return
+                    }
+                }
+            }
+
+            @MainActor
+            func findNewPinnedFooterIndex() {
+                if pinnedIndexPaths[.bottom] == nil {
+                    if let item = visibleItems.first(where: { $0.pinningType == .bottom && $0.frame.maxY >= visibleBounds.maxY }) {
+                        pinnedIndexPaths[.bottom] = PinnedIndexes(current: item.indexPath, next: nil)
+                        return
+                    }
+
+                    if let lastVisibleIndexPath = visibleItems.last?.indexPath,
+                       let firstPinnedIndex = layout.findPinnedItemAfter(lastVisibleIndexPath, pinningType: .bottom) {
+                        pinnedIndexPaths[.bottom] = PinnedIndexes(current: firstPinnedIndex, next: nil)
+                        return
+                    }
+                }
+            }
+
+            @MainActor
+            func findNextPinnedFooterIndex() {
+                if let pinnedIndexPaths = pinnedIndexPaths[.bottom],
+                   pinnedIndexPaths.next == nil,
+                   let nextPinnedIndex = layout.findPinnedItemBefore(pinnedIndexPaths.current, pinningType: .bottom) {
+                    self.pinnedIndexPaths[.bottom]?.next = nextPinnedIndex
+                }
+            }
+
+            checkExistingPinnedHeaderIndex()
+            findNewPinnedHeaderIndex()
+            findNextPinnedHeaderIndex()
+
+            checkExistingPinnedFooterIndex()
+            findNewPinnedFooterIndex()
+            findNextPinnedFooterIndex()
+        }
+    }
+
+    private func resetCachedAttributeObjects(at state: ModelState) {
+        cachedAttributeObjects[state] = [:]
+    }
+
+    func itemAttributes(
+        for itemPath: ItemPath,
+        predefinedFrame: CGRect? = nil,
+        at state: ModelState,
+        withPinnning: Bool = false,
+        additionalAttributes: AdditionalLayoutAttributes? = nil
+    ) -> ChatLayoutAttributes? {
+        let additionalAttributes = additionalAttributes ?? AdditionalLayoutAttributes(layoutRepresentation)
+        let itemIndexPath = itemPath.indexPath
+
+        guard let itemFrame = predefinedFrame ?? itemFrame(
+            for: itemPath,
+            at: state,
+            isFinal: true,
+            withPinnning: withPinnning,
+            additionalAttributes: additionalAttributes
+        ),
+            let item = item(for: itemPath, at: state) else {
+            return nil
+        }
+
+        let attributes: ChatLayoutAttributes
+        if let cachedAttributes = cachedAttributeObjects[state]?[itemPath] {
+            attributes = item.pinningType == nil ? cachedAttributes : cachedAttributes.typedCopy()
+        } else {
+            attributes = ChatLayoutAttributes(forCellWith: itemIndexPath)
+        }
+        cachedAttributeObjects[state]?[itemPath] = attributes
+
+        #if DEBUG
+        attributes.id = item.id
+        #endif
+        attributes.frame = itemFrame
+        attributes.indexPath = itemIndexPath
+        attributes.zIndex = item.pinningType != nil ? 15 : 0
+        attributes.alignment = item.alignment
+        attributes.interItemSpacing = item.interItemSpacing
+        attributes.pinningType = item.pinningType
+        attributes.isPinned = withPinnning && isPinnedItem(indexPath: itemIndexPath)
+        if withPinnning,
+           let pinningType = item.pinningType,
+           let pinnedIndexPaths = pinnedIndexPaths[pinningType] {
+            func pinnedItemProgress(for frame: CGRect) -> CGFloat {
+                guard frame.height > 0 else {
+                    return 0
+                }
+
+                let visibleBounds = additionalAttributes.visibleBounds
+                    .inset(
+                        by: layoutRepresentation.settings.additionalInsets
+                    )
+                    .offsetBy(dx: 0, dy: state == .afterUpdate && layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates ? reconfigureCompensatingOffset : 0)
+
+                let progress: CGFloat
+                switch pinningType {
+                case .top:
+                    progress = (frame.maxY - visibleBounds.minY) / frame.height
+                case .bottom:
+                    progress = (visibleBounds.maxY - frame.minY) / frame.height
+                }
+                return min(1, max(0, progress))
+            }
+
+            if itemIndexPath == pinnedIndexPaths.current {
+                attributes.pinningProgress = pinnedItemProgress(for: itemFrame)
+            } else if itemIndexPath == pinnedIndexPaths.next,
+                      let currentFrame = self.itemFrame(
+                          for: pinnedIndexPaths.current.itemPath,
+                          at: state,
+                          isFinal: true,
+                          withPinnning: true,
+                          additionalAttributes: additionalAttributes
+                      ) {
+                attributes.pinningProgress = 1 - pinnedItemProgress(for: currentFrame)
+            } else {
+                attributes.pinningProgress = 0
+            }
+        } else {
+            attributes.pinningProgress = 0
+        }
+        attributes.viewSize = additionalAttributes.viewSize
+        attributes.adjustedContentInsets = additionalAttributes.adjustedContentInsets
+        attributes.visibleBoundsSize = additionalAttributes.visibleBounds.size
+        attributes.layoutFrame = additionalAttributes.layoutFrame
+        attributes.additionalInsets = additionalAttributes.additionalInsets
+        return attributes
+    }
+
+    func itemFrame(
+        for itemPath: ItemPath,
+        at state: ModelState,
+        isFinal: Bool = false,
+        withPinnning: Bool = false,
+        additionalAttributes: AdditionalLayoutAttributes? = nil
+    ) -> CGRect? {
+        let additionalAttributes = additionalAttributes ?? AdditionalLayoutAttributes(layoutRepresentation)
+        let layout = layout(at: state)
+        guard itemPath.section < layout.sections.count,
+              let item = item(for: itemPath, at: state) else {
+            return nil
+        }
+
+        let section = layout.sections[itemPath.section]
+        var itemFrame = item.frame
+        let dx: CGFloat
+        let visibleBounds = additionalAttributes.visibleBounds
+        let additionalInsets = additionalAttributes.additionalInsets
+
+        switch item.alignment {
+        case .leading:
+            dx = additionalInsets.left
+        case .trailing:
+            dx = visibleBounds.size.width - itemFrame.width - additionalInsets.right
+        case .center:
+            let availableWidth = visibleBounds.size.width - additionalInsets.right - additionalInsets.left
+            dx = additionalInsets.left + availableWidth / 2 - itemFrame.width / 2
+        case .fullWidth:
+            dx = additionalInsets.left
+            itemFrame.size.width = additionalAttributes.layoutFrame.size.width
+        }
+
+        itemFrame.offsettingBy(dx: dx, dy: section.offsetY)
+
+        if withPinnning,
+           let pinningType = item.pinningType,
+           let pinnedIndexPaths = pinnedIndexPaths[pinningType] {
+            let visibleBounds = visibleBounds.inset(by: layoutRepresentation.settings.additionalInsets)
+                .offsetBy(dx: 0, dy: state == .afterUpdate && layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates ? reconfigureCompensatingOffset : 0)
+            switch pinningType {
+            case .top:
+                func getNextAttributesOffset(_ itemPath: ItemPath?) -> CGFloat {
+                    let pinOffset: CGFloat
+                    if let itemPath,
+                       let nextItem = self.item(for: itemPath, at: state),
+                       let nextElementFrame = self.itemFrame(for: itemPath, at: state) {
+                        pinOffset = (nextElementFrame.minY - nextItem.interItemSpacing - visibleBounds.minY) - itemFrame.height
+                    } else {
+                        pinOffset = 0
+                    }
+                    return pinOffset
+                }
+
+                if itemPath.indexPath == pinnedIndexPaths.current {
+                    let pinOffset = min(0, getNextAttributesOffset(pinnedIndexPaths.next?.itemPath))
+                    itemFrame.origin.y = visibleBounds.minY + pinOffset
+                }
+            case .bottom:
+                func getNextAttributesOffset(_ nextIndexPath: IndexPath?) -> CGFloat {
+                    let pinOffset: CGFloat
+                    if let nextIndexPath,
+                       let nextItem = self.item(for: itemPath, at: state),
+                       let nextElementFrame = self.itemFrame(for: nextIndexPath.itemPath, at: state) {
+                        pinOffset = nextElementFrame.maxY + nextItem.interItemSpacing - visibleBounds.maxY + itemFrame.height
+                    } else {
+                        pinOffset = 0
+                    }
+                    return pinOffset
+                }
+
+                if itemPath.indexPath == pinnedIndexPaths.current {
+                    let pinOffset = max(0, getNextAttributesOffset(pinnedIndexPaths.next))
+                    itemFrame.origin.y = visibleBounds.maxY - itemFrame.height + pinOffset
+                }
+            }
+        }
+
+        if isFinal, !(withPinnning && isPinnedItem(indexPath: itemPath.indexPath)) {
+            offsetByCompensation(frame: &itemFrame, at: itemPath, for: state, backward: true)
+        }
+
+        if layoutRepresentation.keepContentAtBottomOfVisibleArea == true,
+           !(withPinnning && isPinnedItem(indexPath: itemPath.indexPath)),
+           !isLayoutBiggerThanVisibleBounds(at: state, withFullCompensation: false, visibleBounds: visibleBounds) {
+            itemFrame.offsettingBy(dx: 0, dy: visibleBounds.height.rounded() - contentSize(for: state).height.rounded())
+        }
+
+        return itemFrame
+    }
+
+    func itemPath(by itemID: UInt64, at state: ModelState) -> ItemPath? {
+        layout(at: state).itemPath(by: itemID)
+    }
+
+    func sectionIdentifier(for index: Int, at state: ModelState) -> UInt64? {
+        let layout = layout(at: state)
+        guard index < layout.sections.count else {
+            return nil
+        }
+        return layout.sections[index].id
+    }
+
+    func sectionIndex(for sectionIdentifier: UInt64, at state: ModelState) -> Int? {
+        guard let sectionIndex = layout(at: state).sectionIndex(by: sectionIdentifier) else {
+            return nil
+        }
+        return sectionIndex
+    }
+
+    func section(at index: Int, at state: ModelState) -> SectionModel<Layout> {
+        #if DEBUG
+        guard index < layout(at: state).sections.count else {
+            preconditionFailure("Section index \(index) is bigger than the amount of sections \(layout(at: state).sections.count).")
+        }
+        #endif
+        return layout(at: state).sections[index]
+    }
+
+    func itemIdentifier(for itemPath: ItemPath, at state: ModelState) -> UInt64? {
+        let layout = layout(at: state)
+        guard itemPath.section < layout.sections.count,
+              itemPath.item < layout.sections[itemPath.section].items.count else {
+            return nil
+        }
+        return layout.sections[itemPath.section].items[itemPath.item].id
+    }
+
+    func numberOfSections(at state: ModelState) -> Int {
+        layout(at: state).sections.count
+    }
+
+    func numberOfItems(in sectionIndex: Int, at state: ModelState) -> Int {
+        layout(at: state).sections[sectionIndex].items.count
+    }
+
+    func item(for itemPath: ItemPath, at state: ModelState) -> ItemModel? {
+        let layout = layout(at: state)
+        guard itemPath.section < layout.sections.count,
+              itemPath.item < layout.sections[itemPath.section].items.count else {
+            return nil
+        }
+        return layout.sections[itemPath.section].items[itemPath.item]
+    }
+
+    func update(
+        preferredSize: CGSize,
+        alignment: ChatItemAlignment,
+        interItemSpacing: CGFloat,
+        pinningType: ChatItemPinningType?,
+        for itemPath: ItemPath,
+        at state: ModelState
+    ) {
+        guard var item = item(for: itemPath, at: state) else {
+            assertionFailure("Item at index path (\(itemPath.section) - \(itemPath.item)) does not exist.")
+            return
+        }
+
+        let previousFrame = item.frame
+        let previousInterItemSpacing = item.interItemSpacing
+        cachedAttributesState = nil
+        item.alignment = alignment
+        item.pinningType = pinningType
+        item.calculatedSize = preferredSize
+        item.calculatedOnce = true
+
+        switch state {
+        case .beforeUpdate:
+            layoutBeforeUpdate.setAndAssemble(
+                item: item,
+                sectionIndex: itemPath.section,
+                itemIndex: itemPath.item
+            )
+        case .afterUpdate:
+            layoutAfterUpdate?.setAndAssemble(
+                item: item,
+                sectionIndex: itemPath.section,
+                itemIndex: itemPath.item
+            )
+        }
+
+        let isLastItemInSection = isLastItemInSection(itemPath, at: state)
+        let frameUpdateAction = CompensatingAction.frameUpdate(
+            previousFrame: previousFrame,
+            newFrame: item.frame,
+            previousSpacing: isLastItemInSection ? 0 : previousInterItemSpacing,
+            newSpacing: isLastItemInSection ? 0 : interItemSpacing
+        )
+        compensateOffsetIfNeeded(for: itemPath, action: frameUpdateAction)
+    }
+
+    func process(changeItems: [ChangeItem]) {
+        func applyConfiguration(_ configuration: ItemModel.Configuration, to item: inout ItemModel) {
+            item.alignment = configuration.alignment
+            item.interItemSpacing = configuration.interItemSpacing
+            item.pinningType = configuration.pinningType
+            if let calculatedSize = configuration.calculatedSize {
+                item.calculatedSize = calculatedSize
+                item.calculatedOnce = true
+            } else {
+                item.resetSize()
+            }
+        }
+
+        var itemToRestore: ItemToRestore?
+        if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates,
+           let lastVisibleAttribute = allAttributes(at: .beforeUpdate, visibleRect: layoutRepresentation.visibleBounds, withPining: false).last,
+           let itemFrame = itemFrame(for: lastVisibleAttribute.indexPath.itemPath, at: .beforeUpdate) {
+            itemToRestore = ItemToRestore(
+                globalIndex: globalIndexFor(lastVisibleAttribute.indexPath.itemPath, state: .beforeUpdate),
+                offset: (itemFrame.maxY - layoutRepresentation.visibleBounds.maxY).rounded()
+            )
+        }
+        batchUpdateCompensatingOffset = 0
+        reconfigureCompensatingOffset = 0
+        proposedCompensatingOffset = 0
+
+        var afterUpdateModel = layoutAfterUpdate ?? LayoutModel(sections: layoutBeforeUpdate.sections, collectionLayout: layoutRepresentation)
+
+        resetCachedAttributeObjects()
+
+        var reloadedSectionsIndexesArray = [Int]()
+        var deletedSectionsIndexesArray = [Int]()
+        var insertedSectionsIndexesArray = [(Int, SectionModel<Layout>?)]()
+
+        var reloadedItemsIndexesArray = [IndexPath]()
+        var reconfiguredItemsIndexesArray = [IndexPath]()
+        var deletedItemsIndexesArray = [IndexPath]()
+        var insertedItemsIndexesArray = [(IndexPath, ItemModel?)]()
+
+        var visibleBoundsBeforeUpdate = layoutRepresentation.visibleBounds
+
+        for item in changeItems {
+            switch item {
+            case let .sectionReload(sectionIndex):
+                reloadedSectionsIndexes.insert(sectionIndex)
+                reloadedSectionsIndexesArray.append(sectionIndex)
+            case let .itemReload(itemIndexPath: indexPath):
+                reloadedItemsIndexesArray.append(indexPath)
+            case let .itemReconfigure(itemIndexPath: indexPath):
+                reconfiguredItemsIndexesArray.append(indexPath)
+            case let .sectionDelete(sectionIndex):
+                deletedSectionsIndexes.insert(sectionIndex)
+                deletedSectionsIndexesArray.append(sectionIndex)
+            case let .itemDelete(itemIndexPath: indexPath):
+                deletedIndexes.insert(indexPath)
+                deletedItemsIndexesArray.append(indexPath)
+            case let .sectionInsert(sectionIndex):
+                insertedSectionsIndexes.insert(sectionIndex)
+                insertedSectionsIndexesArray.append((sectionIndex, nil))
+            case let .itemInsert(itemIndexPath: indexPath):
+                insertedIndexes.insert(indexPath)
+                insertedItemsIndexesArray.append((indexPath, nil))
+            case let .sectionMove(initialSectionIndex, finalSectionIndex):
+                movedSectionsIndexes.insert(initialSectionIndex)
+
+                let original = layoutBeforeUpdate.sections[initialSectionIndex]
+                deletedSectionsIndexesArray.append(initialSectionIndex)
+                insertedSectionsIndexesArray.append((finalSectionIndex, original))
+            case let .itemMove(initialItemIndexPath, finalItemIndexPath):
+                movedIndexes.insert(initialItemIndexPath)
+
+                let original = layoutBeforeUpdate.sections[initialItemIndexPath.section].items[initialItemIndexPath.item]
+                deletedItemsIndexesArray.append(initialItemIndexPath)
+                insertedItemsIndexesArray.append((finalItemIndexPath, original))
+            }
+        }
+
+        deletedSectionsIndexesArray = deletedSectionsIndexesArray.sorted(by: { $0 > $1 })
+        insertedSectionsIndexesArray = insertedSectionsIndexesArray.sorted(by: { $0.0 < $1.0 })
+
+        deletedItemsIndexesArray = deletedItemsIndexesArray.sorted(by: { $0 > $1 })
+        insertedItemsIndexesArray = insertedItemsIndexesArray.sorted(by: { $0.0 < $1.0 })
+
+        for sectionIndex in reloadedSectionsIndexesArray {
+            var section = layoutBeforeUpdate.sections[sectionIndex]
+
+            let oldItems = section.items
+            let items: [ItemModel] = (0..<layoutRepresentation.numberOfItems(in: sectionIndex)).map { index in
+                var newItem: ItemModel
+                let itemIndexPath = IndexPath(item: index, section: sectionIndex)
+                if index < oldItems.count {
+                    newItem = oldItems[index]
+                    let configuration = layoutRepresentation.configuration(at: itemIndexPath)
+                    applyConfiguration(configuration, to: &newItem)
+                } else {
+                    newItem = ItemModel(with: layoutRepresentation.configuration(at: itemIndexPath))
+                }
+                return newItem
+            }
+            section.set(items: ContiguousArray(items))
+            afterUpdateModel.removeSection(for: sectionIndex)
+            afterUpdateModel.insertSection(section, at: sectionIndex)
+        }
+
+        for sectionIndex in deletedSectionsIndexesArray {
+            afterUpdateModel.removeSection(for: sectionIndex)
+            if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates,
+               let localItemToRestore = itemToRestore,
+               let originalIndexPath = itemPathFor(localItemToRestore.globalIndex, state: .beforeUpdate) {
+                if originalIndexPath.section >= sectionIndex {
+                    if originalIndexPath.section != 0 {
+                        if originalIndexPath.section == sectionIndex {
+                            let previousSectionIndex = sectionIndex - 1
+                            let previousSection = section(at: previousSectionIndex, at: .beforeUpdate)
+                            if !previousSection.items.isEmpty {
+                                itemToRestore?.globalIndex = globalIndexFor(
+                                    ItemPath(item: previousSection.items.count - 1, section: previousSectionIndex),
+                                    state: .model(afterUpdateModel)
+                                )
+                            } else {
+                                itemToRestore = nil
+                            }
+                        } else {
+                            let section = section(at: sectionIndex, at: .beforeUpdate)
+                            itemToRestore?.globalIndex = localItemToRestore.globalIndex - section.items.count
+                        }
+                    } else {
+                        itemToRestore = nil
+                    }
+                }
+            }
+        }
+
+        for (sectionIndex, section) in insertedSectionsIndexesArray {
+            let insertedSection: SectionModel<Layout>
+            if let section {
+                insertedSection = section
+                afterUpdateModel.insertSection(section, at: sectionIndex)
+            } else {
+                let items = (0..<layoutRepresentation.numberOfItems(in: sectionIndex)).map { index -> ItemModel in
+                    let itemIndexPath = IndexPath(item: index, section: sectionIndex)
+                    return ItemModel(with: layoutRepresentation.configuration(at: itemIndexPath))
+                }
+                let section = SectionModel(
+                    interSectionSpacing: layoutRepresentation.interSectionSpacing(at: sectionIndex),
+                    items: ContiguousArray(items),
+                    collectionLayout: layoutRepresentation
+                )
+                insertedSection = section
+                afterUpdateModel.insertSection(section, at: sectionIndex)
+            }
+            if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates {
+                if let localItemToRestore = itemToRestore {
+                    guard let originalIndexPath = itemPathFor(localItemToRestore.globalIndex, state: .model(afterUpdateModel)) else {
+                        continue
+                    }
+                    if localItemToRestore.globalIndex >= originalIndexPath.section {
+                        itemToRestore?.globalIndex = localItemToRestore.globalIndex + insertedSection.items.count
+                    }
+                } else if !insertedSection.items.isEmpty {
+                    itemToRestore = ItemToRestore(
+                        globalIndex: globalIndexFor(ItemPath(item: insertedSection.items.count - 1, section: sectionIndex), state: .model(afterUpdateModel)),
+                        offset: 0
+                    )
+                } else {
+                    itemToRestore = nil
+                }
+            }
+        }
+
+        for indexPath in deletedItemsIndexesArray {
+            guard !deletedSectionsIndexes.contains(indexPath.section) else {
+                continue
+            }
+            guard let itemID = itemIdentifier(for: indexPath.itemPath, at: .beforeUpdate) else {
+                assertionFailure("Item at index path (\(indexPath.section) - \(indexPath.item)) does not exist.")
+                continue
+            }
+            afterUpdateModel.removeItem(by: itemID)
+            if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates {
+                let globalIndex = globalIndexFor(indexPath.itemPath, state: .beforeUpdate)
+                if let localItemToRestore = itemToRestore,
+                   localItemToRestore.globalIndex >= globalIndex {
+                    if localItemToRestore.globalIndex != 0 {
+                        itemToRestore?.globalIndex = localItemToRestore.globalIndex - 1
+                    } else {
+                        itemToRestore = nil
+                    }
+                }
+            }
+        }
+
+        for (indexPath, item) in insertedItemsIndexesArray {
+            if let item {
+                afterUpdateModel.insertItem(item, at: indexPath)
+                visibleBoundsBeforeUpdate.offsettingBy(dx: 0, dy: item.frame.height)
+            } else {
+                let item = ItemModel(with: layoutRepresentation.configuration(at: indexPath))
+                visibleBoundsBeforeUpdate.offsettingBy(dx: 0, dy: item.frame.height)
+                afterUpdateModel.insertItem(item, at: indexPath)
+            }
+            if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates {
+                let globalIndex = globalIndexFor(indexPath.itemPath, state: .model(afterUpdateModel))
+                if let localItemToRestore = itemToRestore {
+                    if globalIndex <= localItemToRestore.globalIndex + 1 {
+                        itemToRestore?.globalIndex = localItemToRestore.globalIndex + 1
+                    }
+                } else {
+                    itemToRestore = ItemToRestore(globalIndex: globalIndex, offset: 0)
+                }
+            }
+        }
+
+        for indexPath in reloadedItemsIndexesArray {
+            guard var item = item(for: indexPath.itemPath, at: .beforeUpdate),
+                  let indexPathAfterUpdate = afterUpdateModel.itemPath(by: item.id)?.indexPath else {
+                assertionFailure("Item at index path (\(indexPath.section) - \(indexPath.item)) does not exist.")
+                continue
+            }
+            reloadedIndexes.insert(indexPathAfterUpdate)
+            let oldHeight = item.frame.height
+            let configuration = layoutRepresentation.configuration(at: indexPathAfterUpdate)
+            applyConfiguration(configuration, to: &item)
+            afterUpdateModel.replaceItem(item, at: indexPathAfterUpdate)
+            visibleBoundsBeforeUpdate.offsettingBy(dx: 0, dy: item.frame.height - oldHeight)
+        }
+
+        for indexPath in reconfiguredItemsIndexesArray {
+            guard var item = item(for: indexPath.itemPath, at: .beforeUpdate),
+                  let indexPathAfterUpdate = afterUpdateModel.itemPath(by: item.id)?.indexPath else {
+                assertionFailure("Item at index path (\(indexPath.section) - \(indexPath.item)) does not exist.")
+                continue
+            }
+            reconfiguredIndexes.insert(indexPathAfterUpdate)
+
+            let oldHeight = item.frame.height
+            let configuration = layoutRepresentation.configuration(at: indexPathAfterUpdate)
+            applyConfiguration(configuration, to: &item)
+            afterUpdateModel.replaceItem(item, at: indexPathAfterUpdate)
+            visibleBoundsBeforeUpdate.offsettingBy(dx: 0, dy: item.frame.height - oldHeight)
+        }
+
+        var afterUpdateModelSections = afterUpdateModel.sections
+        afterUpdateModelSections.withUnsafeMutableBufferPointer { directlyMutableSections in
+            for index in 0..<directlyMutableSections.count {
+                directlyMutableSections[index].assembleLayout()
+            }
+        }
+        afterUpdateModel = LayoutModel(sections: afterUpdateModelSections, collectionLayout: layoutRepresentation)
+        afterUpdateModel.assembleLayout()
+
+        layoutAfterUpdate = afterUpdateModel
+        updatePinnedInfo(at: .afterUpdate)
+
+        if layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates,
+           let itemToRestore,
+           let itemPath = itemPathFor(itemToRestore.globalIndex, state: .model(afterUpdateModel)),
+           let itemFrame = itemFrame(for: itemPath, at: .afterUpdate),
+           isLayoutBiggerThanVisibleBounds(at: .afterUpdate, visibleBounds: layoutRepresentation.visibleBounds) {
+            let newProposedCompensationOffset = (itemFrame.maxY - itemToRestore.offset) - layoutRepresentation.visibleBounds.maxY
+            proposedCompensatingOffset = newProposedCompensationOffset
+        }
+        totalProposedCompensatingOffset = proposedCompensatingOffset
+    }
+
+    func commitUpdates() {
+        insertedIndexes = []
+        insertedSectionsIndexes = []
+
+        reloadedIndexes = []
+        reconfiguredIndexes = []
+        reloadedSectionsIndexes = []
+
+        movedIndexes = []
+        movedSectionsIndexes = []
+
+        deletedIndexes = []
+        deletedSectionsIndexes = []
+
+        layoutBeforeUpdate = layout(at: .afterUpdate)
+        layoutAfterUpdate = nil
+
+        totalProposedCompensatingOffset = 0
+
+        cachedAttributeObjects[.beforeUpdate] = cachedAttributeObjects[.afterUpdate]
+        resetCachedAttributeObjects(at: .afterUpdate)
+    }
+
+    func contentSize(for state: ModelState) -> CGSize {
+        let contentHeight = contentHeight(at: state)
+        guard contentHeight != 0 else {
+            return .zero
+        }
+        // This is a workaround for `layoutAttributesForElementsInRect:` not getting invoked enough
+        // times if `collectionViewContentSize.width` is not smaller than the width of the collection
+        // view, minus horizontal insets. This results in visual defects when performing batch
+        // updates. To work around this, we subtract 0.0001 from our content size width calculation;
+        // this small decrease in `collectionViewContentSize.width` is enough to work around the
+        // incorrect, internal collection view `CGRect` checks, without introducing any visual
+        // differences for elements in the collection view.
+        // See https://openradar.appspot.com/radar?id=5025850143539200 for more details.
+        let contentSize = CGSize(width: layoutRepresentation.visibleBounds.size.width - 0.0001, height: contentHeight)
+        return contentSize
+    }
+
+    func offsetByTotalCompensation(attributes: UICollectionViewLayoutAttributes?, for state: ModelState, backward: Bool = false) {
+        guard layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates,
+              state == .afterUpdate,
+              let attributes,
+              (attributes as? ChatLayoutAttributes)?.isPinned != true else {
+            return
+        }
+        if backward, isLayoutBiggerThanVisibleBounds(at: .afterUpdate) {
+            attributes.frame.offsettingBy(dx: 0, dy: totalProposedCompensatingOffset * -1)
+        } else if !backward, isLayoutBiggerThanVisibleBounds(at: .afterUpdate) {
+            attributes.frame.offsettingBy(dx: 0, dy: totalProposedCompensatingOffset)
+        }
+    }
+
+    func layout(at state: ModelState) -> LayoutModel<Layout> {
+        switch state {
+        case .beforeUpdate:
+            return layoutBeforeUpdate
+        case .afterUpdate:
+            guard let layoutAfterUpdate else {
+                assertionFailure("Internal inconsistency. Layout at \(state) is missing.")
+                return LayoutModel(sections: [], collectionLayout: layoutRepresentation)
+            }
+            return layoutAfterUpdate
+        }
+    }
+
+    func isLayoutBiggerThanVisibleBounds(
+        at state: ModelState,
+        withFullCompensation: Bool = false,
+        visibleBounds: CGRect? = nil
+    ) -> Bool {
+        let visibleBounds = visibleBounds ?? layoutRepresentation.visibleBounds
+        let visibleBoundsHeight = visibleBounds.height + (withFullCompensation ? batchUpdateCompensatingOffset + proposedCompensatingOffset : 0)
+        return contentHeight(at: state).rounded() > visibleBoundsHeight.rounded()
+    }
+
+    func isPinnedItem(indexPath: IndexPath) -> Bool {
+        indexPath == pinnedIndexPaths[.top]?.current || indexPath == pinnedIndexPaths[.bottom]?.current
+    }
+
+    private func allAttributes(at state: ModelState, visibleRect: CGRect? = nil, withPining: Bool = false) -> [ChatLayoutAttributes] {
+        let layout = layout(at: state)
+        let additionalAttributes = AdditionalLayoutAttributes(layoutRepresentation)
+
+        // Keep the full-layout path available for debugging.
+        guard let visibleRect else {
+            var attributes = [ChatLayoutAttributes]()
+            attributes.reserveCapacity(layout.sections.reduce(into: 0) { $0 += $1.items.count })
+            for (sectionIndex, section) in layout.sections.enumerated() {
+                for itemIndex in 0..<section.items.count {
+                    let itemPath = ItemPath(item: itemIndex, section: sectionIndex)
+                    if let itemAttributes = itemAttributes(for: itemPath, at: state, withPinnning: true, additionalAttributes: additionalAttributes) {
+                        attributes.append(itemAttributes)
+                    }
+                }
+            }
+            return attributes
+        }
+
+        var traverseState = TraverseState.notFound
+
+        func check(rect: CGRect) -> Bool {
+            guard traverseState != .done else {
+                return false
+            }
+            if visibleRect.intersects(rect) {
+                traverseState = .found
+                return true
+            }
+            if rect.minY >= visibleRect.maxY + batchUpdateCompensatingOffset + proposedCompensatingOffset {
+                traverseState = .done
+            }
+            return false
+        }
+
+        var allRects = ContiguousArray<(frame: CGRect, indexPath: ItemPath)>()
+        allRects.reserveCapacity(200)
+
+        let includeAllVisibleItems = state == .beforeUpdate || isAnimatedBoundsChange || !layoutRepresentation.processOnlyVisibleItemsOnAnimatedBatchUpdates
+
+        for sectionIndex in 0..<layout.sections.count {
+            let section = layout.sections[sectionIndex]
+
+            guard traverseState != .done else {
+                break
+            }
+
+            var startingIndex = 0
+            if traverseState == .notFound, !section.items.isEmpty {
+                startingIndex = (0..<section.items.count).lowerBound { itemIndex in
+                    let itemPath = ItemPath(item: itemIndex, section: sectionIndex)
+                    guard let itemFrame = itemFrame(
+                        for: itemPath,
+                        at: state,
+                        isFinal: true,
+                        additionalAttributes: additionalAttributes
+                    ) else {
+                        return true
+                    }
+                    return itemFrame.maxY >= visibleRect.minY
+                } ?? section.items.count
+            }
+
+            var addedPinnedHeaderCell = false
+            var addedPinnedFooterCell = false
+
+            if startingIndex < section.items.count {
+                for itemIndex in startingIndex..<section.items.count {
+                    let itemPath = ItemPath(item: itemIndex, section: sectionIndex)
+                    if let itemFrame = itemFrame(
+                        for: itemPath,
+                        at: state,
+                        isFinal: true,
+                        withPinnning: withPining,
+                        additionalAttributes: additionalAttributes
+                    ),
+                        check(rect: itemFrame) || itemPath.indexPath == pinnedIndexPaths[.top]?.current || itemPath.indexPath == pinnedIndexPaths[.bottom]?.current {
+                        if !addedPinnedHeaderCell,
+                           itemPath.indexPath == pinnedIndexPaths[.top]?.current {
+                            addedPinnedHeaderCell = true
+                        }
+                        if !addedPinnedFooterCell,
+                           itemPath.indexPath == pinnedIndexPaths[.bottom]?.current {
+                            addedPinnedFooterCell = true
+                        }
+                        if includeAllVisibleItems {
+                            allRects.append((frame: itemFrame, indexPath: itemPath))
+                        } else {
+                            var itemWasVisibleBefore: Bool {
+                                guard let itemIdentifier = itemIdentifier(for: itemPath, at: .afterUpdate),
+                                      let initialIndexPath = self.itemPath(by: itemIdentifier, at: .beforeUpdate),
+                                      let item = item(for: initialIndexPath, at: .beforeUpdate),
+                                      item.calculatedOnce == true,
+                                      let itemFrame = self.itemFrame(for: initialIndexPath, at: .beforeUpdate, isFinal: false, withPinnning: withPining, additionalAttributes: additionalAttributes),
+                                      itemFrame.intersects(additionalAttributes.visibleBounds.offsetBy(dx: 0, dy: -totalProposedCompensatingOffset)) else {
+                                    return false
+                                }
+                                return true
+                            }
+                            var itemWillBeVisible: Bool {
+                                let offsetVisibleBounds = additionalAttributes.visibleBounds.offsetBy(dx: 0, dy: proposedCompensatingOffset + batchUpdateCompensatingOffset)
+                                if insertedIndexes.contains(itemPath.indexPath),
+                                   itemFrame.intersects(offsetVisibleBounds) {
+                                    return true
+                                }
+                                if let itemIdentifier = itemIdentifier(for: itemPath, at: .afterUpdate),
+                                   let initialIndexPath = self.itemPath(by: itemIdentifier, at: .beforeUpdate)?.indexPath,
+                                   movedIndexes.contains(initialIndexPath) || reloadedIndexes.contains(initialIndexPath),
+                                   itemFrame.intersects(offsetVisibleBounds) {
+                                    return true
+                                }
+                                return false
+                            }
+                            if itemWillBeVisible || itemWasVisibleBefore {
+                                allRects.append((frame: itemFrame, indexPath: itemPath))
+                            }
+                        }
+                    }
+                    guard traverseState != .done else {
+                        break
+                    }
+                }
+            }
+
+            if !addedPinnedHeaderCell,
+               let pinnedHeaderIndexPath = pinnedIndexPaths[.top]?.current,
+               let itemFrame = itemFrame(for: pinnedHeaderIndexPath.itemPath, at: state, isFinal: true, withPinnning: withPining, additionalAttributes: additionalAttributes) {
+                allRects.insert((frame: itemFrame, indexPath: pinnedHeaderIndexPath.itemPath), at: 0)
+            }
+            if !addedPinnedFooterCell,
+               let pinnedFooterIndexPath = pinnedIndexPaths[.bottom]?.current,
+               let itemFrame = itemFrame(for: pinnedFooterIndexPath.itemPath, at: state, isFinal: true, withPinnning: withPining, additionalAttributes: additionalAttributes) {
+                allRects.append((frame: itemFrame, indexPath: pinnedFooterIndexPath.itemPath))
+            }
+        }
+
+        return allRects.compactMap { frame, path in
+            itemAttributes(
+                for: path,
+                predefinedFrame: frame,
+                at: state,
+                withPinnning: withPining,
+                additionalAttributes: additionalAttributes
+            )
+        }
+    }
+
+    private func compensateOffsetIfNeeded(
+        for itemPath: ItemPath,
+        action: CompensatingAction,
+        visibleBounds: CGRect? = nil
+    ) {
+        guard layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates else {
+            return
+        }
+
+        let visibleBounds = visibleBounds ?? layoutRepresentation.visibleBounds
+        let minY = (visibleBounds.lowerPoint.y + batchUpdateCompensatingOffset + proposedCompensatingOffset).rounded()
+
+        switch action {
+        case let .insert(interItemSpacing):
+            guard isLayoutBiggerThanVisibleBounds(at: .afterUpdate, visibleBounds: visibleBounds),
+                  let itemFrame = itemFrame(for: itemPath, at: .afterUpdate) else {
+                return
+            }
+            if (itemFrame.minY - interItemSpacing).rounded() <= minY {
+                proposedCompensatingOffset += itemFrame.height + interItemSpacing
+            }
+        case let .frameUpdate(previousFrame, newFrame, oldInterItemSpacing, newInterItemSpacing):
+            guard isLayoutBiggerThanVisibleBounds(at: .afterUpdate, withFullCompensation: true, visibleBounds: visibleBounds),
+                  !isPinnedItem(indexPath: itemPath.indexPath) else {
+                return
+            }
+            if newFrame.minY.rounded() <= minY {
+                batchUpdateCompensatingOffset += newFrame.height - previousFrame.height + newInterItemSpacing - oldInterItemSpacing
+            }
+        case let .delete(interItemSpacing):
+            guard isLayoutBiggerThanVisibleBounds(at: .beforeUpdate, visibleBounds: visibleBounds),
+                  let deletedFrame = itemFrame(for: itemPath, at: .beforeUpdate) else {
+                return
+            }
+            if deletedFrame.minY.rounded() <= minY {
+                proposedCompensatingOffset -= (deletedFrame.height + interItemSpacing)
+            }
+        }
+    }
+
+    private func isLastItemInSection(_ itemPath: ItemPath, at state: ModelState) -> Bool {
+        let layout = layout(at: state)
+        if itemPath.section < layout.sections.count,
+           itemPath.item < layout.sections[itemPath.section].items.count - 1 {
+            return false
+        } else {
+            return true
+        }
+    }
+
+    private func compensateOffsetOfSectionIfNeeded(
+        for sectionIndex: Int,
+        action: CompensatingAction,
+        visibleBounds: CGRect? = nil
+    ) {
+        guard layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates else {
+            return
+        }
+
+        let visibleBounds = visibleBounds ?? layoutRepresentation.visibleBounds
+        let minY = (visibleBounds.lowerPoint.y + batchUpdateCompensatingOffset + proposedCompensatingOffset).rounded()
+
+        switch action {
+        case let .insert(interSectionSpacing):
+            let sectionsAfterUpdate = layout(at: .afterUpdate).sections
+            guard isLayoutBiggerThanVisibleBounds(at: .afterUpdate, visibleBounds: visibleBounds),
+                  sectionIndex < sectionsAfterUpdate.count else {
+                return
+            }
+            let section = sectionsAfterUpdate[sectionIndex]
+
+            if section.offsetY.rounded() - interSectionSpacing <= minY {
+                proposedCompensatingOffset += section.height + interSectionSpacing
+            }
+        case let .frameUpdate(previousFrame, newFrame, oldInterSectionSpacing, newInterSectionSpacing):
+            guard sectionIndex < layout(at: .afterUpdate).sections.count,
+                  isLayoutBiggerThanVisibleBounds(at: .afterUpdate, withFullCompensation: true, visibleBounds: visibleBounds) else {
+                return
+            }
+            if newFrame.minY.rounded() <= minY {
+                batchUpdateCompensatingOffset += newFrame.height - previousFrame.height + newInterSectionSpacing - oldInterSectionSpacing
+            }
+        case let .delete(interSectionSpacing):
+            guard isLayoutBiggerThanVisibleBounds(at: .afterUpdate, visibleBounds: visibleBounds),
+                  sectionIndex < layout(at: .afterUpdate).sections.count else {
+                return
+            }
+            let section = layout(at: .beforeUpdate).sections[sectionIndex]
+            if section.locationHeight.rounded() <= minY {
+                proposedCompensatingOffset -= (section.height + interSectionSpacing)
+            }
+        }
+    }
+
+    private func offsetByCompensation(
+        frame: inout CGRect,
+        at itemPath: ItemPath,
+        for state: ModelState,
+        backward: Bool = false
+    ) {
+        guard layoutRepresentation.keepContentOffsetAtBottomOnBatchUpdates,
+              state == .afterUpdate,
+              isLayoutBiggerThanVisibleBounds(at: .afterUpdate) else {
+            return
+        }
+        frame.offsettingBy(dx: 0, dy: proposedCompensatingOffset * (backward ? -1 : 1))
+    }
+
+    private func globalIndexFor(_ itemPath: ItemPath, state: GlobalIndexModel) -> Int {
+        func numberOfItemsBeforeSection(_ sectionIndex: Int, state: GlobalIndexModel) -> Int {
+            let layout = state.layout ?? layout(at: .beforeUpdate)
+            var total = 0
+            for index in 0..<max(sectionIndex, 0) {
+                total += layout.sections[index].items.count
+            }
+            return total
+        }
+
+        return numberOfItemsBeforeSection(itemPath.section, state: state) + itemPath.item
+    }
+
+    private func itemPathFor(_ globalIndex: Int, state: GlobalIndexModel) -> ItemPath? {
+        let layout = state.layout ?? layout(at: .beforeUpdate)
+        var sectionIndex = 0
+        var itemsCount = 0
+        for index in 0..<layout.sections.count {
+            sectionIndex = index
+            let section = layout.sections[index]
+            let countIncludingThisSection = itemsCount + section.items.count
+            if countIncludingThisSection > globalIndex {
+                break
+            }
+            itemsCount = countIncludingThisSection
+        }
+        guard sectionIndex < layout.sections.count,
+              sectionIndex >= 0 else {
+            assertionFailure("Internal inconsistency. Section index \(sectionIndex) is invalid. Amount of sections is \(layout.sections.count).")
+            return nil
+        }
+        let itemIndex = globalIndex - itemsCount
+        let section = layout.sections[sectionIndex]
+        guard itemIndex >= 0,
+              itemIndex < section.items.count else {
+            assertionFailure("Internal inconsistency. Item index \(itemIndex) is invalid. Amount of items is \(section.items.count).")
+            return nil
+        }
+        return ItemPath(item: itemIndex, section: sectionIndex)
+    }
+
+    func _resetLayoutForTests() {
+        layoutAfterUpdate = nil
+    }
+}

@@ -13,7 +13,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "69.7"
+    CURRENT_PROJECT_VERSION: "69.8"
 
 targets:
   XiaoBaiPocket:
@@ -23,6 +23,7 @@ targets:
       - path: XiaoBaiPocket
         excludes:
           - Info.plist
+          - ChatLayout/LICENSE.txt
     settings:
       base:
         PRODUCT_NAME: XiaoBaiPocket

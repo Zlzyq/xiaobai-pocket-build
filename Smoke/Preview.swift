@@ -588,6 +588,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             window.rootViewController = UIHostingController(rootView: RipplePanel(scene: scene))
             await capture("tasks")
             await captureB62Previews()
+            await checkB698ChatLayoutAndThinking()
             try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
         }
         return true
@@ -1169,6 +1170,106 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(scene.focus == nil)
         follow.resume()
         load()
+    }
+
+    private func checkB698ChatLayoutAndThinking() async {
+        // 1. Massive thinking trace (30,000+ chars) must stay bounded without full-text height explosion.
+        let hugeThinking = (1...600).map { "思考步骤 \($0)：核对消息偏移量、键盘高度、安全区与懒排版边界条件。" }.joined(separator: "\n")
+        precondition(hugeThinking.count > 18_000)
+        var hugeRow = line("huge-think", "这是最终回答。", false)
+        hugeRow["activity"] = [
+            "tools": [
+                ["id":"0","kind":"thinking","title":"深度思考","preview":"Massive trace","caption":"检查超长思考性能",
+                 "elapsed":"6.4 秒","status":"done","input":hugeThinking,"output":""]
+            ]
+        ]
+        let isolated = RippleScene()
+        let meta: [String: Any] = [
+            "enabledModes":["dsh"], "mode":"dsh", "title":"会话 A", "greeting":"", "subtitle":"",
+            "model":"DeepSeek V4", "level":"深度思考", "accent":"deepseek", "context":"", "ready":true,
+            "busy":false, "streaming":false, "earlier":false, "approval":false, "panel":"", "panelTitle":"",
+            "toast":"", "banner":"", "queued":"", "wait":"", "undo":false, "retry":false, "recording":false,
+            "cancel":false, "ideas":[String]()
+        ]
+        func sendPacket(_ scene: RippleScene, generation: Int, fields: [String: Any]) {
+            var packet = fields
+            packet["token"] = "b698"
+            packet["generation"] = generation
+            let data = try! JSONSerialization.data(withJSONObject: packet)
+            precondition(scene.consume(String(decoding: data, as: UTF8.self)))
+        }
+        sendPacket(isolated, generation: 1, fields: ["meta": meta, "order": ["huge-think"], "lines": [hugeRow]])
+        if let row = isolated.lines.first, let act = row.activity {
+            let expandedState = RippleActivityState(manualExpanded: true, openTool: "0")
+            let t0 = CACurrentMediaTime()
+            let hc = UIHostingController(rootView:
+                RippleActivityView(scene: isolated, line: row, activity: act, externalState: expandedState).padding()
+            )
+            let fitted = hc.sizeThatFits(in: CGSize(width: 360, height: CGFloat.greatestFiniteMagnitude))
+            let elapsedMs = (CACurrentMediaTime() - t0) * 1000
+            precondition(fitted.height > 180 && fitted.height < 460, "Huge thinking box overflowed: \(fitted.height)")
+            precondition(elapsedMs < 1500, "Huge thinking layout too slow: \(elapsedMs) ms")
+            window?.rootViewController = hc
+            await capture("thinking-huge")
+        }
+
+        // 2. Conversation switch (generation 1 -> 2) with 24 messages must immediately mount visible cells
+        //    at the bottom without appearing blank or requiring an upward drag.
+        let chatHost = UIHostingController(rootView: RippleChat(scene: isolated))
+        window?.rootViewController = chatHost
+        window?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+
+        let sessionB = (1...24).map { idx -> [String: Any] in
+            var row = line("b-\(idx)", "会话 B 第 \(idx) 条消息：\n\n这是用来验证切换会话后无需上滑即可直接贴底显示的较长正文内容。", idx % 2 == 1)
+            if idx == 24 {
+                row["live"] = true
+            }
+            return row
+        }
+        var metaB = meta
+        metaB["title"] = "会话 B"
+        metaB["streaming"] = true
+        sendPacket(isolated, generation: 2, fields: ["meta": metaB, "order": sessionB.map { $0["id"] as! String }, "lines": sessionB])
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        window?.layoutIfNeeded()
+
+        @MainActor func findCollection(_ view: UIView) -> UICollectionView? {
+            if let cv = view as? UICollectionView, cv.collectionViewLayout is CollectionViewChatLayout { return cv }
+            for child in view.subviews {
+                if let cv = findCollection(child) { return cv }
+            }
+            return nil
+        }
+        guard let cv = findCollection(chatHost.view) else { fatalError("Missing ChatLayout UICollectionView") }
+        let switchGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
+        precondition(!cv.visibleCells.isEmpty, "Conversation switch rendered blank viewport")
+        precondition(abs(switchGap) <= 2, "Conversation switch did not land at bottom: gap=\(switchGap)")
+        await capture("switch-session-bottom")
+
+        // 3. Scrolling up to read history must NEVER snap back to the bottom on subsequent stream updates.
+        _ = cv.delegate?.scrollViewShouldScrollToTop?(cv)
+        let readingY = max(-cv.adjustedContentInset.top, cv.contentOffset.y - 450)
+        cv.setContentOffset(CGPoint(x: 0, y: readingY), animated: false)
+        cv.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let lockedY = cv.contentOffset.y
+        var tail = sessionB.last!
+        var tailText = tail["text"] as! String
+        for step in 1...6 {
+            let chunk = "\n\n追加流式段落 \(step)：阅读历史期间绝不能跳回底部。"
+            sendPacket(isolated, generation: 2, fields: ["append": ["id": "b-24", "offset": tailText.utf16.count, "text": chunk]])
+            tailText += chunk
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            precondition(abs(cv.contentOffset.y - lockedY) <= 2, "Reading position jumped during stream: \(cv.contentOffset.y) vs \(lockedY)")
+        }
+        tail["text"] = tailText
+        tail["live"] = false
+        metaB["streaming"] = false
+        sendPacket(isolated, generation: 2, fields: ["meta": metaB, "lines": [tail]])
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let afterGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
+        precondition(abs(cv.contentOffset.y - lockedY) <= 2 && afterGap > 200, "Reading position jumped on completion: offset=\(cv.contentOffset.y) locked=\(lockedY) gap=\(afterGap)")
     }
 
     private func timeline(in view: UIView) -> UIScrollView? {

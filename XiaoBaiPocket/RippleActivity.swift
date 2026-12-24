@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // Resolve the reference colors independently for light mode. These are
 // opaque to keep the selection legible over bright and colorful photos.
@@ -39,45 +40,206 @@ struct RippleActivity: Decodable, Equatable {
     let tools: [Tool]
 }
 
+struct RippleActivityState: Equatable {
+    var manualExpanded: Bool?
+    var openTool: String = ""
+}
+
+struct RippleActivityDetailPayload: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let text: String
+    let monospaced: Bool
+}
+
+// Native TextKit 2 UITextView lays out only the visible viewport slice instead
+// of measuring tens of thousands of thinking characters synchronously on tap.
+private struct ActivityDetailTextView: UIViewRepresentable {
+    let text: String
+    let monospaced: Bool
+    let maxHeight: CGFloat?
+
+    final class TextBox: UITextView {
+        var renderedText = ""
+        var renderedMonospaced = false
+        var renderedTextStyle: UIContentSizeCategory?
+    }
+
+    static func font(monospaced: Bool) -> UIFont {
+        let base = UIFont.preferredFont(forTextStyle: .footnote)
+        guard monospaced else { return base }
+        if let descriptor = base.fontDescriptor.withDesign(.monospaced) {
+            return UIFont(descriptor: descriptor, size: base.pointSize)
+        }
+        return UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular)
+    }
+
+    static func isLikelyOverflowing(_ text: String) -> Bool {
+        if text.utf8.count > 750 { return true }
+        var newlines = 0
+        for byte in text.utf8 where byte == 10 {
+            newlines += 1
+            if newlines >= 9 { return true }
+        }
+        return false
+    }
+
+    static func boundedHeight(for text: String, width: CGFloat, monospaced: Bool, cap: CGFloat) -> CGFloat {
+        if isLikelyOverflowing(text) { return cap }
+        let innerWidth = max(120, width - 24)
+        let rect = (text as NSString).boundingRect(
+            with: CGSize(width: innerWidth, height: cap),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font(monospaced: monospaced)],
+            context: nil
+        )
+        return min(cap, max(44, ceil(rect.height) + 24))
+    }
+
+    func makeUIView(context: Context) -> TextBox {
+        let view = TextBox()
+        view.isEditable = false
+        view.isSelectable = true
+        view.isScrollEnabled = true
+        view.alwaysBounceVertical = false
+        view.showsHorizontalScrollIndicator = false
+        view.showsVerticalScrollIndicator = true
+        view.backgroundColor = .clear
+        view.dataDetectorTypes = []
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
+        view.textContainer.lineFragmentPadding = 0
+        view.textColor = UIColor(RippleInk.text)
+        view.font = Self.font(monospaced: monospaced)
+        view.text = text
+        view.renderedText = text
+        view.renderedMonospaced = monospaced
+        return view
+    }
+
+    func updateUIView(_ view: TextBox, context: Context) {
+        let category = view.traitCollection.preferredContentSizeCategory
+        if view.renderedMonospaced != monospaced || view.renderedTextStyle != category {
+            view.font = Self.font(monospaced: monospaced)
+            view.renderedMonospaced = monospaced
+            view.renderedTextStyle = category
+        }
+        if view.renderedText != text {
+            view.text = text
+            view.renderedText = text
+            view.contentOffset = .zero
+        }
+        if let maxHeight {
+            let overflow = Self.isLikelyOverflowing(text)
+            if overflow {
+                view.isScrollEnabled = true
+            } else {
+                let width = view.bounds.width > 1 ? view.bounds.width : 300
+                let needed = Self.boundedHeight(for: text, width: width, monospaced: monospaced, cap: maxHeight)
+                view.isScrollEnabled = needed >= maxHeight - 1
+            }
+        } else {
+            view.isScrollEnabled = true
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextBox, context: Context) -> CGSize? {
+        guard let maxHeight else { return nil }
+        let width = max(120, proposal.width ?? 320)
+        let height = Self.boundedHeight(for: text, width: width, monospaced: monospaced, cap: maxHeight)
+        return CGSize(width: width, height: height)
+    }
+}
+
+struct ActivityDetailSheet: View {
+    let payload: RippleActivityDetailPayload
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ActivityDetailTextView(text: payload.text, monospaced: payload.monospaced, maxHeight: nil)
+                .ignoresSafeArea(.container, edges: .bottom)
+                .navigationTitle(payload.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        RippleCopyButton(text: payload.text, compact: true)
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { dismiss() }
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 struct RippleActivityView: View {
     let scene: RippleScene
     let line: RippleLine
     let activity: RippleActivity
+    var externalState: RippleActivityState? = nil
+    var onStateChange: ((RippleActivityState) -> Void)? = nil
+    var onOpenDetail: ((RippleActivityDetailPayload) -> Void)? = nil
+
     @AppStorage("ripple.progress.expand") private var autoExpand = true
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var manual: Bool?
-    @State private var openTool = ""
+    @State private var localState = RippleActivityState()
+    @State private var localDetailSheet: RippleActivityDetailPayload?
+
+    private var state: RippleActivityState { externalState ?? localState }
 
     // Explicit user control only: once expanded, steps stay open until the user
     // taps to collapse them (no 5-second auto-collapse timer).
-    private var expanded: Bool { manual ?? (line.live && autoExpand) }
+    private var expanded: Bool { state.manualExpanded ?? (line.live && autoExpand) }
+    private var openTool: String { state.openTool }
     private var steps: [RippleActivity.Tool] { activity.tools }
+
     private var heading: String {
         let count = steps.filter { $0.kind == nil || $0.kind == "tool" }.count
         let suffix = count > 0 ? " · \(count) 次工具调用" : ""
         return "\(steps.count) 个步骤" + suffix
     }
 
+    private func commit(_ next: RippleActivityState) {
+        if let onStateChange {
+            onStateChange(next)
+        } else {
+            localState = next
+        }
+    }
+
     private func toggle() {
         let opening = !expanded
-        manual = opening
+        var next = state
+        next.manualExpanded = opening
+        if !opening && !next.openTool.isEmpty {
+            next.openTool = ""
+            scene.send("toolInfo", line.id, "")
+        }
+        commit(next)
         if opening {
             scene.send("expandSteps", line.id)
-        } else if !openTool.isEmpty {
-            selectTool("")
         }
     }
 
     private func selectTool(_ key: String) {
-        openTool = key
+        var next = state
+        if !key.isEmpty { next.manualExpanded = true }
+        next.openTool = key
+        commit(next)
+        if !key.isEmpty {
+            scene.send("expandSteps", line.id)
+        }
         scene.send("toolInfo", line.id, key)
     }
 
     var body: some View {
-        if steps.isEmpty {
-            if line.live { RippleSkeleton.small }
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
+        Group {
+            if steps.isEmpty {
+                if line.live { RippleSkeleton.small }
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
                     Button(action: toggle) {
                         HStack(spacing: 7) {
                             RippleIcon(.list, 16)
@@ -87,22 +249,31 @@ struct RippleActivityView: View {
                         }.font(.footnote).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(RipplePress()).accessibilityIdentifier("ripple.activity")
                         .accessibilityValue(expanded ? "已展开" : "已收起")
-                if expanded {
-                    ForEach(steps) { step in
-                        stepRow(step)
+                    if expanded {
+                        ForEach(steps) { step in
+                            stepRow(step)
+                        }
                     }
-                    .transition(.opacity)
+                }
+                .foregroundStyle(RippleInk.thought)
+                .onAppear {
+                    if onStateChange == nil && line.live && autoExpand && state.manualExpanded == nil {
+                        var next = state
+                        next.manualExpanded = true
+                        commit(next)
+                    }
+                }
+                .onValueChange(of: line.live) { live in
+                    if onStateChange == nil && live && autoExpand && state.manualExpanded == nil {
+                        var next = state
+                        next.manualExpanded = true
+                        commit(next)
+                    }
                 }
             }
-            .foregroundStyle(RippleInk.thought)
-            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: expanded)
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9), value: openTool)
-            .onAppear {
-                if line.live && autoExpand && manual == nil { manual = true }
-            }
-            .onValueChange(of: line.live) { live in
-                if live && autoExpand && manual == nil { manual = true }
-            }
+        }
+        .sheet(item: $localDetailSheet) { payload in
+            ActivityDetailSheet(payload: payload)
         }
     }
 
@@ -121,19 +292,38 @@ struct RippleActivityView: View {
 
     @ViewBuilder private func stepDetailBox(_ step: RippleActivity.Tool, text: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let bodyText = Text(verbatim: text)
-            .font(.system(.footnote, design: step.kind == "tool" ? .monospaced : .default))
-            .foregroundStyle(RippleInk.text)
-            .lineSpacing(3)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let monospaced = step.kind == "tool"
+        let overflowing = ActivityDetailTextView.isLikelyOverflowing(text)
+        let payload = RippleActivityDetailPayload(
+            id: "\(line.id):\(step.id)",
+            title: detailHeading(step),
+            text: text,
+            monospaced: monospaced
+        )
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 2) {
                 Text(detailHeading(step))
                     .font(.caption.weight(.medium))
                     .foregroundStyle(RippleInk.subdued)
                 Spacer(minLength: 0)
+                if overflowing {
+                    Button {
+                        if let onOpenDetail {
+                            onOpenDetail(payload)
+                        } else {
+                            localDetailSheet = payload
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(RippleInk.subdued)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(RipplePress())
+                    .accessibilityLabel("全屏查看" + detailHeading(step))
+                }
                 if !text.isEmpty {
                     RippleCopyButton(text: text, compact: true)
                 }
@@ -142,40 +332,13 @@ struct RippleActivityView: View {
             .padding(.trailing, 2)
             .frame(minHeight: 36)
             Divider().opacity(0.6)
-            // Compact fit for short notes; bounded scrollable box with a subtle
-            // bottom overflow fade for long logs/thinking.
-            ViewThatFits(in: .vertical) {
-                bodyText
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(12)
-                ScrollView(.vertical) {
-                    bodyText
-                        .padding(.horizontal, 12)
-                        .padding(.top, 12)
-                        .padding(.bottom, 26)
-                }
-                .scrollIndicators(.visible)
-                .rippleScrollBounceBasedOnSize()
-                .mask(
-                    LinearGradient(
-                        stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.87),
-                            .init(color: .black.opacity(0.18), location: 1)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-            }
-            .frame(maxHeight: 220)
+            ActivityDetailTextView(text: text, monospaced: monospaced, maxHeight: 220)
         }
         .background(.primary.opacity(0.055), in: shape)
         .overlay(shape.strokeBorder(.primary.opacity(0.10), lineWidth: 0.7).allowsHitTesting(false))
         .padding(.bottom, 6)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(detailHeading(step))
-        .transition(.opacity)
     }
 
     @ViewBuilder private func stepRow(_ step: RippleActivity.Tool) -> some View {
@@ -183,10 +346,6 @@ struct RippleActivityView: View {
         let preview = step.preview ?? ""
         let caption = step.caption ?? ""
         Button {
-            if !open {
-                manual = true
-                scene.send("expandSteps", line.id)
-            }
             selectTool(open ? "" : step.id)
         } label: {
             HStack(alignment: .top, spacing: 7) {
@@ -208,13 +367,12 @@ struct RippleActivityView: View {
                     }
                     if !caption.isEmpty {
                         Text(verbatim: caption).foregroundStyle(RippleInk.subdued)
-                            .fixedSize(horizontal: false, vertical: true).transition(.opacity)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
             .font(.footnote).multilineTextAlignment(.leading)
             .padding(.vertical, 6).frame(minHeight: 44).contentShape(Rectangle())
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: caption)
         }
         .buttonStyle(RipplePress()).accessibilityValue(open ? "已展开" : "已收起")
         if open {
