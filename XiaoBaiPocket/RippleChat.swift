@@ -1330,135 +1330,252 @@ private struct RipplePickerModifier: ViewModifier {
     }
 }
 
+// Apple Photos-style native UIScrollView viewer: focal-point double-tap zoom,
+// inertial panning, rubber-band bounce, and velocity-aware pull-down dismissal.
+private struct ZoomablePhotoView: UIViewControllerRepresentable {
+    let image: UIImage
+    let title: String
+    let reduceMotion: Bool
+    let onDismiss: () -> Void
+    let onDismissProgress: (CGFloat) -> Void
+
+    final class Controller: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        private let scrollView = UIScrollView()
+        private let imageView = UIImageView()
+        private var dismissPan: UIPanGestureRecognizer!
+        private var currentImage: UIImage
+        private var photoTitle: String
+        var reduceMotion: Bool
+        var onDismiss: () -> Void
+        var onDismissProgress: (CGFloat) -> Void
+        private var lastViewportSize: CGSize = .zero
+
+        init(image: UIImage, title: String, reduceMotion: Bool,
+             onDismiss: @escaping () -> Void, onDismissProgress: @escaping (CGFloat) -> Void) {
+            self.currentImage = image
+            self.photoTitle = title
+            self.reduceMotion = reduceMotion
+            self.onDismiss = onDismiss
+            self.onDismissProgress = onDismissProgress
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+
+            scrollView.delegate = self
+            scrollView.minimumZoomScale = 1
+            scrollView.maximumZoomScale = 4
+            scrollView.bouncesZoom = true
+            scrollView.showsHorizontalScrollIndicator = false
+            scrollView.showsVerticalScrollIndicator = false
+            scrollView.contentInsetAdjustmentBehavior = .never
+            scrollView.backgroundColor = .clear
+            scrollView.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(scrollView)
+            NSLayoutConstraint.activate([
+                scrollView.topAnchor.constraint(equalTo: view.topAnchor),
+                scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                scrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+
+            imageView.image = currentImage
+            imageView.contentMode = .scaleAspectFit
+            imageView.isUserInteractionEnabled = true
+            imageView.isAccessibilityElement = true
+            imageView.accessibilityLabel = photoTitle
+            scrollView.addSubview(imageView)
+
+            let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
+            doubleTap.numberOfTapsRequired = 2
+            scrollView.addGestureRecognizer(doubleTap)
+
+            let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
+            singleTap.numberOfTapsRequired = 1
+            singleTap.require(toFail: doubleTap)
+            scrollView.addGestureRecognizer(singleTap)
+
+            dismissPan = UIPanGestureRecognizer(target: self, action: #selector(handleDismissPan(_:)))
+            dismissPan.delegate = self
+            view.addGestureRecognizer(dismissPan)
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            let size = scrollView.bounds.size
+            guard size.width > 1, size.height > 1 else { return }
+            if size != lastViewportSize {
+                lastViewportSize = size
+                layoutBaseImage(resetZoom: scrollView.zoomScale <= 1.01)
+            } else {
+                centerImage()
+            }
+        }
+
+        func update(image: UIImage, title: String, reduceMotion: Bool) {
+            self.reduceMotion = reduceMotion
+            if photoTitle != title {
+                photoTitle = title
+                imageView.accessibilityLabel = title
+            }
+            if image !== currentImage {
+                let aspectChanged = abs((image.size.width / max(1, image.size.height)) -
+                                        (currentImage.size.width / max(1, currentImage.size.height))) > 0.02
+                currentImage = image
+                imageView.image = image
+                if aspectChanged && scrollView.zoomScale <= 1.01 {
+                    layoutBaseImage(resetZoom: true)
+                }
+            }
+        }
+
+        private func layoutBaseImage(resetZoom: Bool) {
+            let bounds = scrollView.bounds.size
+            guard bounds.width > 1, bounds.height > 1,
+                  currentImage.size.width > 0, currentImage.size.height > 0 else { return }
+            if resetZoom { scrollView.zoomScale = 1 }
+            let scale = min(bounds.width / currentImage.size.width, bounds.height / currentImage.size.height)
+            let fitted = CGSize(width: max(1, currentImage.size.width * scale),
+                                height: max(1, currentImage.size.height * scale))
+            let savedScale = scrollView.zoomScale
+            scrollView.zoomScale = 1
+            imageView.frame = CGRect(origin: .zero, size: fitted)
+            scrollView.contentSize = fitted
+            scrollView.zoomScale = savedScale
+            centerImage()
+        }
+
+        private func centerImage() {
+            let bounds = scrollView.bounds.size
+            let content = scrollView.contentSize
+            let insetX = max(0, (bounds.width - content.width) / 2)
+            let insetY = max(0, (bounds.height - content.height) / 2)
+            scrollView.contentInset = UIEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX)
+        }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            centerImage()
+        }
+
+        @objc private func handleSingleTap() {
+            if scrollView.zoomScale <= 1.01 { onDismiss() }
+        }
+
+        @objc private func handleDoubleTap(_ sender: UITapGestureRecognizer) {
+            if scrollView.zoomScale > 1.01 {
+                scrollView.setZoomScale(1, animated: !reduceMotion)
+            } else {
+                let targetScale: CGFloat = 2.5
+                let point = sender.location(in: imageView)
+                let width = scrollView.bounds.width / targetScale
+                let height = scrollView.bounds.height / targetScale
+                let rect = CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height)
+                scrollView.zoom(to: rect, animated: !reduceMotion)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === dismissPan else { return true }
+            guard scrollView.zoomScale <= 1.01 else { return false }
+            let v = dismissPan.velocity(in: view)
+            return v.y > 0 && abs(v.y) > abs(v.x)
+        }
+
+        @objc private func handleDismissPan(_ sender: UIPanGestureRecognizer) {
+            let dy = max(0, sender.translation(in: view).y)
+            let vy = sender.velocity(in: view).y
+            switch sender.state {
+            case .began, .changed:
+                scrollView.transform = CGAffineTransform(translationX: 0, y: dy)
+                onDismissProgress(min(1, dy / 360))
+            case .ended, .cancelled, .failed:
+                if dy > 110 || vy > 700 {
+                    onDismiss()
+                } else if reduceMotion {
+                    scrollView.transform = .identity
+                    onDismissProgress(0)
+                } else {
+                    let initial = dy > 1 ? max(-4, min(4, -vy / dy)) : 0
+                    let timing = UISpringTimingParameters(dampingRatio: 0.86, initialVelocity: CGVector(dx: 0, dy: initial))
+                    let animator = UIViewPropertyAnimator(duration: 0.30, timingParameters: timing)
+                    animator.addAnimations {
+                        self.scrollView.transform = .identity
+                    }
+                    animator.startAnimation()
+                    onDismissProgress(0)
+                }
+            default: break
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(image: image, title: title, reduceMotion: reduceMotion,
+                   onDismiss: onDismiss, onDismissProgress: onDismissProgress)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.onDismiss = onDismiss
+        controller.onDismissProgress = onDismissProgress
+        controller.update(image: image, title: title, reduceMotion: reduceMotion)
+    }
+}
+
 struct RipplePhotoPreview: View {
     @ObservedObject var scene: RippleScene
     let item: RippleOption
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var zoom: CGFloat = 1
-    @State private var livePinch: CGFloat = 1
-    @State private var pinching = false
-    @State private var offset: CGSize = .zero
-    @State private var dragBase: CGSize = .zero
-    @State private var dismissDrag: CGFloat = 0
+    @State private var dismissProgress: CGFloat = 0
 
     private var activeImage: UIImage? {
         scene.attachmentPreview.flatMap({ $0.id == item.id ? $0.image : nil }) ??
             scene.messageImages[item.id] ?? scene.attachmentImages[item.id]
     }
 
-    private func clampedOffset(_ raw: CGSize, zoom: CGFloat, in size: CGSize) -> CGSize {
-        guard let image = activeImage, image.size.width > 0, image.size.height > 0 else { return .zero }
-        let fit = min(size.width / image.size.width, size.height / image.size.height)
-        let maxX = max(0, (image.size.width * fit * zoom - size.width) / 2)
-        let maxY = max(0, (image.size.height * fit * zoom - size.height) / 2)
-        return CGSize(width: min(maxX, max(-maxX, raw.width)),
-                      height: min(maxY, max(-maxY, raw.height)))
-    }
-
     var body: some View {
-        let currentZoom = min(4, max(1, zoom * livePinch))
-        GeometryReader { geo in
-            ZStack(alignment: .top) {
-                Color.black.opacity(max(0.25, 1 - Double(abs(dismissDrag) / 360)))
-                    .ignoresSafeArea()
+        ZStack(alignment: .top) {
+            Color.black.opacity(max(0.25, 1 - Double(dismissProgress)))
+                .ignoresSafeArea()
+            if let image = activeImage {
+                ZoomablePhotoView(
+                    image: image,
+                    title: item.title,
+                    reduceMotion: reduceMotion,
+                    onDismiss: { dismiss() },
+                    onDismissProgress: { dismissProgress = $0 }
+                )
+                .ignoresSafeArea()
+            } else if scene.missingImages.contains(item.id) {
+                Text("正在请求原图，若无法显示请检查电脑连接").foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        if zoom <= 1.01 { dismiss() }
-                    }
-                if let image = activeImage {
-                    Image(uiImage: image).resizable().scaledToFit()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .scaleEffect(currentZoom)
-                        .offset(x: offset.width, y: zoom > 1.01 ? offset.height : dismissDrag)
-                        .ripplePinch(
-                            updating: { value in
-                                pinching = true
-                                dismissDrag = 0
-                                livePinch = value
-                            },
-                            ended: { value in
-                                let next = min(4, max(1, zoom * value))
-                                zoom = next
-                                livePinch = 1
-                                pinching = false
-                                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
-                                    if next <= 1.01 {
-                                        offset = .zero
-                                        dragBase = .zero
-                                    } else {
-                                        offset = clampedOffset(offset, zoom: next, in: geo.size)
-                                        dragBase = offset
-                                    }
-                                }
-                            }
-                        )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 8)
-                                .onChanged { value in
-                                    guard !pinching else { return }
-                                    let activeZoom = min(4, max(1, zoom * livePinch))
-                                    if activeZoom > 1.01 {
-                                        let candidate = CGSize(width: dragBase.width + value.translation.width,
-                                                               height: dragBase.height + value.translation.height)
-                                        offset = clampedOffset(candidate, zoom: activeZoom, in: geo.size)
-                                    } else if value.translation.height > 0 {
-                                        dismissDrag = value.translation.height
-                                    }
-                                }
-                                .onEnded { value in
-                                    guard !pinching else {
-                                        dismissDrag = 0
-                                        return
-                                    }
-                                    let activeZoom = min(4, max(1, zoom * livePinch))
-                                    if activeZoom > 1.01 {
-                                        dragBase = clampedOffset(offset, zoom: activeZoom, in: geo.size)
-                                        offset = dragBase
-                                    } else if value.predictedEndTranslation.height > 150 || value.translation.height > 110 {
-                                        dismiss()
-                                    } else {
-                                        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.85)) {
-                                            dismissDrag = 0
-                                        }
-                                    }
-                                }
-                        )
-                        .onTapGesture(count: 2) {
-                            withAnimation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.85)) {
-                                if zoom > 1.01 {
-                                    zoom = 1
-                                    offset = .zero
-                                    dragBase = .zero
-                                } else {
-                                    zoom = 2
-                                }
-                            }
-                        }
-                        .accessibilityLabel(item.title)
-                } else if scene.missingImages.contains(item.id) {
-                    Text("正在请求原图，若无法显示请检查电脑连接").foregroundStyle(.white)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    RippleSkeleton(rows: 3).padding(36).environment(\.colorScheme, .dark)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                RippleGlassGroup(spacing: 10) {
-                    HStack {
-                        if let image = activeImage {
-                            ShareLink(item: Image(uiImage: image), preview: SharePreview(item.title, image: Image(uiImage: image))) {
-                                RippleIcon(.share).target.environment(\.colorScheme, .dark)
-                                    .rippleGlassCircle(interactive: true, clear: true, dim: true)
-                            }
-                            .accessibilityLabel("分享或保存图片")
-                        }
-                        Spacer()
-                        Button { dismiss() } label: {
-                            RippleIcon(.close).target.environment(\.colorScheme, .dark)
+                    .onTapGesture { dismiss() }
+            } else {
+                RippleSkeleton(rows: 3).padding(36).environment(\.colorScheme, .dark)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            RippleGlassGroup(spacing: 10) {
+                HStack {
+                    if let image = activeImage {
+                        ShareLink(item: Image(uiImage: image), preview: SharePreview(item.title, image: Image(uiImage: image))) {
+                            RippleIcon(.share).target.environment(\.colorScheme, .dark)
                                 .rippleGlassCircle(interactive: true, clear: true, dim: true)
-                        }.accessibilityLabel("关闭预览")
-                    }.padding(14)
-                }
+                        }
+                        .accessibilityLabel("分享或保存图片")
+                    }
+                    Spacer()
+                    Button { dismiss() } label: {
+                        RippleIcon(.close).target.environment(\.colorScheme, .dark)
+                            .rippleGlassCircle(interactive: true, clear: true, dim: true)
+                    }.accessibilityLabel("关闭预览")
+                }.padding(14)
             }
         }
         .buttonStyle(RipplePress())
@@ -1709,7 +1826,257 @@ private struct RippleTextShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// Keep high-frequency drawer drag state isolated so KeyboardStack rootViews aren't reassigned at 120Hz.
+// Native UIKit UIScreenEdgePanGestureRecognizer + velocity-matched spring drawer.
+// Vertical chat gestures never pass through SwiftUI DragGesture arbitration, and
+// 120Hz interactive drags transform CALayers directly without re-evaluating views.
+private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRepresentable {
+    let side: CGFloat
+    let drawer: Bool
+    let enabled: Bool
+    let reduceMotion: Bool
+    let onToggle: (Bool) -> Void
+    let main: Main
+    let sidebar: Sidebar
+
+    final class Controller: UIViewController, UIGestureRecognizerDelegate {
+        let mainHost: UIHostingController<Main>
+        let sidebarHost: UIHostingController<Sidebar>
+        private let scrimView = UIView()
+        private var sidebarWidthConstraint: NSLayoutConstraint!
+        private var edgePan: UIScreenEdgePanGestureRecognizer!
+        private var closePan: UIPanGestureRecognizer!
+        private var animator: UIViewPropertyAnimator?
+
+        private var sideWidth: CGFloat
+        private var isOpen: Bool
+        private var drawerEnabled: Bool
+        private var reduceMotion: Bool
+        private var latestSidebar: Sidebar
+        var onToggle: (Bool) -> Void
+
+        private var isDragging = false
+        private var dragStartReveal: CGFloat = 0
+        private var currentReveal: CGFloat = 0
+
+        init(side: CGFloat, drawer: Bool, enabled: Bool, reduceMotion: Bool,
+             onToggle: @escaping (Bool) -> Void, main: Main, sidebar: Sidebar) {
+            self.sideWidth = max(1, side)
+            self.isOpen = drawer
+            self.drawerEnabled = enabled
+            self.reduceMotion = reduceMotion
+            self.latestSidebar = sidebar
+            self.onToggle = onToggle
+            self.mainHost = UIHostingController(rootView: main)
+            self.sidebarHost = UIHostingController(rootView: sidebar)
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .clear
+
+            embed(mainHost, background: .clear)
+            NSLayoutConstraint.activate([
+                mainHost.view.topAnchor.constraint(equalTo: view.topAnchor),
+                mainHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                mainHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                mainHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+
+            scrimView.backgroundColor = UIColor.black.withAlphaComponent(0.28)
+            scrimView.alpha = 0
+            scrimView.isHidden = true
+            scrimView.translatesAutoresizingMaskIntoConstraints = false
+            let scrimTap = UITapGestureRecognizer(target: self, action: #selector(handleScrimTap))
+            scrimView.addGestureRecognizer(scrimTap)
+            view.addSubview(scrimView)
+            NSLayoutConstraint.activate([
+                scrimView.topAnchor.constraint(equalTo: view.topAnchor),
+                scrimView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                scrimView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+                scrimView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            ])
+
+            embed(sidebarHost, background: UIColor(RippleInk.canvas))
+            sidebarWidthConstraint = sidebarHost.view.widthAnchor.constraint(equalToConstant: sideWidth)
+            NSLayoutConstraint.activate([
+                sidebarHost.view.topAnchor.constraint(equalTo: view.topAnchor),
+                sidebarHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                sidebarHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                sidebarWidthConstraint
+            ])
+
+            edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            edgePan.edges = .left
+            edgePan.delegate = self
+            view.addGestureRecognizer(edgePan)
+
+            closePan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            closePan.delegate = self
+            view.addGestureRecognizer(closePan)
+
+            applyReveal(isOpen ? sideWidth : 0)
+            syncInteractivity()
+        }
+
+        private func embed<V: View>(_ child: UIHostingController<V>, background: UIColor) {
+            addChild(child)
+            if #available(iOS 16.4, *) { child.safeAreaRegions = .container }
+            child.view.backgroundColor = background
+            child.view.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(child.view)
+            child.didMove(toParent: self)
+        }
+
+        func update(side: CGFloat, drawer: Bool, enabled: Bool, reduceMotion: Bool,
+                    onToggle: @escaping (Bool) -> Void, main: Main, sidebar: Sidebar) {
+            self.onToggle = onToggle
+            self.drawerEnabled = enabled
+            self.reduceMotion = reduceMotion
+            self.latestSidebar = sidebar
+            mainHost.rootView = main
+            let clampedSide = max(1, side)
+            if abs(clampedSide - sideWidth) > 0.5 {
+                sideWidth = clampedSide
+                sidebarWidthConstraint?.constant = clampedSide
+                if !isDragging {
+                    applyReveal(isOpen ? sideWidth : 0)
+                }
+            }
+            let sidebarVisible = drawer || isDragging || currentReveal > 0.5
+            if sidebarVisible {
+                sidebarHost.rootView = sidebar
+            }
+            if drawer != isOpen && !isDragging {
+                isOpen = drawer
+                if drawer { sidebarHost.rootView = sidebar }
+                animate(toOpen: drawer, velocityX: 0)
+            } else if !enabled && isOpen && !isDragging {
+                isOpen = false
+                animate(toOpen: false, velocityX: 0)
+            }
+        }
+
+        private func applyReveal(_ value: CGFloat) {
+            let clamped = max(0, min(sideWidth, value))
+            currentReveal = clamped
+            let progress = clamped / max(1, sideWidth)
+            let visible = clamped > 0.5 || isDragging || isOpen
+            sidebarHost.view.isHidden = !visible
+            scrimView.isHidden = !visible
+            mainHost.view.transform = CGAffineTransform(translationX: clamped, y: 0)
+            sidebarHost.view.transform = CGAffineTransform(translationX: clamped - sideWidth, y: 0)
+            scrimView.alpha = progress
+        }
+
+        private func syncInteractivity() {
+            mainHost.view.isUserInteractionEnabled = !isOpen
+            mainHost.view.accessibilityElementsHidden = isOpen
+        }
+
+        private func animate(toOpen targetOpen: Bool, velocityX: CGFloat) {
+            animator?.stopAnimation(true)
+            animator = nil
+            let targetReveal = targetOpen ? sideWidth : 0
+            let remaining = targetReveal - currentReveal
+            if reduceMotion || abs(remaining) < 0.5 {
+                applyReveal(targetReveal)
+                syncInteractivity()
+                return
+            }
+            sidebarHost.view.isHidden = false
+            scrimView.isHidden = false
+            let normalized = max(-6, min(6, velocityX / remaining))
+            let timing = UISpringTimingParameters(dampingRatio: 0.90, initialVelocity: CGVector(dx: normalized, dy: 0))
+            let spring = UIViewPropertyAnimator(duration: 0.34, timingParameters: timing)
+            spring.addAnimations {
+                self.currentReveal = targetReveal
+                self.mainHost.view.transform = CGAffineTransform(translationX: targetReveal, y: 0)
+                self.sidebarHost.view.transform = CGAffineTransform(translationX: targetReveal - self.sideWidth, y: 0)
+                self.scrimView.alpha = targetOpen ? 1 : 0
+            }
+            spring.addCompletion { [weak self] _ in
+                guard let self else { return }
+                self.animator = nil
+                self.applyReveal(self.isOpen ? self.sideWidth : 0)
+                self.syncInteractivity()
+            }
+            animator = spring
+            spring.startAnimation()
+            syncInteractivity()
+        }
+
+        @objc private func handleScrimTap() {
+            guard isOpen else { return }
+            isOpen = false
+            animate(toOpen: false, velocityX: 0)
+            onToggle(false)
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === edgePan {
+                return drawerEnabled && !isOpen
+            }
+            if gestureRecognizer === closePan {
+                guard isOpen else { return false }
+                let v = closePan.velocity(in: view)
+                return abs(v.x) > abs(v.y) && v.x < 0
+            }
+            return true
+        }
+
+        @objc private func handlePan(_ sender: UIPanGestureRecognizer) {
+            let dx = sender.translation(in: view).x
+            let vx = sender.velocity(in: view).x
+            switch sender.state {
+            case .began:
+                animator?.stopAnimation(true)
+                animator = nil
+                isDragging = true
+                dragStartReveal = currentReveal
+                if !isOpen {
+                    view.endEditing(true)
+                    sidebarHost.rootView = latestSidebar
+                    sidebarHost.view.isHidden = false
+                    scrimView.isHidden = false
+                }
+            case .changed:
+                applyReveal(dragStartReveal + dx)
+            case .ended, .cancelled, .failed:
+                isDragging = false
+                let projected = currentReveal + vx * 0.16
+                let targetOpen: Bool
+                if !isOpen && vx > 450 { targetOpen = true }
+                else if isOpen && vx < -450 { targetOpen = false }
+                else { targetOpen = projected > sideWidth * 0.35 }
+                let changed = targetOpen != isOpen
+                isOpen = targetOpen
+                animate(toOpen: targetOpen, velocityX: vx)
+                if changed { onToggle(targetOpen) }
+            default: break
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Controller, context: Context) -> CGSize? {
+        guard let width = proposal.width, let height = proposal.height,
+              width.isFinite, height.isFinite else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        Controller(side: side, drawer: drawer, enabled: enabled, reduceMotion: reduceMotion,
+                   onToggle: onToggle, main: main, sidebar: sidebar)
+    }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.update(side: side, drawer: drawer, enabled: enabled, reduceMotion: reduceMotion,
+                          onToggle: onToggle, main: main, sidebar: sidebar)
+    }
+}
+
 private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: View {
     let side: CGFloat
     let drawer: Bool
@@ -1719,67 +2086,29 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
     let main: Main
     let sidebar: Sidebar
     let toast: Toast?
-    @State private var drag: CGFloat = 0
-
-    private func edgeSwipe() -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .onChanged { value in
-                guard drawer || value.startLocation.x <= 24 else { return }
-                let d = value.translation
-                guard abs(d.width) > abs(d.height) else { return }
-                drag = drawer ? max(-side, min(0, d.width)) : min(side, max(0, d.width))
-            }
-            .onEnded { value in
-                guard drawer || value.startLocation.x <= 24 else { return }
-                let d = value.predictedEndTranslation
-                let next = abs(d.width) > abs(d.height)
-                    ? (drawer ? d.width > -side * 0.35 : d.width > side * 0.35)
-                    : drawer
-                withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.31, dampingFraction: 0.91)) {
-                    drag = 0
-                }
-                if next != drawer { onToggle(next) }
-            }
-    }
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        let reveal = max(0, min(side, (drawer ? side : 0) + drag))
         ZStack(alignment: .leading) {
-            main
-                .offset(x: reveal)
-                .accessibilityHidden(drawer)
-                .allowsHitTesting(!drawer)
-            // Keep vertical chat touches 100% native to UICollectionView; only
-            // attach the edge drag recognizer to a narrow leading strip away from top/bottom buttons.
-            if !drawer && enabled {
-                Color.clear
-                    .frame(width: 20)
-                    .frame(maxHeight: .infinity)
-                    .padding(.vertical, 92)
-                    .contentShape(Rectangle())
-                    .gesture(edgeSwipe())
-                    .accessibilityHidden(true)
-            }
-            if drawer || drag > 0 {
-                Color.black.opacity(0.28 * Double(reveal / max(1, side)))
-                    .ignoresSafeArea().onTapGesture { onToggle(false) }
-                    .accessibilityHidden(true)
-                sidebar
-                    .frame(width: side)
-                    .frame(maxHeight: .infinity)
-                    .background(RippleInk.canvas.ignoresSafeArea(.container, edges: [.vertical, .leading]))
-                    .offset(x: reveal - side)
-                    .transition(.move(edge: .leading))
-                    .simultaneousGesture(edgeSwipe())
+            NativeDrawerBridge(
+                side: side,
+                drawer: drawer,
+                enabled: enabled,
+                reduceMotion: reduceMotion,
+                onToggle: onToggle,
+                main: main
+                    .environment(\.colorScheme, colorScheme)
+                    .environment(\.dynamicTypeSize, dynamicTypeSize),
+                sidebar: sidebar
+                    .environment(\.colorScheme, colorScheme)
+                    .environment(\.dynamicTypeSize, dynamicTypeSize)
                     .accessibilityAction(.escape) { onToggle(false) }
-            }
+            )
             if let toast {
                 toast
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .onValueChange(of: drawer) { _ in
-            if drag != 0 { drag = 0 }
-        }
     }
 }

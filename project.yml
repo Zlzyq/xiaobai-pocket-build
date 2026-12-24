@@ -6,6 +6,11 @@ options:
   xcodeVersion: "16.0"
   createIntermediateGroups: true
 
+packages:
+  SwiftMarkdown:
+    url: https://github.com/swiftlang/swift-markdown.git
+    exactVersion: 0.7.3
+
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -13,7 +18,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "69.8"
+    CURRENT_PROJECT_VERSION: "70"
 
 targets:
   XiaoBaiPocket:
@@ -24,12 +29,47 @@ targets:
         excludes:
           - Info.plist
           - ChatLayout/LICENSE.txt
+    dependencies:
+      - package: SwiftMarkdown
+        product: Markdown
     settings:
       base:
         PRODUCT_NAME: XiaoBaiPocket
         PRODUCT_BUNDLE_IDENTIFIER: com.xiaobai.pocket
         INFOPLIST_FILE: XiaoBaiPocket/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        DEVELOPMENT_TEAM: ""
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+  Preview:
+    type: application
+    platform: iOS
+    sources:
+      - path: XiaoBaiPocket
+        excludes:
+          - Info.plist
+          - ChatLayout/LICENSE.txt
+          - AppDelegate.swift
+          - SceneDelegate.swift
+          - WebViewController.swift
+          - RipplePhotos.swift
+          - RippleReceipts.swift
+          - RippleCompletionWatch.swift
+          - RippleSharing.swift
+          - SpeechCapture.swift
+      - path: Smoke/Preview.swift
+    dependencies:
+      - package: SwiftMarkdown
+        product: Markdown
+    settings:
+      base:
+        PRODUCT_NAME: Preview
+        PRODUCT_BUNDLE_IDENTIFIER: com.ripple.preview
+        INFOPLIST_FILE: Smoke/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Manual
         CODE_SIGNING_ALLOWED: NO

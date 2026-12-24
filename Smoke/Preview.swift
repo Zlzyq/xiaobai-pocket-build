@@ -1270,6 +1270,51 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         try? await Task.sleep(nanoseconds: 150_000_000)
         let afterGap = cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.maxY
         precondition(abs(cv.contentOffset.y - lockedY) <= 2 && afterGap > 200, "Reading position jumped on completion: offset=\(cv.contentOffset.y) locked=\(lockedY) gap=\(afterGap)")
+
+        // 4. B70 Apple swift-markdown GFM nested lists, strikethrough, inline code & rich table cells.
+        let nested = """
+        - 外层 **加粗**
+          - 嵌套子项 `code`
+          - [x] 子任务 ~~旧方案~~
+        1. 第一步
+        2. 第二步
+
+        | 列名 | 说明 |
+        |---|---|
+        | **核心** | `ChatLayout` + [文档](https://example.invalid) |
+        """
+        let parsedNested = RippleBlock.parse(nested)
+        precondition(parsedNested.contains(where: { if case .item(_, let d, _) = $0 { return d == 1 }; return false }), "Nested list depth missing")
+        precondition(parsedNested.contains(where: { if case .table(let rows) = $0 { return rows.count == 2 && rows[1][0].contains("核心") }; return false }), "GFM rich table missing")
+        let inlineAttr = RippleInlineMarkdown.attributed("**粗体** ~~删除~~ `代码` [链接](https://example.invalid)", partial: false)
+        precondition(inlineAttr != nil && String(inlineAttr!.characters).contains("粗体"))
+
+        // 5. B70 Native UIScreenEdgePanGestureRecognizer on drawer & UIScrollView photo zoomer.
+        @MainActor func hasEdgePan(_ view: UIView) -> Bool {
+            if view.gestureRecognizers?.contains(where: { $0 is UIScreenEdgePanGestureRecognizer }) == true { return true }
+            return view.subviews.contains(where: { hasEdgePan($0) })
+        }
+        precondition(hasEdgePan(chatHost.view), "Missing native UIScreenEdgePanGestureRecognizer on drawer")
+
+        let samplePhoto = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 180)).image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 180))
+        }
+        isolated.local = true
+        isolated.setLocalPhoto(samplePhoto, id: "zoom-demo")
+        let previewOption = RippleOption(id: "zoom-demo", title: "缩放演示")
+        let photoHost = UIHostingController(rootView: RipplePhotoPreview(scene: isolated, item: previewOption))
+        window?.rootViewController = photoHost
+        window?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        @MainActor func findZoomScroll(_ view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView, sv.maximumZoomScale >= 3 { return sv }
+            for child in view.subviews {
+                if let sv = findZoomScroll(child) { return sv }
+            }
+            return nil
+        }
+        precondition(findZoomScroll(photoHost.view) != nil, "Missing native UIScrollView photo zoomer")
     }
 
     private func timeline(in view: UIView) -> UIScrollView? {

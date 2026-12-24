@@ -6,34 +6,41 @@ devices = [d for runtime in json.load(sys.stdin)["devices"].values() for d in ru
 preferred = [d for d in devices if d["name"].startswith(("iPhone 17", "iPhone 16"))]
 print((preferred or devices)[0]["udid"])
 ')
-APP="$PWD/Preview.app"
-mkdir -p "$APP" previews
-cat > "$APP/Info.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.ripple.preview</string>
-<key>CFBundleExecutable</key><string>Preview</string>
-<key>CFBundleName</key><string>Preview</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>69.8</string>
-<key>CADisableMinimumFrameDurationOnPhone</key><true/>
-<key>MinimumOSVersion</key><string>16.0</string>
-<key>UILaunchScreen</key><dict/>
-<key>UIDeviceFamily</key><array><integer>1</integer></array>
-</dict></plist>
-EOF
+mkdir -p previews
+
+# Generate Xcode project so SwiftPM dependencies (swift-markdown) match the production app.
+if command -v xcodegen >/dev/null 2>&1; then
+  xcodegen generate
+else
+  XG_DIR="${RUNNER_TEMP:-/tmp}/xcodegen-dist"
+  mkdir -p "$XG_DIR"
+  if [ ! -x "$XG_DIR/xcodegen/bin/xcodegen" ]; then
+    curl -fsSL -o "$XG_DIR/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip"
+    unzip -oq "$XG_DIR/xcodegen.zip" -d "$XG_DIR"
+  fi
+  "$XG_DIR/xcodegen/bin/xcodegen" generate
+fi
+
 # Compile the fixtures once before booting CoreSimulator to avoid competing for RAM.
 echo "Compiling native fixtures for $(uname -m)"
-xcrun --sdk iphonesimulator swiftc -whole-module-optimization -Onone -parse-as-library -swift-version 5 \
-    -target "$(uname -m)-apple-ios16.0-simulator" -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-    XiaoBaiPocket/ChatLayout/*.swift XiaoBaiPocket/ChatLayout/Extensions/*.swift XiaoBaiPocket/ChatLayout/Model/*.swift \
-    XiaoBaiPocket/Ripple{History,Controls,Scene,Composer,Chat,Timeline,Library,Settings,Picker,Markdown,Activity,LaunchEntry,Drawing,TaskNotice}.swift \
-    XiaoBaiPocket/RippleUsage.swift XiaoBaiPocket/RippleVoiceBackdrop.swift \
-    XiaoBaiPocket/RippleVoiceKit.swift XiaoBaiPocket/RippleVoiceEngine.swift XiaoBaiPocket/DirectDownload.swift \
-    XiaoBaiPocket/LaunchAnimationView.swift Smoke/Preview.swift -o "$APP/Preview"
-cp XiaoBaiPocket/voices.json "$APP/voices.json"
+xcodebuild \
+  -project XiaoBaiPocket.xcodeproj \
+  -scheme Preview \
+  -configuration Debug \
+  -sdk iphonesimulator \
+  -destination "generic/platform=iOS Simulator" \
+  -derivedDataPath build/PreviewDerivedData \
+  ARCHS="$(uname -m)" \
+  ONLY_ACTIVE_ARCH=YES \
+  CODE_SIGNING_ALLOWED=NO \
+  CODE_SIGNING_REQUIRED=NO \
+  CODE_SIGN_IDENTITY="" \
+  build
+
+APP="build/PreviewDerivedData/Build/Products/Debug-iphonesimulator/Preview.app"
+test -x "$APP/Preview"
 codesign --force -s - "$APP"
+
 echo "Booting simulator for the regression suite"
 xcrun simctl boot "$UDID"
 trap 'xcrun simctl shutdown "$UDID"' EXIT
