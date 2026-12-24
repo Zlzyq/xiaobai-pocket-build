@@ -1,41 +1,91 @@
 import SwiftUI
 import UIKit
 
-// SwiftUI can deliver a content preference before the scroll view commits
-// its new contentSize. Read the actual viewport after layout instead. Never
-// take over the system's delegate or replace its keyboard/gesture handling.
+// The lazy stack estimates the height of unmounted rows. Only this marker,
+// laid out after the last row and footer, supplies an exact bottom coordinate.
+private struct TimelineEnd: UIViewRepresentable {
+    let follow: TimelineFollow
+
+    func makeUIView(context: Context) -> Marker {
+        let view = Marker()
+        view.isUserInteractionEnabled = false
+        view.follow = follow
+        return view
+    }
+
+    func updateUIView(_ view: Marker, context: Context) {
+        view.follow = follow
+        if view.window != nil { view.report() }
+    }
+
+    final class Marker: UIView {
+        weak var follow: TimelineFollow?
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { report() }
+        }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            report()
+        }
+        func report() {
+            follow?.endMarker = self
+            follow?.probe?.schedule()
+        }
+    }
+}
+
 private struct TimelineViewport: UIViewRepresentable {
     let follow: TimelineFollow
+    let revealEnd: () -> Void
     let onBlankTap: () -> Void
 
     func makeUIView(context: Context) -> Probe {
         let view = Probe()
         view.isUserInteractionEnabled = false
         view.follow = follow
+        follow.probe = view
+        view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
         return view
     }
 
     func updateUIView(_ view: Probe, context: Context) {
         view.follow = follow
+        follow.probe = view
+        view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
         view.schedule()
     }
 
     final class Probe: UIView, UIGestureRecognizerDelegate {
         weak var follow: TimelineFollow?
+        var revealEnd: (() -> Void)?
         var onBlankTap: (() -> Void)?
         private weak var scroll: UIScrollView?
         private weak var blankTap: UITapGestureRecognizer?
         private var observations: [NSKeyValueObservation] = []
         private var pending = false
-        private var deferredAnchor = false
         private var settling = false
-        private var lastVisible: CGFloat = 0
+        private var seekingEnd = false
+        private var hadMarker = false
+        private var verifyAlignment = false
 
-        // Inertia may finish without another size observation. Keep the system delegate.
+        // Use the scroll view's own pan so slow drags and cancellations share
+        // the same lifecycle as inertia and interactive keyboard dismissal.
         @objc private func panChanged(_ gesture: UIPanGestureRecognizer) {
-            if [.ended, .failed, .cancelled].contains(gesture.state) { settle() }
+            switch gesture.state {
+            case .began, .changed:
+                let delta = gesture.translation(in: window)
+                if follow?.canScroll == true && abs(delta.y) > abs(delta.x) {
+                    follow?.drag(delta.y)
+                }
+            case .ended, .failed, .cancelled:
+                follow?.release()
+                schedule()
+                settle()
+            default: break
+            }
         }
 
         private func settle() {
@@ -46,7 +96,8 @@ private struct TimelineViewport: UIViewRepresentable {
                 self.settling = false
                 guard let view = self.scroll, self.window != nil else { return }
                 self.measure()
-                if view.isDecelerating || view.isDragging { self.settle() }
+                if view.isDecelerating || view.isDragging || view.isTracking { self.settle() }
+                else { self.follow?.finishGesture() }
             }
         }
 
@@ -57,8 +108,10 @@ private struct TimelineViewport: UIViewRepresentable {
                 blankTap = nil
             }
             scroll?.panGestureRecognizer.removeTarget(self, action: #selector(panChanged(_:)))
-            deferredAnchor = false
-            lastVisible = 0
+            seekingEnd = false
+            hadMarker = false
+            verifyAlignment = false
+            follow?.finishGesture()
             observations.removeAll()
             scroll = nil
         }
@@ -123,36 +176,51 @@ private struct TimelineViewport: UIViewRepresentable {
                 observations = [
                     viewport.observe(\.contentSize) { [weak self] _, _ in self?.schedule() },
                     viewport.observe(\.contentInset) { [weak self] _, _ in self?.schedule() },
-                    viewport.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
-                        if change.oldValue?.size != change.newValue?.size ||
-                            view.isTracking || view.isDecelerating || self?.follow?.pinned == false {
-                            self?.schedule()
-                        }
-                    }
+                    viewport.observe(\.bounds) { [weak self] _, _ in self?.schedule() }
                 ]
             }
             guard let scroll else { return }
             let top = scroll.adjustedContentInset.top
             let visible = scroll.bounds.height - top - scroll.adjustedContentInset.bottom
-            let content = CGRect(origin: CGPoint(x: 0, y: -(scroll.contentOffset.y + top)), size: scroll.contentSize)
-            guard visible > 1, content.height > 0 else { return }
-            let resized = abs(lastVisible - visible) > 0.5 || abs(content.height - follow.contentHeight) > 0.5
-            lastVisible = visible
-            _ = follow.needsAnchor(frame: content, viewport: visible)
-            let end = max(-top, content.height - visible - top)
-            let gap = end - scroll.contentOffset.y
-            if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || follow.dragging {
-                deferredAnchor = follow.pinned && (deferredAnchor || resized)
-                if resized { settle() }
+            guard visible > 1, scroll.contentSize.height > 0 else { return }
+            let marker = follow.endMarker
+            let mounted = marker?.window != nil && marker?.isDescendant(of: scroll) == true &&
+                (marker?.bounds.height ?? 0) > 0
+            var content = CGRect(origin: CGPoint(x: 0, y: -(scroll.contentOffset.y + top)), size: scroll.contentSize)
+            if mounted, let marker {
+                content.size.height = marker.convert(marker.bounds, to: scroll).maxY
+            }
+            let changed = follow.needsAnchor(frame: content, viewport: visible, measuredEnd: mounted)
+            let mountedNow = mounted && !hadMarker
+            hadMarker = mounted
+            if mounted { seekingEnd = false }
+            guard follow.pinned else {
+                verifyAlignment = false
+                seekingEnd = false
                 return
             }
-            // Use a single bottom anchor. Overshooting the last lazy row during
-            // a keyboard resize can otherwise leave the visible region blank.
-            let correction = (follow.pinned && (resized || deferredAnchor)) || gap < -1
-            deferredAnchor = false
-            guard correction, abs(gap) > 1 else { return }
-            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: end), animated: false)
-            follow.measure(0)
+            if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || follow.dragging {
+                if changed || mountedNow { verifyAlignment = true; settle() }
+                return
+            }
+            guard mounted else {
+                // Ask SwiftUI to materialize a distant row by ID. Never use
+                // the lazy stack's provisional contentSize as an offset.
+                guard !seekingEnd, follow.canScroll else { return }
+                seekingEnd = true
+                revealEnd?()
+                schedule()
+                return
+            }
+            let verifying = verifyAlignment
+            verifyAlignment = false
+            guard (changed || mountedNow || verifying), abs(follow.gap) > 1 else { return }
+            let target = CGPoint(x: scroll.contentOffset.x, y: scroll.contentOffset.y + follow.gap)
+            scroll.setContentOffset(target, animated: false)
+            // Re-read both the committed offset and marker after layout. Allow
+            // one retry if UIKit clamped the first correction during an insert.
+            verifyAlignment = !verifying
+            schedule()
         }
     }
 }
@@ -160,6 +228,8 @@ private struct TimelineViewport: UIViewRepresentable {
 // Only publish changes to the anchor and return button. Geometry can
 // change on every scroll frame without invalidating the message list.
 final class TimelineFollow: ObservableObject {
+    fileprivate weak var endMarker: UIView?
+    fileprivate weak var probe: TimelineViewport.Probe?
     @Published private(set) var showReturn = false
     @Published private(set) var pinned = true
     private(set) var dragging = false
@@ -172,18 +242,15 @@ final class TimelineFollow: ObservableObject {
 
     // Read content and viewport in the same layout pass. A keyboard/IME
     // resize can already have been compensated by the system scroll view.
-    func needsAnchor(frame: CGRect, viewport: CGFloat) -> Bool {
+    func needsAnchor(frame: CGRect, viewport: CGFloat, measuredEnd: Bool = true) -> Bool {
         guard viewport > 0, frame.height > 0 else { return false }
         let resized = frame.height != contentHeight || viewport != viewportHeight
         contentHeight = frame.height
         viewportHeight = viewport
-        // Publishing a return-button update during a pinned resize is unnecessary.
-        if pinned && !dragging {
-            gap = frame.maxY - viewport
-        } else {
-            measure(frame.maxY - viewport)
-        }
-        return resized && pinned && !dragging && frame.height > viewport && gap > 1
+        let distance = frame.minY + max(0, frame.height - viewport)
+        // A missing lazy row cannot confirm a return to the bottom.
+        measure(measuredEnd ? distance : max(2, distance))
+        return resized && pinned && measuredEnd && abs(gap) > 1
     }
 
     private func updateButton() {
@@ -200,15 +267,21 @@ final class TimelineFollow: ObservableObject {
     func drag(_ translation: CGFloat) {
         dragging = true
         let delta = translation - previous
+        // Keep sub-point movement until the cumulative distance is meaningful.
+        guard abs(delta) > 0.5 else { return }
         previous = translation
-        if delta > 0.5 { pause() }
-        if delta < -0.5 { returning = true }
+        if delta > 0 { pause() }
+        else { returning = true }
     }
 
     func release() {
         dragging = false
         previous = 0
-        if returning && gap <= 1 { resume() }
+    }
+
+    func finishGesture() {
+        release()
+        returning = false
     }
 
     func measure(_ distance: CGFloat) {
@@ -285,11 +358,14 @@ struct RippleTimeline: View {
                                       sheet: $sheet).equatable().id(line.id)
                     }
                     footer
-                    Color.clear.frame(height: 28).id("end")
+                    Color.clear.frame(height: 28)
+                        .background(TimelineEnd(follow: follow).allowsHitTesting(false)).id("end")
                 }
                 .frame(maxWidth: 720).padding(.horizontal, 21).padding(.top, 14)
                 .frame(maxWidth: .infinity).contentShape(Rectangle())
-                .background(TimelineViewport(follow: follow) {
+                .background(TimelineViewport(follow: follow, revealEnd: {
+                    proxy.scrollTo("end", anchor: .bottom)
+                }) {
                     scene.input.field.closeTray()
                     scene.input.field.endEditing(true)
                 }.allowsHitTesting(false))
@@ -298,13 +374,6 @@ struct RippleTimeline: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Color.clear.frame(height: dockInset).allowsHitTesting(false)
             }
-            .simultaneousGesture(DragGesture(minimumDistance: 6, coordinateSpace: .global)
-                .onChanged { gesture in
-                    if follow.canScroll && abs(gesture.translation.height) > abs(gesture.translation.width) {
-                        follow.drag(gesture.translation.height)
-                    }
-                }
-                .onEnded { _ in follow.release() })
             .onAppear {
                 if let focus, lines.contains(where: { $0.id == focus }) {
                     follow.pause()

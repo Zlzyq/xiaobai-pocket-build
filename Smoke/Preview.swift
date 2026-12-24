@@ -104,6 +104,27 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(!bottom.needsAnchor(frame: adjusted, viewport: 286))
         bottom.release()
         precondition(!bottom.needsAnchor(frame: adjusted, viewport: 264) && !bottom.pinned)
+        let slow = TimelineFollow()
+        for step in 1...60 { slow.drag(CGFloat(step) / 10) }
+        slow.release()
+        precondition(!slow.pinned)
+        precondition(!slow.needsAnchor(frame: content, viewport: 650) && slow.gap < 0)
+        precondition(!slow.needsAnchor(frame: content, viewport: 490) && slow.showReturn)
+        slow.drag(-5)
+        slow.release()
+        _ = slow.needsAnchor(frame: content, viewport: 580, measuredEnd: false)
+        precondition(!slow.pinned)
+        slow.finishGesture()
+        slow.measure(0)
+        precondition(!slow.pinned)
+        let insert = TimelineFollow()
+        _ = insert.needsAnchor(frame: content, viewport: 580)
+        var grown = content
+        grown.size.height += 84
+        precondition(!insert.needsAnchor(frame: grown, viewport: 580, measuredEnd: false))
+        precondition(insert.gap == 84)
+        _ = insert.needsAnchor(frame: grown.offsetBy(dx: 0, dy: -82), viewport: 580)
+        precondition(insert.gap == 2)
         scene.input.field.output = { [weak self] event in
             guard let height = event["height"] as? CGFloat else { return }
             DispatchQueue.main.async {
