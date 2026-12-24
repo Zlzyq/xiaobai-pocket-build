@@ -131,16 +131,20 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         slow.measure(0)
         slow.finishGesture()
         precondition(!slow.pinned)
-        slow.liveID = "first"
+        slow.track("first")
         slow.drag(-22)
         slow.release()
         slow.measure(0)
         precondition(slow.pinned)
         slow.measure(200)
-        precondition(!slow.shouldHoldFirstPage(id: "first", y: 40, height: 800, measuredEnd: true))
-        slow.liveID = "second"
-        precondition(slow.shouldHoldFirstPage(id: "second", y: 40, height: 800, measuredEnd: true))
-        precondition(slow.shouldHoldFirstPage(id: "second", y: 40, height: 800, measuredEnd: false))
+        precondition(slow.firstPageAdvance(id: "first", y: 40, height: 800, measuredEnd: true) == nil)
+        slow.track("second")
+        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: true) == 0)
+        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: false) == 0)
+        precondition(slow.firstPageAdvance(id: "second", y: 360, height: 800, measuredEnd: false) == 215)
+        slow.track(nil)
+        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: true) == 0)
+        precondition(slow.firstPageAdvance(id: "other", y: 40, height: 800, measuredEnd: true) == nil)
         let insert = TimelineFollow()
         _ = insert.needsAnchor(frame: content, viewport: 580)
         var grown = content
@@ -1100,15 +1104,15 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         var reply = line("route", text, false)
         reply["live"] = true
         reply["progress"] = "正在整理路线"
-        update(["order":["walk","route"], "lines":[question,reply]])
+        var pending = line("outbox", "待核对", true)
+        pending["pending"] = true
+        update(["order":["walk","route","outbox"], "lines":[question,reply,pending]])
         try? await Task.sleep(nanoseconds: 450_000_000)
         @MainActor func append(_ chunk: String) {
             update(["append":["id":"route", "offset":text.utf16.count, "text":chunk]])
             text += chunk
-            precondition(scene.lines.last?.text == text)
+            precondition(scene.lines[1].text == text)
         }
-        append((1...32).map { "\n\n第 \($0) 站，沿着海岸线慢慢走。🌊" }.joined())
-        await capture("reading-start")
         @MainActor func marker(_ parent: UIView) -> TimelineMarker.Marker? {
             if let mark = parent as? TimelineMarker.Marker, mark.replyID == "route" { return mark }
             for child in parent.subviews {
@@ -1116,7 +1120,11 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             }
             return nil
         }
-        guard let list = timeline(in: view), let follow = marker(list)?.follow else {
+        guard let initial = marker(view) else { fatalError("Missing heading") }
+        let initialY = initial.convert(initial.bounds, to: view).minY
+        append((1...32).map { "\n\n第 \($0) 站，沿着海岸线慢慢走。🌊" }.joined())
+        await capture("reading-start")
+        guard let list = timeline(in: view), let heading = marker(list), let follow = heading.follow else {
             fatalError("Missing live answer")
         }
         @MainActor func position() -> CGFloat {
@@ -1124,7 +1132,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             return body.convert(body.bounds, to: list).minY - list.contentOffset.y - list.adjustedContentInset.top
         }
         let start = position()
-        precondition(!follow.pinned && follow.showReturn && abs(start) <= 1, "Lost the first line: \(start)")
+        let headingShift = heading.convert(heading.bounds, to: view).minY - initialY
+        precondition(!follow.pinned && follow.showReturn && abs(headingShift) <= 1, "Heading moved: \(headingShift)")
         // Model a slow advance, then stop partway through the answer.
         for step in 1...8 {
             follow.drag(CGFloat(-12 * step))
@@ -1134,7 +1143,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         follow.finishGesture()
         try? await Task.sleep(nanoseconds: 120_000_000)
         let resting = position()
-        precondition(abs(resting + 96) <= 1)
+        precondition(abs(resting - start + 96) <= 1)
         for part in 33...44 {
             append("\n\n第 \(part) 站，继续向灯塔走。")
             try? await Task.sleep(nanoseconds: 90_000_000)
@@ -1143,11 +1152,11 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         reply["progress"] = ""
         reply["text"] = text
         reply["live"] = false
-        update(["lines":[reply]])
+        update(["order":["walk","route"], "lines":[reply]])
         await capture("reading-finished")
         let final = position()
         precondition(abs(final - resting) <= 1 && !follow.pinned, "Text moved on completion: \(final)")
-        let log = "reading first=\(start) resting=\(resting) afterCompletion=\(final) appends=12\n"
+        let log = "reading first=\(start) headingShift=\(headingShift) resting=\(resting) afterCompletion=\(final) appends=12\n"
         let file = directory.appendingPathComponent("viewport.txt")
         let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
         try? (previous + log).write(to: file, atomically: true, encoding: .utf8)

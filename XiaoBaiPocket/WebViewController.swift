@@ -169,6 +169,7 @@ final class WebViewController: UIViewController {
         }
         ripple.input.field.output = { [weak self] packet in
             guard let self else { return }
+            if packet["event"] as? String == "submit" { self.ripple.input.submitted.send(()) }
             if packet["event"] as? String == "height", let h = packet["height"] as? CGFloat {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.ripple.meta != nil, self.ripple.input.field.matches(packet) else { return }

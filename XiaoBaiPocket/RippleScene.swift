@@ -194,6 +194,7 @@ private struct RipplePatch: Decodable {
 
 @MainActor final class RippleInput: ObservableObject {
     let field = RippleComposer()
+    let submitted = PassthroughSubject<Void, Never>()
     @Published var height: CGFloat = 44
     @Published var hasText = false
     let focus = RippleEditorFocus()

@@ -50,7 +50,7 @@ private struct TimelineViewport: UIViewRepresentable {
         let view = Probe()
         view.isUserInteractionEnabled = false
         view.follow = follow
-        follow.liveID = liveID
+        follow.track(liveID)
         follow.probe = view
         view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
@@ -59,7 +59,7 @@ private struct TimelineViewport: UIViewRepresentable {
 
     func updateUIView(_ view: Probe, context: Context) {
         view.follow = follow
-        follow.liveID = liveID
+        follow.track(liveID)
         follow.probe = view
         view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
@@ -213,12 +213,12 @@ private struct TimelineViewport: UIViewRepresentable {
                body.window != nil, body.isDescendant(of: scroll), body.bounds.height > 0 {
                 let frame = body.convert(body.bounds, to: scroll)
                 let y = frame.minY + content.minY
-                // Stop before the first line scrolls out of view. A single
-                // large append can push the lazy end marker offscreen.
-                if follow.shouldHoldFirstPage(id: id, y: y, height: frame.height, measuredEnd: mounted) {
+                // Once the opening is readable, let the rest grow below it.
+                // Never push an already-visible heading up to the navigation bar.
+                if let advance = follow.firstPageAdvance(id: id, y: y, height: frame.height, measuredEnd: mounted) {
                     follow.pause()
-                    if y > 1 {
-                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: frame.minY - top), animated: false)
+                    if advance > 1 {
+                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: scroll.contentOffset.y + advance), animated: false)
                         schedule()
                     }
                 } else if !follow.pinned, let previous, previous.id == id, previous.frame != frame {
@@ -274,8 +274,15 @@ final class TimelineFollow: ObservableObject {
     fileprivate weak var endMarker: UIView?
     fileprivate weak var replyMarker: TimelineMarker.Marker?
     fileprivate weak var probe: TimelineViewport.Probe?
-    var liveID: String? {
-        didSet { if liveID != oldValue { explicitFollow = false } }
+    private(set) var liveID: String?
+    private var finishingID: String?
+
+    func track(_ id: String?) {
+        guard id != liveID else { return }
+        // The last packet may contain both the bulk of the text and "done".
+        finishingID = id == nil ? liveID : nil
+        if id != nil { explicitFollow = false }
+        liveID = id
     }
     private var explicitFollow = false
     @Published private(set) var showReturn = false
@@ -288,10 +295,14 @@ final class TimelineFollow: ObservableObject {
     private var viewportHeight: CGFloat = 0
     var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
 
-    func shouldHoldFirstPage(id: String, y: CGFloat, height: CGFloat, measuredEnd: Bool) -> Bool {
-        guard pinned, !explicitFollow, id == liveID, viewportHeight > 0 else { return false }
-        if measuredEnd { return gap > max(0, y) + 1 }
-        return height > viewportHeight + 1 && y + height > viewportHeight + 1
+    func firstPageAdvance(id: String, y: CGFloat, height: CGFloat, measuredEnd: Bool) -> CGFloat? {
+        guard pinned, !explicitFollow, id == liveID || id == finishingID, viewportHeight > 0 else { return nil }
+        // Leave up to one quarter of the screen for the prompt. The rest
+        // is a stable reading area even if the lazy end isn't mounted yet.
+        let advance = max(0, y - viewportHeight / 4)
+        let overflow = y + height - viewportHeight
+        guard overflow > advance + 1, !measuredEnd || gap > advance + 1 else { return nil }
+        return advance
     }
 
     // Read content and viewport in the same layout pass. A keyboard/IME
@@ -348,8 +359,9 @@ final class TimelineFollow: ObservableObject {
         updateButton()
     }
 
-    func resume() {
-        explicitFollow = true
+    func resume(explicit: Bool = true) {
+        explicitFollow = explicit
+        finishingID = nil
         if !pinned { pinned = true }
         towardEnd = 0
         probe?.clearReading()
@@ -401,7 +413,10 @@ struct RippleTimeline: View {
     var body: some View {
         // Gesture checks use the committed viewport. No GeometryReader
         // rebuild of the message tree on intermediate keyboard heights.
-        ScrollViewReader { proxy in
+        // Pending outbox rows may sit below the reply while it is streaming.
+        let reply = lines.last(where: { !$0.pending && !$0.user })
+        let liveID = reply?.live == true ? reply?.id : nil
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
                     if meta.earlier {
@@ -413,7 +428,7 @@ struct RippleTimeline: View {
                     }
                     ForEach(lines) { line in
                         RippleMessage(line: line, showToolbar: line.id == toolbarID, scene: scene,
-                                      reading: line.id == lines.last?.id ? follow : nil,
+                                      reading: line.id == reply?.id ? follow : nil,
                                       sheet: $sheet).equatable().id(line.id)
                     }
                     footer
@@ -422,7 +437,7 @@ struct RippleTimeline: View {
                 }
                 .frame(maxWidth: 720).padding(.horizontal, 21).padding(.top, 14)
                 .frame(maxWidth: .infinity).contentShape(Rectangle())
-                .background(TimelineViewport(follow: follow, liveID: lines.last.flatMap { $0.live ? $0.id : nil }, revealEnd: {
+                .background(TimelineViewport(follow: follow, liveID: liveID, revealEnd: {
                     proxy.scrollTo("end", anchor: .bottom)
                 }) {
                     scene.input.field.closeTray()
@@ -432,6 +447,13 @@ struct RippleTimeline: View {
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 Color.clear.frame(height: dockInset).allowsHitTesting(false)
+            }
+            .onReceive(scene.input.submitted) { _ in
+                // A local send starts a new turn. Background refreshes and
+                // queued messages must not take the reader back to the end.
+                guard !meta.streaming else { return }
+                paging = nil
+                follow.resume(explicit: false)
             }
             .onAppear {
                 if let focus, lines.contains(where: { $0.id == focus }), scene.takeFocus(focus) {
