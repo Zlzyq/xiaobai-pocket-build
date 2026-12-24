@@ -447,6 +447,15 @@ struct RippleCropPayload: Identifiable {
         return saved && source == token && generation == owner && !Task.isCancelled
     }
     private(set) var focus: String?
+
+    // A search result is a one-shot navigation request. Several append
+    // packets can arrive before SwiftUI presents the first matching frame.
+    func takeFocus(_ id: String) -> Bool {
+        guard focus == id else { return false }
+        focus = nil
+        return true
+    }
+
     @Published private(set) var revision = 0
     var output: (([String: Any]) -> Void)?
     var onCallEvent: ((RippleCallBridgeEvent) -> Void)?
@@ -614,8 +623,9 @@ struct RippleCropPayload: Identifiable {
                 mediaIDs = nextIDs
             }
         }
-        focus = patch.focus
-        if patch.order != nil || patch.lines != nil || focus != nil { revision += 1 }
+        if changed || patch.focus != nil { focus = patch.focus }
+        if let target = focus, positions[target] == nil { focus = nil }
+        if patch.order != nil || patch.lines != nil || patch.focus != nil { revision += 1 }
         if changed { archive = nil }
         if let result = patch.archive { archive = result }
         if let rows = patch.sessions { sessions = rows }

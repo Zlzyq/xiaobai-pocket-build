@@ -117,6 +117,30 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         slow.finishGesture()
         slow.measure(0)
         precondition(!slow.pinned)
+        // A small reversal at lift-off or an inset change can put the
+        // physical end under a reader who has not asked to follow it.
+        slow.drag(14)
+        slow.drag(12)
+        slow.release()
+        slow.measure(0)
+        slow.finishGesture()
+        precondition(!slow.pinned)
+        slow.drag(-18)
+        slow.release()
+        slow.measure(0, resized: true)
+        slow.measure(0)
+        slow.finishGesture()
+        precondition(!slow.pinned)
+        slow.liveID = "first"
+        slow.drag(-22)
+        slow.release()
+        slow.measure(0)
+        precondition(slow.pinned)
+        slow.measure(200)
+        precondition(!slow.shouldHoldFirstPage(id: "first", y: 40, height: 800, measuredEnd: true))
+        slow.liveID = "second"
+        precondition(slow.shouldHoldFirstPage(id: "second", y: 40, height: 800, measuredEnd: true))
+        precondition(slow.shouldHoldFirstPage(id: "second", y: 40, height: 800, measuredEnd: false))
         let insert = TimelineFollow()
         _ = insert.needsAnchor(frame: content, viewport: 580)
         var grown = content
@@ -349,6 +373,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 precondition(cache.parse(text, live: true) == RippleBlock.parse(text))
             }
             precondition(cache.parse(code, live: false) == RippleBlock.parse(code))
+            await checkStreamReading(in: host.view)
             let drawer = RippleSidebar(scene: scene, meta: scene.meta!, close: {}, settings: {})
                 .frame(width: 348).background(.regularMaterial).frame(maxWidth: .infinity, alignment: .leading)
             window.rootViewController = UIHostingController(rootView: drawer)
@@ -1066,6 +1091,75 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         ) else { fatalError("Missing pixel probe context") }
         probeCtx.draw(cg, in: CGRect(x: -50, y: -50, width: 100, height: 100))
         precondition(pixel[0] > 200 && pixel[1] > 200 && pixel[2] < 60, "Cropped quadrant color drift: \(pixel)")
+    }
+
+    private func checkStreamReading(in view: UIView) async {
+        load(true, running: true)
+        let question = line("walk", "请详细介绍这条海滨步道。", true)
+        var text = "## 从海滨公园出发"
+        var reply = line("route", text, false)
+        reply["live"] = true
+        reply["progress"] = "正在整理路线"
+        update(["order":["walk","route"], "lines":[question,reply]])
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        @MainActor func append(_ chunk: String) {
+            update(["append":["id":"route", "offset":text.utf16.count, "text":chunk]])
+            text += chunk
+            precondition(scene.lines.last?.text == text)
+        }
+        append((1...32).map { "\n\n第 \($0) 站，沿着海岸线慢慢走。🌊" }.joined())
+        await capture("reading-start")
+        @MainActor func marker(_ parent: UIView) -> TimelineMarker.Marker? {
+            if let mark = parent as? TimelineMarker.Marker, mark.replyID == "route" { return mark }
+            for child in parent.subviews {
+                if let mark = marker(child) { return mark }
+            }
+            return nil
+        }
+        guard let list = timeline(in: view), let follow = marker(list)?.follow else {
+            fatalError("Missing live answer")
+        }
+        @MainActor func position() -> CGFloat {
+            guard let body = marker(list) else { fatalError("Answer left the viewport") }
+            return body.convert(body.bounds, to: list).minY - list.contentOffset.y - list.adjustedContentInset.top
+        }
+        let start = position()
+        precondition(!follow.pinned && follow.showReturn && abs(start) <= 1, "Lost the first line: \(start)")
+        // Model a slow advance, then stop partway through the answer.
+        for step in 1...8 {
+            follow.drag(CGFloat(-12 * step))
+            list.setContentOffset(list.contentOffset.applying(.init(translationX: 0, y: 12)), animated: false)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        follow.finishGesture()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        let resting = position()
+        precondition(abs(resting + 96) <= 1)
+        for part in 33...44 {
+            append("\n\n第 \(part) 站，继续向灯塔走。")
+            try? await Task.sleep(nanoseconds: 90_000_000)
+            precondition(abs(position() - resting) <= 1 && !follow.pinned, "Text moved while streaming")
+        }
+        reply["progress"] = ""
+        reply["text"] = text
+        reply["live"] = false
+        update(["lines":[reply]])
+        await capture("reading-finished")
+        let final = position()
+        precondition(abs(final - resting) <= 1 && !follow.pinned, "Text moved on completion: \(final)")
+        let log = "reading first=\(start) resting=\(resting) afterCompletion=\(final) appends=12\n"
+        let file = directory.appendingPathComponent("viewport.txt")
+        let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        try? (previous + log).write(to: file, atomically: true, encoding: .utf8)
+        reply["live"] = true
+        update(["lines":[reply], "focus":"walk"])
+        append("\n\n再补充一站。")
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        precondition(scene.focus == nil, "Unconsumed search target")
+        append("\n\n到达终点。")
+        precondition(scene.focus == nil)
+        follow.resume()
+        load()
     }
 
     private func timeline(in view: UIView) -> UIScrollView? {

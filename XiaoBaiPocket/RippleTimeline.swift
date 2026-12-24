@@ -1,25 +1,29 @@
 import SwiftUI
 import UIKit
 
-// The lazy stack estimates the height of unmounted rows. Only this marker,
-// laid out after the last row and footer, supplies an exact bottom coordinate.
-private struct TimelineEnd: UIViewRepresentable {
+// Measure the actual end and the latest answer's text independently. Tool
+// steps above the answer can change height even after the text has arrived.
+struct TimelineMarker: UIViewRepresentable {
     let follow: TimelineFollow
+    var replyID: String? = nil
 
     func makeUIView(context: Context) -> Marker {
         let view = Marker()
         view.isUserInteractionEnabled = false
         view.follow = follow
+        view.replyID = replyID
         return view
     }
 
     func updateUIView(_ view: Marker, context: Context) {
         view.follow = follow
+        view.replyID = replyID
         if view.window != nil { view.report() }
     }
 
     final class Marker: UIView {
         weak var follow: TimelineFollow?
+        var replyID: String?
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window != nil { report() }
@@ -29,7 +33,8 @@ private struct TimelineEnd: UIViewRepresentable {
             report()
         }
         func report() {
-            follow?.endMarker = self
+            if replyID != nil { follow?.replyMarker = self }
+            else { follow?.endMarker = self }
             follow?.probe?.schedule()
         }
     }
@@ -37,6 +42,7 @@ private struct TimelineEnd: UIViewRepresentable {
 
 private struct TimelineViewport: UIViewRepresentable {
     let follow: TimelineFollow
+    let liveID: String?
     let revealEnd: () -> Void
     let onBlankTap: () -> Void
 
@@ -44,6 +50,7 @@ private struct TimelineViewport: UIViewRepresentable {
         let view = Probe()
         view.isUserInteractionEnabled = false
         view.follow = follow
+        follow.liveID = liveID
         follow.probe = view
         view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
@@ -52,6 +59,7 @@ private struct TimelineViewport: UIViewRepresentable {
 
     func updateUIView(_ view: Probe, context: Context) {
         view.follow = follow
+        follow.liveID = liveID
         follow.probe = view
         view.revealEnd = revealEnd
         view.onBlankTap = onBlankTap
@@ -70,6 +78,9 @@ private struct TimelineViewport: UIViewRepresentable {
         private var seekingEnd = false
         private var hadMarker = false
         private var verifyAlignment = false
+        private var reading: (id: String, frame: CGRect, y: CGFloat)?
+
+        func clearReading() { reading = nil }
 
         // Use the scroll view's own pan so slow drags and cancellations share
         // the same lifecycle as inertia and interactive keyboard dismissal.
@@ -77,8 +88,8 @@ private struct TimelineViewport: UIViewRepresentable {
             switch gesture.state {
             case .began, .changed:
                 let delta = gesture.translation(in: window)
-                if follow?.canScroll == true && abs(delta.y) > abs(delta.x) {
-                    follow?.drag(delta.y)
+                if abs(delta.y) > abs(delta.x), let follow, follow.canScroll || follow.liveID != nil {
+                    follow.drag(delta.y)
                 }
             case .ended, .failed, .cancelled:
                 follow?.release()
@@ -97,14 +108,7 @@ private struct TimelineViewport: UIViewRepresentable {
                 guard let view = self.scroll, self.window != nil else { return }
                 self.measure()
                 if view.isDecelerating || view.isDragging || view.isTracking { self.settle() }
-                else {
-                    // A bounce or a keyboard dismissal can end at the measured
-                    // bottom without a reverse pan. Never infer this from a lazy estimate.
-                    if self.hadMarker, self.follow?.dragging == false, let follow = self.follow, follow.gap <= 1 {
-                        follow.resume()
-                    }
-                    self.follow?.finishGesture()
-                }
+                else { self.follow?.finishGesture() }
             }
         }
 
@@ -118,6 +122,7 @@ private struct TimelineViewport: UIViewRepresentable {
             seekingEnd = false
             hadMarker = false
             verifyAlignment = false
+            reading = nil
             follow?.finishGesture()
             observations.removeAll()
             scroll = nil
@@ -201,12 +206,43 @@ private struct TimelineViewport: UIViewRepresentable {
             let mountedNow = mounted && !hadMarker
             hadMarker = mounted
             if mounted { seekingEnd = false }
+            let interacting = scroll.isTracking || scroll.isDragging || scroll.isDecelerating || follow.dragging
+            let previous = reading
+            reading = nil
+            if !interacting, let body = follow.replyMarker, let id = body.replyID,
+               body.window != nil, body.isDescendant(of: scroll), body.bounds.height > 0 {
+                let frame = body.convert(body.bounds, to: scroll)
+                let y = frame.minY + content.minY
+                // Stop before the first line scrolls out of view. A single
+                // large append can push the lazy end marker offscreen.
+                if follow.shouldHoldFirstPage(id: id, y: y, height: frame.height, measuredEnd: mounted) {
+                    follow.pause()
+                    if y > 1 {
+                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: frame.minY - top), animated: false)
+                        schedule()
+                    }
+                } else if !follow.pinned, let previous, previous.id == id, previous.frame != frame {
+                    // Preserve the location of the text, not an absolute list
+                    // offset. UIKit may have compensated some or all of the shift.
+                    let shift = y - previous.y
+                    let limit = max(0, scroll.contentSize.height - visible)
+                    let target = min(limit, max(0, scroll.contentOffset.y + top + shift)) - top
+                    if abs(target - scroll.contentOffset.y) > 1 {
+                        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: target), animated: false)
+                        schedule()
+                    }
+                }
+                let current = frame.minY - scroll.contentOffset.y - top
+                if !follow.pinned, current <= visible / 2, current + frame.height > 0 {
+                    reading = (id, frame, current)
+                }
+            }
             guard follow.pinned else {
                 verifyAlignment = false
                 seekingEnd = false
                 return
             }
-            if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || follow.dragging {
+            if interacting {
                 if changed || mountedNow { verifyAlignment = true; settle() }
                 return
             }
@@ -236,16 +272,27 @@ private struct TimelineViewport: UIViewRepresentable {
 // change on every scroll frame without invalidating the message list.
 final class TimelineFollow: ObservableObject {
     fileprivate weak var endMarker: UIView?
+    fileprivate weak var replyMarker: TimelineMarker.Marker?
     fileprivate weak var probe: TimelineViewport.Probe?
+    var liveID: String? {
+        didSet { if liveID != oldValue { explicitFollow = false } }
+    }
+    private var explicitFollow = false
     @Published private(set) var showReturn = false
     @Published private(set) var pinned = true
     private(set) var dragging = false
     private(set) var gap: CGFloat = 0
-    private var returning = false
+    private var towardEnd: CGFloat = 0
     private var previous: CGFloat = 0
     private(set) var contentHeight: CGFloat = 0
     private var viewportHeight: CGFloat = 0
     var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
+
+    func shouldHoldFirstPage(id: String, y: CGFloat, height: CGFloat, measuredEnd: Bool) -> Bool {
+        guard pinned, !explicitFollow, id == liveID, viewportHeight > 0 else { return false }
+        if measuredEnd { return gap > max(0, y) + 1 }
+        return height > viewportHeight + 1 && y + height > viewportHeight + 1
+    }
 
     // Read content and viewport in the same layout pass. A keyboard/IME
     // resize can already have been compensated by the system scroll view.
@@ -256,7 +303,7 @@ final class TimelineFollow: ObservableObject {
         viewportHeight = viewport
         let distance = frame.minY + max(0, frame.height - viewport)
         // A missing lazy row cannot confirm a return to the bottom.
-        measure(measuredEnd ? distance : max(2, distance))
+        measure(measuredEnd ? distance : max(2, distance), resized: resized)
         return resized && pinned && measuredEnd && abs(gap) > 1
     }
 
@@ -267,7 +314,8 @@ final class TimelineFollow: ObservableObject {
 
     func pause() {
         if pinned { pinned = false }
-        returning = false
+        probe?.clearReading()
+        towardEnd = 0
         updateButton()
     }
 
@@ -278,7 +326,7 @@ final class TimelineFollow: ObservableObject {
         guard abs(delta) > 0.5 else { return }
         previous = translation
         if delta > 0 { pause() }
-        else { returning = true }
+        else { towardEnd -= delta }
     }
 
     func release() {
@@ -288,20 +336,23 @@ final class TimelineFollow: ObservableObject {
 
     func finishGesture() {
         release()
-        returning = false
+        towardEnd = 0
     }
 
-    func measure(_ distance: CGFloat) {
+    func measure(_ distance: CGFloat, resized: Bool = false) {
         gap = distance
-        // Only a gesture towards the end (including its momentum) may
-        // reattach. A progress row shrinking is not a scroll request.
-        if !dragging && returning && gap <= 1 { resume() }
+        // A tiny reversal at lift-off, a disappearing status row or a
+        // keyboard resize must never turn reading back into auto-follow.
+        if resized && gap <= 1 { towardEnd = 0 }
+        if !dragging && towardEnd >= 5 && abs(gap) <= 1 { resume() }
         updateButton()
     }
 
     func resume() {
+        explicitFollow = true
         if !pinned { pinned = true }
-        returning = false
+        towardEnd = 0
+        probe?.clearReading()
         updateButton()
     }
 }
@@ -362,15 +413,16 @@ struct RippleTimeline: View {
                     }
                     ForEach(lines) { line in
                         RippleMessage(line: line, showToolbar: line.id == toolbarID, scene: scene,
+                                      reading: line.id == lines.last?.id ? follow : nil,
                                       sheet: $sheet).equatable().id(line.id)
                     }
                     footer
                     Color.clear.frame(height: 28)
-                        .background(TimelineEnd(follow: follow).allowsHitTesting(false)).id("end")
+                        .background(TimelineMarker(follow: follow).allowsHitTesting(false)).id("end")
                 }
                 .frame(maxWidth: 720).padding(.horizontal, 21).padding(.top, 14)
                 .frame(maxWidth: .infinity).contentShape(Rectangle())
-                .background(TimelineViewport(follow: follow, revealEnd: {
+                .background(TimelineViewport(follow: follow, liveID: lines.last.flatMap { $0.live ? $0.id : nil }, revealEnd: {
                     proxy.scrollTo("end", anchor: .bottom)
                 }) {
                     scene.input.field.closeTray()
@@ -382,13 +434,15 @@ struct RippleTimeline: View {
                 Color.clear.frame(height: dockInset).allowsHitTesting(false)
             }
             .onAppear {
-                if let focus, lines.contains(where: { $0.id == focus }) {
+                if let focus, lines.contains(where: { $0.id == focus }), scene.takeFocus(focus) {
+                    paging = nil
                     follow.pause()
                     proxy.scrollTo(focus, anchor: .center)
                 }
             }
             .onValueChange(of: revision) { _ in
-                if let target = focus, lines.contains(where: { $0.id == target }) {
+                if let target = focus, lines.contains(where: { $0.id == target }), scene.takeFocus(target) {
+                    paging = nil
                     follow.pause()
                     proxy.scrollTo(target, anchor: .center)
                 } else if let anchor = paging, lines.first?.id != anchor {
@@ -467,11 +521,11 @@ private struct RippleMessage: View, Equatable {
     let line: RippleLine
     let showToolbar: Bool
     let scene: RippleScene
+    let reading: TimelineFollow?
     @Binding var sheet: MessageSheet?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var fileNotice = ""
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.line == rhs.line && lhs.showToolbar == rhs.showToolbar && lhs.scene === rhs.scene
+        lhs.line == rhs.line && lhs.showToolbar == rhs.showToolbar && lhs.scene === rhs.scene && lhs.reading === rhs.reading
     }
 
     var body: some View {
@@ -514,7 +568,11 @@ private struct RippleMessage: View, Equatable {
                 } else {
                     RippleMarkdown(source: line.displayText ?? line.text, streaming: line.live).equatable()
                         .environment(\.openURL, OpenURLAction { openLink($0) })
-                        .transition(.opacity)
+                        .background {
+                            if let reading {
+                                TimelineMarker(follow: reading, replyID: line.id).allowsHitTesting(false)
+                            }
+                        }
                 }
             } else if line.live && line.progress.isEmpty && line.activity == nil {
                 RippleSkeleton(rows: 2).frame(maxWidth: 300)
@@ -541,8 +599,6 @@ private struct RippleMessage: View, Equatable {
             if showToolbar { actions }
         }
         .foregroundStyle(RippleInk.text)
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: line.text.isEmpty)
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: line.live)
         .frame(maxWidth: .infinity, alignment: line.user ? .trailing : .leading)
         .contextMenu {
             if !line.text.isEmpty {
