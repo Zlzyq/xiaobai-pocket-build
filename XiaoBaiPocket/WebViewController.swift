@@ -37,6 +37,8 @@ final class WebViewController: UIViewController {
     }
 
     private let composer = RippleComposer()
+    var loadingRecentThumbnails = false
+    var recentRequests = Set<String>()
     private let ripple = RippleScene()
     private var chatHost: UIHostingController<RippleChat>?
     let launchEntry = RippleLaunchEntry()
@@ -254,6 +256,7 @@ final class WebViewController: UIViewController {
             window.__RIPPLE_PHONE_FLOW__ = 1;
             window.__RIPPLE_MESSAGE_MENU__ = 1;
             window.__RIPPLE_DELTA__ = 1;
+            window.__RIPPLE_TEXT_APPEND__ = 1;
             window.__RIPPLE_RECEIPTS__ = 1;
             window.__RIPPLE_TASK_LINKS__ = 1;
             window.__RIPPLE_VOICE_SEND__ = \(UserDefaults.standard.object(forKey: "ripple.voice.release") as? Bool == false ? 0 : 1);
@@ -488,6 +491,7 @@ final class WebViewController: UIViewController {
             guard let self else { return }
             self.finishLaunchIfReady()
         }
+        launchEntry.onTimeout = { [weak self] in self?.offerLaunchExit() }
         launchEntry.retryConnection = { [weak self] in self?.retryInitialLoad(manual: true) }
         launchEntry.editAddress = { [weak self] in
             self?.retryOnConnection = false
@@ -710,6 +714,8 @@ final class WebViewController: UIViewController {
     }
 
     @objc private func handleDidEnterBackground() {
+        ripple.input.field.flushEdit()
+        launchEntry.scene.input.field.flushEdit()
         if backgroundSince == nil { backgroundSince = Date() }
         completionWatch.start { notice in
             let request = UNNotificationRequest(identifier: "ripple-done-\(UUID().uuidString)",
@@ -834,8 +840,20 @@ final class WebViewController: UIViewController {
                 self.hideSpinner()
             } else {
                 self.launchEntry.retry()
+                self.offerLaunchExit()
             }
         }
+    }
+
+    private func offerLaunchExit() {
+        guard !launchDismissed, pageReady, presentedViewController == nil else { return }
+        let alert = UIAlertController(title: "未能确认首条消息", message: "可以返回草稿核对，或放弃启动页草稿进入对话。不会自动重发。", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "返回草稿", style: .cancel))
+        alert.addAction(UIAlertAction(title: "放弃草稿并进入", style: .destructive) { [weak self] _ in
+            self?.launchEntry.reset()
+            self?.hideSpinner()
+        })
+        present(alert, animated: true)
     }
 
     private func hideSpinner() {
@@ -883,6 +901,12 @@ final class WebViewController: UIViewController {
             }
             return
         }
+        if ripple.needsSnapshot {
+            ripple.send("resyncLines")
+            return
+        }
+        // A late thumbnail alone cannot mount a blank chat over the login screen.
+        guard ripple.meta != nil else { return }
         if let saved = interruptedChat, let meta = ripple.meta {
             interruptedChat = nil
             if saved.url == resolvedServerURL(), saved.scope == meta.recoveryScope,
@@ -1713,7 +1737,8 @@ extension WebViewController: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
-        guard let presenter = topPresenter else { completionHandler(); return }
+        guard frame.isMainFrame, RippleOrigin.matches(frame.securityOrigin, resolvedServerURL()),
+              let presenter = topPresenter else { completionHandler(); return }
         let reply = DialogReply<Void>({ _ in completionHandler() }, cancel: Void())
         let alert = UIAlertController(title: frame.request.url?.host, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "知道了", style: .default) { _ in reply.finish(Void()) })
@@ -1726,7 +1751,8 @@ extension WebViewController: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
-        guard let presenter = topPresenter else { completionHandler(false); return }
+        guard frame.isMainFrame, RippleOrigin.matches(frame.securityOrigin, resolvedServerURL()),
+              let presenter = topPresenter else { completionHandler(false); return }
         let reply = DialogReply(completionHandler, cancel: false)
         let alert = UIAlertController(title: frame.request.url?.host, message: message, preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in reply.finish(false) })
@@ -1741,7 +1767,8 @@ extension WebViewController: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
-        guard let presenter = topPresenter else { completionHandler(nil); return }
+        guard frame.isMainFrame, RippleOrigin.matches(frame.securityOrigin, resolvedServerURL()),
+              let presenter = topPresenter else { completionHandler(nil); return }
         let reply = DialogReply(completionHandler, cancel: nil)
         let alert = UIAlertController(title: frame.request.url?.host, message: prompt, preferredStyle: .alert)
         alert.addTextField { field in

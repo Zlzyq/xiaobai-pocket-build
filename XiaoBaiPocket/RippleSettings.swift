@@ -1,4 +1,6 @@
 import PhotosUI
+import CoreTransferable
+import UniformTypeIdentifiers
 import ImageIO
 import SwiftUI
 import UserNotifications
@@ -648,7 +650,7 @@ private struct RippleMemory: View {
         .onAppear { scene.send("page", "memory") }
         .onDisappear { scene.send("page") }
         .alert("删除这组记忆？", isPresented: Binding(get: {remove != nil}, set: { if !$0 { remove = nil } }), presenting: remove) { item in
-            Button("删除", role: .destructive) { if let key = item.remove { scene.send("select", key) } }
+            Button("删除", role: .destructive) { if let key = item.remove { scene.send("deleteMemory", key) } }
             Button("取消", role: .cancel) {}
         } message: { Text($0.title) }
         .sheet(isPresented: $editing) {
@@ -684,6 +686,28 @@ private struct RippleCropItem: Identifiable {
     let image: UIImage
 }
 
+// Use the provider file while it is valid. Never materialize a full-resolution
+// camera original in Data just to render the crop preview.
+private struct WallpaperImport: Transferable {
+    let image: UIImage
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { file in
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            let sizing: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 2400,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            guard let source = CGImageSourceCreateWithURL(file.file as CFURL, options),
+                  let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, sizing as CFDictionary) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return WallpaperImport(image: UIImage(cgImage: bitmap))
+        }
+    }
+}
+
 struct RippleAlbum: View {
     @ObservedObject var scene: RippleScene
     @Binding var rotation: String
@@ -708,22 +732,6 @@ struct RippleAlbum: View {
 
     private var current: RippleOption? { scene.album.first(where: { $0.selected == true }) }
     private var validChosen: Set<String> { chosen.intersection(Set(scene.album.map(\.id))) }
-
-    nonisolated private static func decodeImage(_ data: Data, maxPixel: Int) -> UIImage? {
-        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel
-        ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
-              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: cgImage)
-    }
-
-    nonisolated private static func jpeg(_ data: Data) -> Data? {
-        decodeImage(data, maxPixel: 1440)?.jpegData(compressionQuality: 0.9)
-    }
 
     private func deleteSelected() {
         let ids = Array(validChosen)
@@ -754,11 +762,15 @@ struct RippleAlbum: View {
             try? await Task.sleep(nanoseconds: 15_000_000_000)
             guard !Task.isCancelled else { return }
             if importing && importProgress == "正在读取原图…" {
+                scene.cropRequest = nil
+                failed = true
                 importing = false
                 importProgress = ""
             }
         }
-        scene.send("fullPhoto", photo.id)
+        let request = UUID().uuidString
+        scene.cropRequest = request
+        scene.send("fullPhoto", photo.id, requestID: request)
     }
 
     private func currentWallpaper(_ photo: RippleOption) -> some View {
@@ -902,6 +914,7 @@ struct RippleAlbum: View {
         }
         .onValueChange(of: selection) { items in
             guard !items.isEmpty else { return }
+            scene.cropRequest = nil
             importing = true
             let owner = scene.generation
             importTask?.cancel()
@@ -912,6 +925,7 @@ struct RippleAlbum: View {
             importTask = nil
             cropLoadTimeoutTask?.cancel()
             cropLoadTimeoutTask = nil
+            scene.cropRequest = nil
             if importProgress == "正在读取原图…" {
                 importing = false
                 importProgress = ""
@@ -930,20 +944,9 @@ struct RippleAlbum: View {
         if items.count == 1, let single = items.first {
             importProgress = "正在打开裁剪…"
             guard !Task.isCancelled else { return }
-            let data: Data? = try? await single.loadTransferable(type: Data.self)
+            let loaded = try? await single.loadTransferable(type: WallpaperImport.self)
             guard !Task.isCancelled else { return }
-            guard let data else {
-                failed = true
-                return
-            }
-            let decoded: UIImage? = await Task.detached(priority: .userInitiated) { () -> UIImage? in
-                autoreleasepool { Self.decodeImage(data, maxPixel: 2400) }
-            }.value
-            guard !Task.isCancelled else { return }
-            guard let decoded else {
-                failed = true
-                return
-            }
+            guard let decoded = loaded?.image else { failed = true; return }
             guard owner == scene.generation else { return }
             cropItem = RippleCropItem(owner: owner, image: decoded)
             return
@@ -952,14 +955,11 @@ struct RippleAlbum: View {
         for (index, item) in items.enumerated() {
             guard !Task.isCancelled else { break }
             importProgress = "正在添加 \(index + 1) / \(items.count)…"
-            let data: Data? = try? await item.loadTransferable(type: Data.self)
-            guard !Task.isCancelled else { break }
-            guard let data else {
-                failed = true
-                continue
-            }
-            let jpeg: Data? = await Task.detached(priority: .userInitiated) { () -> Data? in
-                autoreleasepool { Self.jpeg(data) }
+            let loaded = try? await item.loadTransferable(type: WallpaperImport.self)
+            guard !Task.isCancelled, owner == scene.generation else { break }
+            guard let image = loaded?.image else { failed = true; continue }
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                image.jpegData(compressionQuality: 0.88)
             }.value
             guard !Task.isCancelled else { break }
             guard let jpeg else {

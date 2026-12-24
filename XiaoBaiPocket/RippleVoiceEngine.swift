@@ -267,24 +267,36 @@ enum RippleAudioSessionCoordinator {
         return active
     }
 
-    static func acquire(_ requester: String) -> Bool {
+    // Category, route and activation form one operation. Never allow a late
+    // dictation cleanup to deactivate a call which has already taken over.
+    static func activate(_ requester: String, configure: () throws -> Void) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if requester == "call" {
-            owner = "call"
+        if requester != "call" && owner == "call" { return false }
+        do {
+            try configure()
+            owner = requester
             return true
+        } catch {
+            restore()
+            owner = nil
+            throw error
         }
-        if owner == "call" { return false }
-        owner = requester
-        return true
     }
 
-    static func release(_ requester: String) -> Bool {
+    private static func restore() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.overrideOutputAudioPort(.none)
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+    }
+
+    static func release(_ requester: String) {
         lock.lock()
         defer { lock.unlock() }
-        guard owner == requester else { return false }
+        guard owner == requester else { return }
+        restore()
         owner = nil
-        return true
     }
 }
 
@@ -308,15 +320,11 @@ enum RippleAudioSessionCoordinator {
             #else
             let options: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .duckOthers]
             #endif
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-            // Respect existing headphone/Bluetooth/receiver route by default for privacy.
-            if speaker {
-                try session.overrideOutputAudioPort(.speaker)
-            } else {
-                try session.overrideOutputAudioPort(.none)
-            }
-            try session.setActive(true)
-            _ = RippleAudioSessionCoordinator.acquire("call")
+            guard try RippleAudioSessionCoordinator.activate("call", configure: {
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+                try session.overrideOutputAudioPort(speaker ? .speaker : .none)
+                try session.setActive(true)
+            }) else { return false }
             ownsSession = true
             NotificationCenter.default.post(name: Notification.Name("ripple.callAudioAcquired"), object: nil)
             registerObservers()
@@ -391,13 +399,7 @@ enum RippleAudioSessionCoordinator {
         unregisterObservers()
         guard ownsSession else { return }
         ownsSession = false
-        guard RippleAudioSessionCoordinator.release("call") else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.overrideOutputAudioPort(.none)
-            try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            try session.setActive(false, options: .notifyOthersOnDeactivation)
-        } catch {}
+        RippleAudioSessionCoordinator.release("call")
     }
 
     deinit {

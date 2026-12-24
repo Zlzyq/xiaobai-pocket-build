@@ -68,7 +68,7 @@ struct RippleLaunchClock {
     private var drafts: [Draft] = []
     private var version = 0
     private var revision = 0
-    private var touched = false
+    private var selectedMode = false
     private var editorFocused = false
     private var drawer = false
     private var tray = false
@@ -81,12 +81,13 @@ struct RippleLaunchClock {
     private var openedAt: Date?
     private(set) var ticket: String?
     private(set) var handoff = false
+    var onTimeout: (() -> Void)?
     var onChange: (() -> Void)?
     var retryConnection: (() -> Void)?
     var editAddress: (() -> Void)?
     var historyServer: (() -> URL?)?
     var pickPhotos: ((Int, String) -> Void)?
-    var hasInput: Bool { touched || busy || active.filled }
+    var hasInput: Bool { selectedMode || busy || active.filled || drafts.contains { $0.filled } }
     var busy: Bool { editorFocused || drawer || tray || showingSettings || importing || host.presentedViewController != nil }
 
     init() {
@@ -150,7 +151,6 @@ struct RippleLaunchClock {
         case "edit", "submit":
             guard let value = packet["text"] as? String, let next = packet["revision"] as? Int,
                   next >= revision, ticket == nil else { return }
-            touched = true
             revision = next
             active.text = value
             active.updatedAt = Date()
@@ -181,10 +181,10 @@ struct RippleLaunchClock {
         guard draft !== active else { return }
         if ticket != nil { ticket = nil; toast("待发消息已留在原会话草稿中") }
         scene.input.field.endEditing(true)
+        selectedMode = true
         active = draft
         UserDefaults.standard.set(active.mode, forKey: "RippleLastMode")
         if !drafts.contains(where: { $0 === draft }) { drafts.insert(draft, at: 0) }
-        touched = true
         revision = 0
         version += 1
         render()
@@ -225,7 +225,6 @@ struct RippleLaunchClock {
         case "idea":
             guard !active.filled, let i = Int(value), let ideas = scene.meta?.ideas, ideas.indices.contains(i) else { return }
             active.text = ideas[i]
-            touched = true
             render(focus: true)
         case "retry": retryConnection?()
         case "message":
@@ -258,7 +257,6 @@ struct RippleLaunchClock {
         active.images.append((id, data))
         active.updatedAt = Date()
         scene.setLocalPhoto(image, id: id)
-        touched = true
         render()
         return true
     }
@@ -354,6 +352,7 @@ struct RippleLaunchClock {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard let self, self.handoff, self.ticket == pending else { return }
             self.retry(timedOut: true)
+            self.onTimeout?()
         }
         return packet
     }
@@ -371,11 +370,11 @@ struct RippleLaunchClock {
         if host.presentedViewController != nil { host.dismiss(animated: false) }
         scene.reset()
         isUserInteractionEnabled = true
+        selectedMode = false
         drafts = []
         active = Draft("life")
         version += 1
         revision = 0
-        touched = false
         editorFocused = false
         drawer = false
         tray = false

@@ -10,6 +10,8 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     private let activeKey = "ripple.receipt.batch"
     private let retryKey = "ripple.receipt.retryIDs"
     private let noticesKey = "ripple.receipt.notices"
+    private var renewals = Set<Int>()
+    private let deliveredKey = "ripple.receipt.delivered"
     private let stateLock = NSLock()
     private var pendingFinishes: [() -> Void] = []
     private let notifications = DispatchGroup()
@@ -58,6 +60,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             }
             var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("RippleReceipt " + value, forHTTPHeaderField: "Authorization")
+            request.setValue("1", forHTTPHeaderField: "X-Ripple-Renew")
             request.httpShouldHandleCookies = false
             let transfer = session.downloadTask(with: request)
             transfer.taskDescription = batch
@@ -111,19 +114,28 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
               RippleOrigin.matches(responseURL, originalURL),
               response.mimeType == "application/octet-stream",
               downloadTask.countOfBytesReceived <= 4096,
-              let data = try? Data(contentsOf: location), data.count <= 4096,
-              String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "done"
-        else { return }
+              let data = try? Data(contentsOf: location), data.count <= 4096 else { return }
+        let result = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        if result == "pending", UIApplication.shared.applicationState == .background {
+            renewals.insert(downloadTask.taskIdentifier)
+            return
+        }
+        guard result == "done" else { return }
         let key = String(downloadTask.taskIdentifier)
         guard let noticeData = UserDefaults.standard.dictionary(forKey: noticesKey)?[key] as? Data,
               let notice = try? JSONDecoder().decode(RippleTaskNotice.self, from: noticeData),
-              UIApplication.shared.applicationState != .active else { return }
+              UIApplication.shared.applicationState == .background else { return }
+        let identity = notice.completionID ?? batch + "-" + key
+        var delivered = UserDefaults.standard.stringArray(forKey: deliveredKey) ?? []
+        guard !delivered.contains(identity) else { return }
+        delivered.append(identity)
+        UserDefaults.standard.set(Array(delivered.suffix(96)), forKey: deliveredKey)
         // Consume the notice before scheduling so a late failure cannot notify twice.
         var remaining = UserDefaults.standard.dictionary(forKey: noticesKey) ?? [:]
         remaining.removeValue(forKey: key)
         UserDefaults.standard.set(remaining, forKey: noticesKey)
         notifications.enter()
-        let request = UNNotificationRequest(identifier: "ripple-done-\(batch)-\(downloadTask.taskIdentifier)",
+        let request = UNNotificationRequest(identifier: "ripple-done-\(identity)",
                                             content: notice.content(), trigger: nil)
         UNUserNotificationCenter.current().add(request) { [notifications] _ in notifications.leave() }
     }
@@ -132,6 +144,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         stateLock.lock()
         transfers.removeAll { $0.taskIdentifier == task.taskIdentifier }
         stateLock.unlock()
+        let renew = renewals.remove(task.taskIdentifier) != nil
         guard let batch = task.taskDescription, batch == UserDefaults.standard.string(forKey: activeKey) else { return }
         var notices = UserDefaults.standard.dictionary(forKey: noticesKey) ?? [:]
         let key = String(task.taskIdentifier)
@@ -142,15 +155,15 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
         let networkFailure = (error as? URLError).map {
             [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains($0.code)
         } ?? false
-        if !retried, let prior, let original = task.originalRequest,
+        if renew || !retried, let prior, let original = task.originalRequest,
            original.url?.scheme?.lowercased() == "https",
            original.value(forHTTPHeaderField: "Authorization")?.hasPrefix("RippleReceipt ") == true,
-           networkFailure || status == 429 || (500...599).contains(status) {
+           renew || networkFailure || status == 429 || (500...599).contains(status) {
             let replacement = session.downloadTask(with: original)
             replacement.taskDescription = batch
             let next = String(replacement.taskIdentifier)
             notices[next] = prior
-            retries.insert(next)
+            if !renew { retries.insert(next) }
             stateLock.lock()
             transfers.append(replacement)
             stateLock.unlock()

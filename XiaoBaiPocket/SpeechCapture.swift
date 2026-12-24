@@ -190,10 +190,6 @@ final class SpeechCapture {
             return
         }
         do {
-            guard RippleAudioSessionCoordinator.acquire("dictation") else {
-                fail(turn, "通话中暂不支持语音输入")
-                return
-            }
             if !turn.ownsSession {
                 let session = AVAudioSession.sharedInstance()
                 #if compiler(>=6.2)
@@ -201,10 +197,14 @@ final class SpeechCapture {
                 #else
                 let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetooth]
                 #endif
-                try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
-                // dispose must restore the category even if activation fails.
+                guard try RippleAudioSessionCoordinator.activate("dictation", configure: {
+                    try session.setCategory(.playAndRecord, mode: .spokenAudio, options: options)
+                    try session.setActive(true)
+                }) else {
+                    fail(turn, "通话中暂不支持语音输入")
+                    return
+                }
                 turn.ownsSession = true
-                try session.setActive(true)
             }
             let engine = AVAudioEngine()
             let node = engine.inputNode
@@ -270,8 +270,6 @@ final class SpeechCapture {
             try engine.start()
             output("__onNativeSpeechReady", true, turn.id)
         } catch {
-            // A failed category change leaves only the coordinator to release.
-            if !turn.ownsSession { _ = RippleAudioSessionCoordinator.release("dictation") }
             fail(turn, "启动录音失败，请检查麦克风或音频设备")
         }
     }
@@ -354,15 +352,6 @@ final class SpeechCapture {
         turn.request = nil
         guard turn.ownsSession else { return }
         turn.ownsSession = false
-        guard RippleAudioSessionCoordinator.release("dictation") else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
-            try session.setActive(false, options: .notifyOthersOnDeactivation)
-        } catch {
-            #if DEBUG
-            print("[Ripple] AVAudioSession restore failed: \(error.localizedDescription)")
-            #endif
-        }
+        RippleAudioSessionCoordinator.release("dictation")
     }
 }

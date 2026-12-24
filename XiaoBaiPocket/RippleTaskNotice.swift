@@ -1,9 +1,11 @@
 import Foundation
+import CryptoKit
 import UserNotifications
 
 // Keep names on the phone. Neither a completion check nor its download URL
 // needs the conversation title, prompt, answer or workspace path.
 struct RippleTaskNotice: Codable {
+    let completionID: String?
     let mode: String
     let sessionID: String
     let origin: String
@@ -14,6 +16,8 @@ struct RippleTaskNotice: Codable {
         mode = watch.mode
         sessionID = watch.id
         origin = Self.serverKey(server)
+        let identity = [Self.serverKey(server), watch.mode, watch.id, watch.run].joined(separator: "\u{0}")
+        completionID = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
         let name = (watch.title ?? "").split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         if !showTitle || name.isEmpty || name == "新对话" || name == "新会话" {
             title = ""

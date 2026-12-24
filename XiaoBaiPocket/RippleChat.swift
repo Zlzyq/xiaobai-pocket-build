@@ -21,6 +21,15 @@ extension UIHostingController where Content == RippleChat {
 // the keyboard, including IME candidate rows and interactive dismissal.
 // https://developer.apple.com/documentation/uikit/adjusting-your-layout-with-keyboard-layout-guide
 private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerRepresentable {
+    struct DockState: Equatable {
+        let revision: Int
+        let reading: Bool
+        let importing: Bool
+        let camera: Bool
+        let error: String
+        let scheme: ColorScheme
+    }
+    let dockState: DockState
     let content: Content
     let dock: Dock
     let onDockHeight: (CGFloat) -> Void
@@ -29,6 +38,7 @@ private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerReprese
         let transcript: UIHostingController<Content>
         let bar: UIHostingController<Dock>
         var onDockHeight: ((CGFloat) -> Void)?
+        var appliedDockState: DockState?
         private var reportedDockHeight: CGFloat = 0
         private var pendingDockReport = false
 
@@ -104,7 +114,11 @@ private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerReprese
     func updateUIViewController(_ controller: Controller, context: Context) {
         controller.onDockHeight = onDockHeight
         controller.transcript.rootView = content
-        controller.bar.rootView = dock
+        // Stream-only revisions update the transcript. The input observes its own text and images.
+        if controller.appliedDockState != dockState {
+            controller.appliedDockState = dockState
+            controller.bar.rootView = dock
+        }
     }
 }
 
@@ -150,9 +164,14 @@ struct RippleChat: View {
         case "file":
             guard !scene.local else { importError = "连接后可添加文件"; return }
             let targetOwner = scene.generation
-            // Wait one runloop beat for UIInputView tray dismissal so UIDocumentPicker
-            // presents cleanly from the full-screen root host instead of the bottom dock.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            Task { @MainActor in
+                // Yield while UIKit dismisses the tray, including interactive transitions.
+                await Task.yield()
+                for _ in 0..<40 {
+                    guard scene.generation == targetOwner else { return }
+                    if !scene.input.focus.active && !scene.input.focus.trayOpen { break }
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                }
                 guard scene.generation == targetOwner, !importer, !readingImport, !camera else { return }
                 importer = true
             }
@@ -271,6 +290,9 @@ struct RippleChat: View {
                 }
                 .onValueChange(of: scene.generation) { _ in
                     attachmentPreview = nil
+                    readingImport = false
+                    importer = false
+                    camera = false
                     importError = ""
                     handsFreeGuard?.cancel()
                     handsFreeGuard = nil
@@ -425,6 +447,8 @@ struct RippleChat: View {
     private func chat(_ meta: RippleMeta) -> some View {
         let tint = meta.accent == "deepseek" ? RippleInk.accent : meta.tint
         return KeyboardStack(
+            dockState: .init(revision: scene.dockRevision, reading: readingImport, importing: importer,
+                             camera: camera, error: importError, scheme: scheme),
             content: transcript(meta)
                 .environment(\.rippleDockInset, dockHeight)
                 .tint(tint)
@@ -1213,7 +1237,7 @@ private struct RipplePickerModifier: ViewModifier {
         .fullScreenCover(isPresented: $camera) {
             RippleCamera { photo in
                 camera = false
-                guard let photo else { return }
+                guard let photo, scene.generation == owner else { return }
                 reading = true
                 Task {
                     let bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
@@ -1253,11 +1277,12 @@ private struct RipplePickerModifier: ViewModifier {
                     } else if scene.generation == owner {
                         importError = "照片未能添加"
                     }
-                    reading = false
+                    if scene.generation == owner { reading = false }
                 }
             }.ignoresSafeArea()
         }
         .fileImporter(isPresented: $importer, allowedContentTypes: scene.meta?.desktop == true ? [.data] : [.image, .plainText, .commaSeparatedText, .json], allowsMultipleSelection: true) { result in
+            guard scene.generation == owner else { return }
             guard case .success(let urls) = result else {
                 if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
                     importError = "无法打开文件，请确认已下载到本机再试"
@@ -1267,7 +1292,7 @@ private struct RipplePickerModifier: ViewModifier {
             guard !urls.isEmpty, scene.generation == owner else { return }
             reading = true
             Task {
-                defer { reading = false }
+                defer { if scene.generation == owner { reading = false } }
                 if urls.count > 4 { importError = "一次最多添加 4 份文件" }
                 for url in urls.prefix(4) {
                     let bytes = await Task.detached { () -> Data? in
@@ -1285,7 +1310,12 @@ private struct RipplePickerModifier: ViewModifier {
                             guard let handle = try? FileHandle(forReadingFrom: readURL) else { return }
                             defer { try? handle.close() }
                             if let chunk = try? handle.read(upToCount: maxBytes + 1), chunk.count <= maxBytes {
-                                loaded = chunk
+                                if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+                                    // Decode only a preview-sized bitmap, before the WebKit/base64 boundary.
+                                    loaded = RippleScene.displayImage(chunk, maxPixel: 1800)?.jpegData(compressionQuality: 0.88)
+                                } else {
+                                    loaded = chunk
+                                }
                             }
                         }
                         return coordError == nil ? loaded : nil
@@ -1295,6 +1325,7 @@ private struct RipplePickerModifier: ViewModifier {
                     let isImage = kind?.conforms(to: .image) == true
                     let key = (isImage ? "image:" : "file:") + url.lastPathComponent
                     guard let bytes, await scene.asset(key, data: bytes, owner: owner) else {
+                        guard scene.generation == owner else { return }
                         importError = scene.meta?.desktop == true ? "未能添加文件，请确认文件可读且不超过 15 MB" : "支持图片和 100 KB 内的纯文本。PDF 和 Office 文档请在电脑模式发送。"
                         break
                     }
@@ -1462,7 +1493,7 @@ private struct RippleRecording: View {
 
     var body: some View {
         GeometryReader { geo in
-            let h = min(404, max(handsFree ? 268 : 230, geo.size.height * 0.44))
+            let h = min(geo.size.height, 404, max(handsFree ? 268 : 230, geo.size.height * 0.44))
             let blue = RippleInk.voiceBlue
             let red = RippleInk.voiceRed
             let tone = meta.cancel ? red : blue
@@ -1481,14 +1512,14 @@ private struct RippleRecording: View {
                     RadialGradient(colors: [tone, tone.opacity(0.8), .clear],
                                    center: UnitPoint(x: 0.5, y: 0.78), startRadius: 0, endRadius: h * 0.7)
                     VStack(spacing: 12) {
-                        if !meta.cancel && !meter.transcript.isEmpty {
+                        if h > 210 && !meta.cancel && !meter.transcript.isEmpty {
                             Text(verbatim: String(meter.transcript.suffix(78)))
                                 .font(.title3.weight(.medium)).multilineTextAlignment(.center)
                                 .lineLimit(h < 300 ? 2 : 3).truncationMode(.head)
                                 .padding(.horizontal, 24).privacySensitive()
                         }
-                        wave.frame(width: min(360, geo.size.width * 0.72), height: 48)
-                        Text(caption).font(.subheadline.weight(.medium))
+                        wave.frame(width: min(360, geo.size.width * 0.72), height: h < 280 ? 24 : 48)
+                        Text(caption).font(.subheadline.weight(.medium)).lineLimit(2).minimumScaleFactor(0.75)
                         if handsFree {
                             HStack(spacing: 48) {
                                 Button {
@@ -1520,7 +1551,8 @@ private struct RippleRecording: View {
                             .padding(.top, 4)
                         }
                     }.foregroundStyle(.white).shadow(color: .black.opacity(0.22), radius: 5)
-                        .padding(.bottom, handsFree ? max(36, geo.safeAreaInsets.bottom + 20) : h * 0.18)
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                        .padding(.bottom, handsFree ? min(h * 0.16, max(36, geo.safeAreaInsets.bottom + 20)) : h * 0.18)
                 }
                 .frame(height: h)
                 .contentShape(Rectangle())
@@ -1697,11 +1729,13 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
     private func edgeSwipe() -> some Gesture {
         DragGesture(minimumDistance: 12, coordinateSpace: .global)
             .onChanged { value in
+                guard drawer || value.startLocation.x <= 24 else { return }
                 let d = value.translation
                 guard abs(d.width) > abs(d.height) else { return }
                 drag = drawer ? max(-side, min(0, d.width)) : min(side, max(0, d.width))
             }
             .onEnded { value in
+                guard drawer || value.startLocation.x <= 24 else { return }
                 let d = value.predictedEndTranslation
                 let next = abs(d.width) > abs(d.height)
                     ? (drawer ? d.width > -side * 0.35 : d.width > side * 0.35)
@@ -1709,7 +1743,7 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
                 withAnimation(reduceMotion ? nil : .interactiveSpring(response: 0.31, dampingFraction: 0.91)) {
                     drag = 0
                 }
-                onToggle(next)
+                if next != drawer { onToggle(next) }
             }
     }
 
@@ -1720,11 +1754,7 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
                 .offset(x: reveal)
                 .accessibilityHidden(drawer)
                 .allowsHitTesting(!drawer)
-            if !drawer && enabled {
-                Color.clear.frame(width: 24).contentShape(Rectangle())
-                    .gesture(edgeSwipe())
-                    .accessibilityHidden(true)
-            }
+                .simultaneousGesture(edgeSwipe(), including: !drawer && enabled ? .all : .subviews)
             if drawer || drag > 0 {
                 Color.black.opacity(0.28 * Double(reveal / max(1, side)))
                     .ignoresSafeArea().onTapGesture { onToggle(false) }

@@ -141,6 +141,13 @@ final class RippleComposer: UIView, UITextViewDelegate {
     var voice: ((String, String) -> Void)?
     private var owner = ""
     private var lastSentText = ""
+    private var queuedEdit: DispatchWorkItem?
+    func flushEdit() {
+        guard queuedEdit != nil else { return }
+        queuedEdit?.cancel()
+        queuedEdit = nil
+        emit("edit")
+    }
     private var revision = 0
     private var lastHeight: CGFloat = 0
     private var stopping = false
@@ -489,10 +496,20 @@ final class RippleComposer: UIView, UITextViewDelegate {
         textSize = nil
         revision += 1
         refresh()
-        emit("edit")
+        queuedEdit?.cancel()
+        queuedEdit = nil
+        if textView.text.utf8.count < 4096 { emit("edit"); return }
+        let currentOwner = owner, currentRevision = revision
+        let edit = DispatchWorkItem { [weak self] in
+            guard let self, self.owner == currentOwner, self.revision == currentRevision else { return }
+            self.flushEdit()
+        }
+        queuedEdit = edit
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: edit)
     }
     func textViewDidBeginEditing(_ textView: UITextView) { refresh(); focusChanged?(true); emit("focus") }
     func textViewDidEndEditing(_ textView: UITextView) {
+        flushEdit()
         // Commit the final IME candidate before WebKit echoes the draft.
         if !submitting && !owner.isEmpty && editor.text != lastSentText {
             textSize = nil
@@ -507,6 +524,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
     @objc private func submit() {
         guard !submitting, !action.isHidden else { return }
         if editor.markedTextRange != nil { editor.unmarkText() }
+        flushEdit()
         RippleHaptic.light()
         submitting = true
         action.isEnabled = false
@@ -532,6 +550,8 @@ final class RippleComposer: UIView, UITextViewDelegate {
     }
 
     func reset() {
+        queuedEdit?.cancel()
+        queuedEdit = nil
         closeTray()
         keyboardFrames.finish()
         textSize = nil
@@ -561,6 +581,8 @@ final class RippleComposer: UIView, UITextViewDelegate {
         guard viewport.intersects(box), box.height <= 160 else { reset(); return }
         let changed = owner != newOwner
         if changed {
+            queuedEdit?.cancel()
+            queuedEdit = nil
             closeTray()
             endHold(cancel: true)
             delayedStop?.cancel()

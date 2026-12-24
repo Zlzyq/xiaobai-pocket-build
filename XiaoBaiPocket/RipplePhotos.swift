@@ -54,8 +54,11 @@ extension WebViewController {
     }
 
     private func fetchRecentPhotoThumbnails(limit: Int) {
+        guard !loadingRecentThumbnails else { return }
+        loadingRecentThumbnails = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
+            defer { DispatchQueue.main.async { self.loadingRecentThumbnails = false } }
             let opts = PHFetchOptions()
             opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             opts.fetchLimit = limit
@@ -99,35 +102,42 @@ extension WebViewController {
     }
 
     func loadFullRecentPhoto(assetId: String) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard !recentRequests.contains(assetId) else { return }
+        guard recentRequests.count < 4 else {
+            dispatchRecentPhotoLoaded(id: assetId, dataUrl: "")
+            return
+        }
+        recentRequests.insert(assetId)
+        // A serial worker bounds both iCloud fetches and bitmap encoding.
+        Self.recentWorker.async { [weak self] in
             guard let self else { return }
-            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil)
-            guard let asset = fetched.firstObject else {
-                self.dispatchRecentPhotoLoaded(id: assetId, dataUrl: "")
-                return
+            var encoded = ""
+            defer {
+                let value = encoded
+                DispatchQueue.main.async {
+                    self.recentRequests.remove(assetId)
+                    self.dispatchRecentPhotoLoaded(id: assetId, dataUrl: value)
+                }
             }
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil)
+            guard let asset = fetched.firstObject else { return }
             let opts = PHImageRequestOptions()
             opts.deliveryMode = .highQualityFormat
             opts.resizeMode = .fast
             opts.isNetworkAccessAllowed = true
-            opts.isSynchronous = false
-
-            PHImageManager.default().requestImage(
-                for: asset,
-                targetSize: CGSize(width: 1280, height: 1280),
-                contentMode: .aspectFit,
-                options: opts
-            ) { [weak self] image, info in
-                guard let self else { return }
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
-                if degraded { return }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let encoded = image.flatMap { Self.resizeAndEncodeJPEG($0, maxSide: 1280, quality: 0.80) } ?? ""
-                    self.dispatchRecentPhotoLoaded(id: assetId, dataUrl: encoded)
-                }
+            opts.isSynchronous = true
+            let deadline = Date().addingTimeInterval(25)
+            opts.progressHandler = { _, _, stop, _ in
+                if Date() > deadline { stop.pointee = true }
+            }
+            PHImageManager.default().requestImage(for: asset, targetSize: CGSize(width: 1280, height: 1280),
+                                                 contentMode: .aspectFit, options: opts) { image, _ in
+                encoded = image.flatMap { Self.resizeAndEncodeJPEG($0) } ?? ""
             }
         }
     }
+
+    nonisolated private static let recentWorker = DispatchQueue(label: "ripple.photos.full", qos: .userInitiated)
 
     nonisolated private func dispatchRecentPhotosPayload(_ payload: [String: Any]) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

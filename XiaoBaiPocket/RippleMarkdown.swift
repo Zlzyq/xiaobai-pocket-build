@@ -89,20 +89,33 @@ enum RippleBlock: Equatable {
                     let width = header.count
                     let start = i - 1
                     var rows = [header]
-                    var overflow = width > 32
+                    var budget = 48_000 - line.utf8.count
+                    var overflow = width > 32 || budget < 0 || header.contains { $0.utf8.count > 4096 }
                     i += 1
                     while i < lines.count {
                         let candidate = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !candidate.isEmpty, candidate.contains("|") else { break }
                         // Bound the grid before allocating any padded cells.
-                        if overflow || (rows.count + 1) * width > 600 {
+                        budget -= candidate.utf8.count
+                        if overflow || budget < 0 || (rows.count + 1) * width > 600 {
                             overflow = true
                         } else {
-                            rows.append(Array(cells(candidate).prefix(width)))
+                            let row = Array(cells(candidate).prefix(width))
+                            if row.contains(where: { $0.utf8.count > 4096 }) { overflow = true }
+                            else { rows.append(row) }
                         }
                         i += 1
                     }
-                    if overflow { result.append(.code("表格原文", lines[start..<i].joined(separator: "\n"))) }
+                    if overflow {
+                        var preview = ""
+                        for row in lines[start..<i] {
+                            preview += String(row.prefix(8000)) + "\n"
+                            if preview.utf8.count > 8000 { break }
+                        }
+                        let clipped = preview.utf8.count > 8000
+                        result.append(.code(clipped ? "表格预览 · 复制消息可取全文" : "表格原文",
+                                            String(preview.dropLast().prefix(8000)) + (clipped ? "…" : "")))
+                    }
                     else { result.append(.table(rows)) }
                     continue
                 }
@@ -149,10 +162,16 @@ final class RippleMarkdownPrefix {
             return RippleBlock.parse(text)
         }
         let finished = text[..<split.upperBound]
+        // Reuse safe blank-line boundaries. Compare UTF-8 to detect edits and resets.
+        let extendsPrefix = !prefix.isEmpty && finished.utf8.starts(with: prefix.utf8)
+        if !extendsPrefix { prefix = ""; blocks = [] }
+        let start = text.utf8.index(text.startIndex, offsetBy: prefix.utf8.count)
+        let extra = text[start..<split.upperBound]
+        if extra.isEmpty { return blocks + RippleBlock.parse(String(text[split.upperBound...])) }
         // Only split outside fenced code blocks (even count of opening/closing fence lines).
         var inFence: Character?
         var fenceLen = 0
-        for rawLine in finished.split(separator: "\n", omittingEmptySubsequences: false) {
+        for rawLine in extra.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
             guard let ch = trimmed.first, ch == "`" || ch == "~" else { continue }
             let run = trimmed.prefix(while: { $0 == ch })
@@ -168,14 +187,10 @@ final class RippleMarkdownPrefix {
             }
         }
         guard inFence == nil else {
-            prefix = ""
-            blocks = []
-            return RippleBlock.parse(text)
+            return blocks + RippleBlock.parse(String(text[start...]))
         }
-        if !prefix.utf8.elementsEqual(finished.utf8) {
-            prefix = String(finished)
-            blocks = RippleBlock.parse(prefix)
-        }
+        prefix += extra
+        blocks += RippleBlock.parse(String(extra))
         return blocks + RippleBlock.parse(String(text[split.upperBound...]))
     }
 }
@@ -209,6 +224,7 @@ private struct MarkdownPart: View, Equatable {
     let partial: Bool
     let reduceMotion: Bool
     private func rich(_ text: String) -> Text {
+        if partial && text.utf8.count > 1024 { return Text(verbatim: text) }
         if !text.contains(where: { "*_`[~\\<".contains($0) }) { return Text(verbatim: text) }
         var value = text
         if partial {
@@ -277,7 +293,7 @@ private struct MarkdownPart: View, Equatable {
     )
 
     private func highlightCode(_ code: String, language: String) -> Text {
-        guard !code.isEmpty, code.utf8.count <= 20_000, let regex = Self.tokenRegex else {
+        guard !partial, !code.isEmpty, code.utf8.count <= 20_000, let regex = Self.tokenRegex else {
             return Text(verbatim: code)
         }
         var attr = AttributedString(code)

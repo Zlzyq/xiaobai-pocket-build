@@ -78,7 +78,6 @@ struct RippleActivityView: View {
             if line.live { RippleSkeleton.small }
         } else {
             VStack(alignment: .leading, spacing: 0) {
-                if !line.live || steps.count > 1 || !expanded {
                     Button(action: toggle) {
                         HStack(spacing: 7) {
                             RippleIcon(.list, 16)
@@ -88,7 +87,6 @@ struct RippleActivityView: View {
                         }.font(.footnote).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(RipplePress()).accessibilityIdentifier("ripple.activity")
                         .accessibilityValue(expanded ? "已展开" : "已收起")
-                }
                 if expanded {
                     ForEach(steps) { step in
                         stepRow(step)
@@ -99,11 +97,11 @@ struct RippleActivityView: View {
             .foregroundStyle(RippleInk.thought)
             .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: expanded)
             .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.9), value: openTool)
+            .onAppear {
+                if line.live && autoExpand && manual == nil { manual = true }
+            }
             .onValueChange(of: line.live) { live in
-                // Preserve any step panel the reader manually kept open.
-                if !live && manual != true && !openTool.isEmpty {
-                    selectTool("")
-                }
+                if live && autoExpand && manual == nil { manual = true }
             }
         }
     }

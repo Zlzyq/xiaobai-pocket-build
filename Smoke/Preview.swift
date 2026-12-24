@@ -673,6 +673,15 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         }
         precondition(scene.consume(#"{"token":"test","generation":0,"order":[]}"#))
         precondition(scene.lines == original && scene.revision == revision)
+        precondition(scene.consume(#"{"token":"old-page","generation":99,"order":[],"lines":[]}"#))
+        precondition(scene.lines == original && scene.revision == revision)
+        var stream = line("answer", "中文🍀", false)
+        stream["live"] = true
+        update(["lines":[stream]])
+        update(["append":["id":"answer","offset":4,"text":"继续"]])
+        precondition(scene.lines.last?.text == "中文🍀继续" && !scene.needsSnapshot)
+        update(["append":["id":"answer","offset":4,"text":"重复"]])
+        precondition(scene.lines.last?.text == "中文🍀继续" && scene.needsSnapshot)
         // The last position still belongs to the intact array after a bad order.
         update(["lines":[line("answer", "刷新末条", false)]])
         precondition(scene.lines.last?.text == "刷新末条")

@@ -25,7 +25,7 @@ struct RippleRenameSheet: View {
     }
 
     private var trimmed: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var valid: Bool { !trimmed.isEmpty && trimmed.utf16.count <= 60 && !saving }
+    private var valid: Bool { !trimmed.isEmpty && trimmed.utf16.count <= 60 && trimmed.rangeOfCharacter(from: .controlCharacters) == nil && !saving }
     private func save() {
         guard valid else { return }
         guard scene.meta?.mode == target.mode, scene.generation == target.generation else { failed = true; return }

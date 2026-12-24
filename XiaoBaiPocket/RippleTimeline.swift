@@ -97,7 +97,14 @@ private struct TimelineViewport: UIViewRepresentable {
                 guard let view = self.scroll, self.window != nil else { return }
                 self.measure()
                 if view.isDecelerating || view.isDragging || view.isTracking { self.settle() }
-                else { self.follow?.finishGesture() }
+                else {
+                    // A bounce or a keyboard dismissal can end at the measured
+                    // bottom without a reverse pan. Never infer this from a lazy estimate.
+                    if self.hadMarker, self.follow?.dragging == false, let follow = self.follow, follow.gap <= 1 {
+                        follow.resume()
+                    }
+                    self.follow?.finishGesture()
+                }
             }
         }
 

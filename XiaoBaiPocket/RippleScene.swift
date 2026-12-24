@@ -12,7 +12,8 @@ struct RippleOption: Decodable, Identifiable, Equatable {
 }
 
 struct RippleLine: Decodable, Identifiable, Equatable {
-    let id, text, files, progress: String
+    let id, files, progress: String
+    var text: String
     let user, live, pending, detail: Bool
     let buttons: [RippleOption]
     // Display links contain only row-local IDs. Keep the original Markdown for copying.
@@ -170,6 +171,12 @@ private struct RipplePatch: Decodable {
     let meta: RippleMeta?
     let order: [String]?
     let lines: [RippleLine]?
+    let append: Append?
+    struct Append: Decodable {
+        let id: String
+        let offset: Int
+        let text: String
+    }
     let sessions, options, models, presets, attachments: [RippleOption]?
     let services, album, memory, recent: [RippleOption]?
     let thumbnail, profile, attachmentThumb, attachmentPreview: [String]?
@@ -327,6 +334,8 @@ struct RippleCropPayload: Identifiable {
     }
     private static let decoder = JSONDecoder()
     private var token = ""
+    var cropRequest: String?
+    private(set) var dockRevision = 0
     private var lookup: [String: RippleLine] = [:]
     private var positions: [String: Int] = [:]
     private(set) var generation = 0
@@ -423,8 +432,8 @@ struct RippleCropPayload: Identifiable {
     // Bind imports to the chat that opened the picker. Do not silently
     // deliver late attachment reads to another conversation.
     func asset(_ value: String, data: Data, owner: Int) async -> Bool {
-        // Bound single-attachment IPC payloads to 20 MB before base64 expansion (~27 MB UTF-8).
-        guard data.count <= 20_000_000, generation == owner, !token.isEmpty, let transfer else { return false }
+        // Keep the decoded size in sync with the phone asset handler.
+        guard data.count <= 15 * 1024 * 1024, generation == owner, !token.isEmpty, let transfer else { return false }
         let source = token
         let encoded = await Task.detached(priority: .userInitiated) { data.base64EncodedString() }.value
         guard generation == owner, token == source else { return false }
@@ -492,16 +501,34 @@ struct RippleCropPayload: Identifiable {
         thumbOrder.removeAll()
     }
 
+    private(set) var needsSnapshot = false
     func consume(_ payload: String) -> Bool {
+        needsSnapshot = false
         guard let patch = try? Self.decoder.decode(RipplePatch.self, from: Data(payload.utf8)) else {
             return false
         }
         let changed = token != patch.token || generation != patch.generation
         // A delayed thumbnail or archive response can outlive its conversation.
         // It must not tear down the newer scene or trigger the fallback UI.
+        // A token belongs to one document. Navigation calls reset before a new one mounts.
+        if !local && !token.isEmpty && token != patch.token { return true }
         if token == patch.token && patch.generation < generation { return true }
         if changed && (patch.meta == nil || patch.order == nil) {
             return patch.meta == nil && patch.order == nil && patch.lines == nil
+        }
+
+        // Append only to the expected live line. The phone can request a full
+        // snapshot after a missed packet without replaying a user action.
+        if let delta = patch.append {
+            guard !changed, patch.order == nil, patch.lines == nil,
+                  let index = positions[delta.id], lines.indices.contains(index),
+                  lines[index].live, lines[index].text.utf16.count == delta.offset else {
+                needsSnapshot = true
+                return true
+            }
+            lines[index].text.append(delta.text)
+            lookup[delta.id] = lines[index]
+            revision += 1
         }
 
         // Validate the entire order before changing any published state. A failed
@@ -562,6 +589,9 @@ struct RippleCropPayload: Identifiable {
         if patch.meta == nil && patch.order == nil && patch.lines == nil && patch.focus == nil { objectWillChange.send() }
         generation = patch.generation
         token = patch.token
+        if changed || patch.meta != nil || patch.attachments != nil || patch.recent != nil {
+            dockRevision &+= 1
+        }
         if let next = patch.meta {
             meta = next
             input.setAccent(next.accent)
@@ -698,7 +728,7 @@ struct RippleCropPayload: Identifiable {
            album.contains(where: { $0.id == pair[0] }) {
             decodeThumbnail(pair, albumPhoto: true)
         }
-        if let pair = patch.wallpaperFull, pair.count == 2, pair[1].utf8.count <= 10_000_000,
+        if let pair = patch.wallpaperFull, pair.count == 3, pair[2] == cropRequest, pair[1].utf8.count <= 6_000_000,
            album.contains(where: { $0.id == pair[0] }) {
             let id = pair[0]
             let encoded = pair[1]
@@ -712,6 +742,8 @@ struct RippleCropPayload: Identifiable {
                       let image = Self.displayImage(data, maxPixel: 2400) else { return }
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.token == ownerToken, self.generation == ownerGen else { return }
+                    guard self.cropRequest == pair[2], self.album.contains(where: { $0.id == id }) else { return }
+                    self.cropRequest = nil
                     self.cropPhoto = RippleCropPayload(id: id, image: image)
                 }
             }
@@ -762,6 +794,7 @@ struct RippleCropPayload: Identifiable {
         recentDecodeTask?.cancel(); recentDecodeTask = nil
         cancelThumbDecodes()
         token = ""
+        cropRequest = nil
         generation = 0
         revision = 0
         onCallEvent = nil
