@@ -1049,6 +1049,19 @@ final class RippleVoiceCallStateMachine: ObservableObject {
         switch event.kind {
         case "started":
             armTurnWatchdog()
+        case "reset":
+            // A model retry replaces the previous draft within the same turn.
+            // Invalidate playback callbacks before stopping the old utterance.
+            activeNonce += 1
+            ttsWatchdog?.cancel()
+            ttsWatchdog = nil
+            tts.stop()
+            speechQueue.removeAll()
+            playedSeqs.removeAll()
+            speakingChunk = false
+            liveAssistantCaption = ""
+            chunker.reset()
+            armTurnWatchdog()
         case "delta":
             guard let delta = event.text, !delta.isEmpty else { return }
             armTurnWatchdog()
