@@ -1,4 +1,5 @@
 import AVFoundation
+import BackgroundTasks
 import UIKit
 import UserNotifications
 
@@ -45,6 +46,10 @@ final class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationC
             #endif
         }
         UNUserNotificationCenter.current().delegate = self
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: "com.xiaobai.pocket.refresh", using: nil) { task in
+            task.expirationHandler = { task.setTaskCompleted(success: false) }
+            task.setTaskCompleted(success: true)
+        }
         return true
     }
 

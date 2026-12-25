@@ -42,7 +42,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
     // Never attach the device token or the web view's cookie jar.
     func begin(_ items: [RippleWatch], url: URL) -> [RippleWatch] {
         guard let endpoint = URL(string: "/api/ripple/receipt", relativeTo: url)?.absoluteURL,
-              url.scheme?.lowercased() == "https", RippleOrigin.matches(endpoint, url) else { return items }
+              RippleOrigin.allowsBackgroundEndpoint(url), RippleOrigin.matches(endpoint, url) else { return items }
         let batch = UUID().uuidString
         stateLock.lock()
         transfers.removeAll { $0.state == .completed || $0.state == .canceling }
@@ -156,7 +156,7 @@ final class RippleReceipts: NSObject, URLSessionDownloadDelegate, @unchecked Sen
             [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost].contains($0.code)
         } ?? false
         if renew || !retried, let prior, let original = task.originalRequest,
-           original.url?.scheme?.lowercased() == "https",
+           let origURL = original.url, RippleOrigin.allowsBackgroundEndpoint(origURL),
            original.value(forHTTPHeaderField: "Authorization")?.hasPrefix("RippleReceipt ") == true,
            renew || networkFailure || status == 429 || (500...599).contains(status) {
             let replacement = session.downloadTask(with: original)

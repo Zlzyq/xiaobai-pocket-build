@@ -83,6 +83,7 @@ struct RippleSidebar: View {
     var openResearch: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var searchText = ""
     @State private var editing = false
     @State private var selected = Set<String>()
@@ -253,7 +254,8 @@ struct RippleSidebar: View {
                     if meta.modes.contains("life") {
                         workspaceRow(
                             title: "生活助手",
-                            icon: "bubble.left.and.bubble.right",
+                            icon: "bubble.left.and.bubble.right.fill",
+                            tint: Color.blue,
                             active: meta.mode == "life",
                             identifier: "ripple.mode.life"
                         ) {
@@ -267,7 +269,8 @@ struct RippleSidebar: View {
                     if meta.modes.contains("dsh") {
                         workspaceRow(
                             title: "连接电脑",
-                            icon: "terminal",
+                            icon: "terminal.fill",
+                            tint: Color.indigo,
                             active: meta.mode == "dsh",
                             identifier: "ripple.mode.dsh"
                         ) {
@@ -282,6 +285,7 @@ struct RippleSidebar: View {
                         workspaceRow(
                             title: "Muse",
                             icon: "sparkles",
+                            tint: Color.purple,
                             active: meta.mode == "muse",
                             identifier: "ripple.mode.muse"
                         ) {
@@ -294,9 +298,12 @@ struct RippleSidebar: View {
                     }
                 }
                 if let openTavern, showTavern {
+                    let tavernRunning = (meta.watches ?? []).filter { $0.mode == "tavern" }.count
                     workspaceRow(
                         title: "酒馆角色",
-                        icon: "books.vertical",
+                        icon: "books.vertical.fill",
+                        tint: Color.pink,
+                        badge: tavernRunning > 0 ? "运行中" : nil,
                         active: false,
                         identifier: "ripple.sidebar.tavern"
                     ) {
@@ -305,9 +312,12 @@ struct RippleSidebar: View {
                     }
                 }
                 if let openRpg, showTavern {
+                    let rpgRunning = (meta.watches ?? []).filter { $0.mode == "rpg" }.count
                     workspaceRow(
                         title: "互动跑团",
-                        icon: "dice",
+                        icon: "dice.fill",
+                        tint: Color.orange,
+                        badge: rpgRunning > 0 ? "推演中" : nil,
                         active: false,
                         identifier: "ripple.sidebar.rpg"
                     ) {
@@ -316,9 +326,12 @@ struct RippleSidebar: View {
                     }
                 }
                 if let openResearch, showTavern {
+                    let resRunning = (meta.watches ?? []).filter { $0.mode == "research" }.count
                     workspaceRow(
                         title: "深度研究",
                         icon: "doc.text.magnifyingglass",
+                        tint: Color.teal,
+                        badge: resRunning > 0 ? "并行 \(resRunning)" : nil,
                         active: false,
                         identifier: "ripple.sidebar.research"
                     ) {
@@ -338,24 +351,38 @@ struct RippleSidebar: View {
     private func workspaceRow(
         title: String,
         icon: String,
+        tint: Color,
+        badge: String? = nil,
         active: Bool,
         identifier: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 11) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: active ? .semibold : .regular))
-                    .foregroundStyle(active ? Color.primary : Color.secondary)
-                    .frame(width: 22, alignment: .center)
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(tint.opacity(active ? 0.24 : 0.15))
+                    .frame(width: 26, height: 26)
+                    .overlay {
+                        Image(systemName: icon)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(tint)
+                    }
                 Text(title)
                     .font(.subheadline.weight(active ? .semibold : .regular))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 4)
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(tint.opacity(0.16), in: Capsule())
+                }
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
-            .background(active ? rowHighlightFill : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .frame(height: 42)
+            .background(active ? rowHighlightFill : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(RipplePress())
@@ -549,7 +576,13 @@ struct RippleSidebar: View {
             .scrollDismissesKeyboard(.immediately)
             footerBar
         }
-        .background(sidebarBackground.ignoresSafeArea())
+        .background {
+            if reduceTransparency {
+                sidebarBackground.ignoresSafeArea()
+            } else {
+                Rectangle().fill(.regularMaterial).ignoresSafeArea()
+            }
+        }
         .buttonStyle(RipplePress())
         .sheet(item: $renaming) { RippleRenameSheet(scene: scene, target: $0) }
         .alert(meta.desktop ? "归档这条对话？" : "删除这条对话？", isPresented: Binding(get: { single != nil }, set: { if !$0 { single = nil } }),

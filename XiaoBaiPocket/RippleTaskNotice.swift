@@ -35,9 +35,21 @@ struct RippleTaskNotice: Codable {
 
     func content() -> UNMutableNotificationContent {
         let note = UNMutableNotificationContent()
-        // Show the completion state exactly once. Mode is routing data only.
-        note.title = title.isEmpty ? "任务已完成" : title
-        if !title.isEmpty { note.body = "任务已完成" }
+        // Show the completion state cleanly per mode; mode is routing data only.
+        switch mode {
+        case "research":
+            note.title = title.isEmpty ? "深度研究已完成" : title
+            note.body = "深度研究决策报告已生成，点击查看"
+        case "rpg":
+            note.title = title.isEmpty ? "互动跑团已就绪" : title
+            note.body = "新回合剧情与状态面板已更新"
+        case "tavern":
+            note.title = title.isEmpty ? "酒馆角色已回复" : title
+            note.body = "收到新回复，点击继续故事"
+        default:
+            note.title = title.isEmpty ? "任务已完成" : title
+            if !title.isEmpty { note.body = "任务已完成" }
+        }
         note.userInfo = ["mode": mode, "session": sessionID, "origin": origin]
         note.threadIdentifier = "ripple.tasks"
         note.sound = .default
@@ -48,7 +60,8 @@ struct RippleTaskNotice: Codable {
     // Only a matching server can interpret these local conversation IDs.
     static func destination(_ info: [AnyHashable: Any], server: URL) -> (mode: String, id: String)? {
         guard info["origin"] as? String == serverKey(server),
-              let mode = info["mode"] as? String, mode == "dsh" || mode == "life",
+              let mode = info["mode"] as? String,
+              ["dsh", "life", "research", "rpg", "tavern"].contains(mode),
               let id = info["session"] as? String, !id.isEmpty, id.count <= 200 else { return nil }
         return (mode, id)
     }

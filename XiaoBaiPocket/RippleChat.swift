@@ -1920,18 +1920,14 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
                 scrimView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
             ])
 
-            // ChatGPT iOS / Apple HIG elevated sidebar surface spanning full top-to-bottom height
-            // (including behind status bar & home indicator), with a crisp 0.5pt separator hairline.
-            let sidebarBg = UIColor { traits in
-                traits.userInterfaceStyle == .dark
-                    ? UIColor(red: 0.090, green: 0.090, blue: 0.098, alpha: 1)
-                    : UIColor(red: 0.973, green: 0.973, blue: 0.980, alpha: 1)
-            }
-            embed(sidebarHost, background: sidebarBg)
+            // Apple HIG / iOS 26 vibrant frosted sidebar spanning full top-to-bottom height;
+            // keep the UIHostingController transparent so SwiftUI's native Material refracts
+            // the user's wallpaper behind the drawer cleanly.
+            embed(sidebarHost, background: .clear)
             sidebarHost.view.layer.shadowColor = UIColor.black.cgColor
-            sidebarHost.view.layer.shadowOpacity = 0.24
-            sidebarHost.view.layer.shadowRadius = 18
-            sidebarHost.view.layer.shadowOffset = CGSize(width: 4, height: 0)
+            sidebarHost.view.layer.shadowOpacity = 0.28
+            sidebarHost.view.layer.shadowRadius = 22
+            sidebarHost.view.layer.shadowOffset = CGSize(width: 6, height: 0)
 
             sidebarDivider.backgroundColor = .separator
             sidebarDivider.translatesAutoresizingMaskIntoConstraints = false

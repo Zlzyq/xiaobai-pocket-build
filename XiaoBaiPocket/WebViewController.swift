@@ -1,4 +1,5 @@
 import AVFoundation
+import BackgroundTasks
 import Network
 import SafariServices
 import UIKit
@@ -59,6 +60,7 @@ final class WebViewController: UIViewController {
     private var probeLast: CFTimeInterval = 0
     private var probeGaps = [Double]()
     private let completionWatch = RippleCompletionWatch()
+    private var streamBackgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundSince: Date?
     private var needsWebReload = false
     // Process recovery lives only in memory. Never put a private draft in UserDefaults.
@@ -726,10 +728,31 @@ final class WebViewController: UIViewController {
         }
     }
 
+    private func endStreamBackgroundTask() {
+        if streamBackgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(streamBackgroundTask)
+            streamBackgroundTask = .invalid
+        }
+    }
+
     @objc private func handleDidEnterBackground() {
         ripple.input.field.flushEdit()
         launchEntry.scene.input.field.flushEdit()
         if backgroundSince == nil { backgroundSince = Date() }
+        // Claim the official UIKit background execution grace window whenever any
+        // chat, DSH, Deep Research, RPG or Tavern task is active so short turns
+        // complete live while RippleReceipts (nsurlsessiond) watches long jobs.
+        let hasActiveWork = !(ripple.meta?.watches ?? []).isEmpty ||
+            (ripple.meta?.running ?? 0) > 0 ||
+            ripple.meta?.streaming == true
+        if hasActiveWork && streamBackgroundTask == .invalid {
+            streamBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "RippleActiveStream") { [weak self] in
+                DispatchQueue.main.async { self?.endStreamBackgroundTask() }
+            }
+            let refresh = BGAppRefreshTaskRequest(identifier: "com.xiaobai.pocket.refresh")
+            refresh.earliestBeginDate = Date(timeIntervalSinceNow: 45)
+            try? BGTaskScheduler.shared.submit(refresh)
+        }
         completionWatch.start { notice in
             let request = UNNotificationRequest(identifier: "ripple-done-\(UUID().uuidString)",
                                                 content: notice.content(), trigger: nil)
@@ -743,6 +766,7 @@ final class WebViewController: UIViewController {
     }
 
     @objc private func handleWillEnterForeground() {
+        endStreamBackgroundTask()
         RippleReceipts.shared.cancel()
         completionWatch.stop()
         let elapsed = backgroundSince.map { max(0, -$0.timeIntervalSinceNow) } ?? 0

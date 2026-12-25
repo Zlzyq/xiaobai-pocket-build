@@ -26,6 +26,25 @@ enum RippleOrigin {
             origin.host.lowercased() == server.host?.lowercased() &&
             port(scheme, originPort) == port(scheme, server.port)
     }
+
+    // Allow HTTPS everywhere and private/LAN HTTP matching NSAllowsLocalNetworking.
+    static func allowsBackgroundEndpoint(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        if scheme == "https" { return true }
+        guard scheme == "http" else { return false }
+        if host == "localhost" || host == "127.0.0.1" || host == "::1" || host.hasSuffix(".local") {
+            return true
+        }
+        let parts = host.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) else { return false }
+        if parts[0] == 10 { return true }
+        if parts[0] == 192 && parts[1] == 168 { return true }
+        if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+        if parts[0] == 100 && (64...127).contains(parts[1]) { return true } // Tailscale / CGNAT
+        return false
+    }
 }
 
 // Own only a single downloaded file for the lifetime of Quick Look.
