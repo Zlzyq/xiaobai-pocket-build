@@ -254,8 +254,7 @@ struct RippleSidebar: View {
                     if meta.modes.contains("life") {
                         workspaceRow(
                             title: "生活助手",
-                            icon: "bubble.left.and.bubble.right.fill",
-                            tint: Color.blue,
+                            icon: "bubble.left.and.bubble.right",
                             active: meta.mode == "life",
                             identifier: "ripple.mode.life"
                         ) {
@@ -269,8 +268,7 @@ struct RippleSidebar: View {
                     if meta.modes.contains("dsh") {
                         workspaceRow(
                             title: "连接电脑",
-                            icon: "terminal.fill",
-                            tint: Color.indigo,
+                            icon: "terminal",
                             active: meta.mode == "dsh",
                             identifier: "ripple.mode.dsh"
                         ) {
@@ -285,7 +283,6 @@ struct RippleSidebar: View {
                         workspaceRow(
                             title: "Muse",
                             icon: "sparkles",
-                            tint: Color.purple,
                             active: meta.mode == "muse",
                             identifier: "ripple.mode.muse"
                         ) {
@@ -301,8 +298,7 @@ struct RippleSidebar: View {
                     let tavernRunning = (meta.watches ?? []).filter { $0.mode == "tavern" }.count
                     workspaceRow(
                         title: "酒馆角色",
-                        icon: "books.vertical.fill",
-                        tint: Color.pink,
+                        icon: "books.vertical",
                         badge: tavernRunning > 0 ? "运行中" : nil,
                         active: false,
                         identifier: "ripple.sidebar.tavern"
@@ -315,8 +311,7 @@ struct RippleSidebar: View {
                     let rpgRunning = (meta.watches ?? []).filter { $0.mode == "rpg" }.count
                     workspaceRow(
                         title: "互动跑团",
-                        icon: "dice.fill",
-                        tint: Color.orange,
+                        icon: "dice",
                         badge: rpgRunning > 0 ? "推演中" : nil,
                         active: false,
                         identifier: "ripple.sidebar.rpg"
@@ -330,7 +325,6 @@ struct RippleSidebar: View {
                     workspaceRow(
                         title: "深度研究",
                         icon: "doc.text.magnifyingglass",
-                        tint: Color.teal,
                         badge: resRunning > 0 ? "并行 \(resRunning)" : nil,
                         active: false,
                         identifier: "ripple.sidebar.research"
@@ -351,7 +345,6 @@ struct RippleSidebar: View {
     private func workspaceRow(
         title: String,
         icon: String,
-        tint: Color,
         badge: String? = nil,
         active: Bool,
         identifier: String,
@@ -359,30 +352,26 @@ struct RippleSidebar: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 11) {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(tint.opacity(active ? 0.24 : 0.15))
-                    .frame(width: 26, height: 26)
-                    .overlay {
-                        Image(systemName: icon)
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(tint)
-                    }
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                    .frame(width: 22, alignment: .center)
                 Text(title)
                     .font(.subheadline.weight(active ? .semibold : .regular))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 4)
                 if let badge {
                     Text(badge)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(tint)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
-                        .background(tint.opacity(0.16), in: Capsule())
+                        .background(Color.primary.opacity(0.09), in: Capsule())
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 42)
-            .background(active ? rowHighlightFill : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .frame(height: 40)
+            .background(active ? rowHighlightFill : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(RipplePress())
