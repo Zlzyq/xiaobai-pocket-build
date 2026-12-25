@@ -233,6 +233,14 @@ struct RippleChat: View {
                             openTavern: scene.local ? nil : {
                                 showDrawer(false)
                                 scene.send("tavern")
+                            },
+                            openRpg: scene.local ? nil : {
+                                showDrawer(false)
+                                scene.send("rpg")
+                            },
+                            openResearch: scene.local ? nil : {
+                                showDrawer(false)
+                                scene.send("research")
                             }
                         ),
                         toast: meta.toast.isEmpty ? nil : RippleToast(scene: scene, meta: meta)

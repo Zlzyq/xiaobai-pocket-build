@@ -79,6 +79,8 @@ struct RippleSidebar: View {
     let close: () -> Void
     let settings: () -> Void
     var openTavern: (() -> Void)? = nil
+    var openRpg: (() -> Void)? = nil
+    var openResearch: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchText = ""
@@ -300,6 +302,28 @@ struct RippleSidebar: View {
                     ) {
                         RippleHaptic.light()
                         openTavern()
+                    }
+                }
+                if let openRpg, showTavern {
+                    workspaceRow(
+                        title: "互动跑团",
+                        icon: "dice",
+                        active: false,
+                        identifier: "ripple.sidebar.rpg"
+                    ) {
+                        RippleHaptic.light()
+                        openRpg()
+                    }
+                }
+                if let openResearch, showTavern {
+                    workspaceRow(
+                        title: "深度研究",
+                        icon: "doc.text.magnifyingglass",
+                        active: false,
+                        identifier: "ripple.sidebar.research"
+                    ) {
+                        RippleHaptic.light()
+                        openResearch()
                     }
                 }
             }
