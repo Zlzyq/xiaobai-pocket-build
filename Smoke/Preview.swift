@@ -1,3 +1,4 @@
+import LaTeXSwiftUI
 import SwiftUI
 import Combine
 import CryptoKit
@@ -390,6 +391,12 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 # Format walking route
                 return " -> ".join(stops)
             ```
+
+            由二次方程求根公式与高斯积分可知 $e^{i\pi} + 1 = 0$：
+
+            $$
+            x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}, \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
+            $$
             """
             update(["order":["c"], "lines":[line("c",code,false)]])
             await capture("code")
@@ -1334,7 +1341,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         else { speechDefaults.removeObject(forKey: RippleSpeechMode.storageKey) }
         precondition(RippleVADConfig().speechThreshold <= 0.16, "Voice call VAD threshold too insensitive")
 
-        // 4. B72 MarkdownUI + HighlightSwift syntax highlighting & nested GFM rendering.
+        // 4. B73 MarkdownUI + HighlightSwift + LaTeXSwiftUI (MathJax 3) rendering & currency safety.
         let nested = """
         - 外层 **加粗**
           - 嵌套子项 `code`
@@ -1348,6 +1355,12 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         """
         let preparedNested = RippleMarkdownPreprocessor.prepare(nested, streaming: false)
         precondition(preparedNested.contains("MarkdownUI"))
+        precondition(RippleMarkdownPreprocessor.containsMath("公式 $x^2 + y^2 = z^2$ 成立"))
+        precondition(RippleMarkdownPreprocessor.containsMath("$$\\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}$$"))
+        precondition(RippleMarkdownPreprocessor.containsMath("满足 \\(a^2+b^2=c^2\\)"))
+        precondition(!RippleMarkdownPreprocessor.containsMath("价格是 $100 到 $200 之间"), "Currency must not trigger math")
+        let mathImgs = LaTeX.renderToImages("$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$")
+        precondition(mathImgs.count == 1 && mathImgs[0].size.width > 10 && mathImgs[0].size.height > 10, "LaTeXSwiftUI MathJax render failed")
         let hlSwift = await RippleHighlightStore.shared.highlight(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)
         precondition(hlSwift != nil && String(hlSwift!.characters).contains("hello"), "HighlightSwift failed to highlight Swift")
         let hlCacheHit = RippleHighlightStore.shared.cached(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)

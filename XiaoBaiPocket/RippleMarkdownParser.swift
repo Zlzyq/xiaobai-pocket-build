@@ -82,7 +82,7 @@ enum RippleMarkdownPreprocessor {
                     out.append("")
                 }
 
-                out.append(cleanMathDelimiters(line))
+                out.append(line)
             } else {
                 out.append(line)
             }
@@ -138,30 +138,83 @@ enum RippleMarkdownPreprocessor {
         }
     }
 
-    // Lightly format common LaTeX inline/display wrappers outside code fences into readable Unicode math
-    // so formulas don't render as raw ugly backslashes.
-    private static func cleanMathDelimiters(_ line: String) -> String {
-        guard line.contains("\\(") || line.contains("\\[") || line.contains("$$") else { return line }
-        var result = line
-        result = result.replacingOccurrences(of: "\\[", with: " ")
-        result = result.replacingOccurrences(of: "\\]", with: " ")
-        result = result.replacingOccurrences(of: "\\(", with: "`")
-        result = result.replacingOccurrences(of: "\\)", with: "`")
-        for (latex, sym) in [
-            ("\\times", "×"), ("\\cdot", "·"), ("\\div", "÷"), ("\\pm", "±"),
-            ("\\leq", "≤"), ("\\le", "≤"), ("\\geq", "≥"), ("\\ge", "≥"),
-            ("\\neq", "≠"), ("\\approx", "≈"), ("\\infty", "∞"), ("\\sum", "∑"),
-            ("\\prod", "∏"), ("\\sqrt", "√"), ("\\rightarrow", "→"), ("\\to", "→"),
-            ("\\leftarrow", "←"), ("\\Rightarrow", "⇒"), ("\\alpha", "α"),
-            ("\\beta", "β"), ("\\gamma", "γ"), ("\\delta", "δ"), ("\\theta", "θ"),
-            ("\\lambda", "λ"), ("\\mu", "μ"), ("\\pi", "π"), ("\\sigma", "σ"),
-            ("\\omega", "ω"), ("\\Delta", "Δ"), ("\\Sigma", "Σ"), ("\\Omega", "Ω")
-        ] {
-            if result.contains(latex) {
-                result = result.replacingOccurrences(of: latex, with: sym)
-            }
+    /// Detects genuine LaTeX math outside inline code spans following GitHub / Pandoc math rules:
+    /// - Display math: `$$...$$`, `\[...\]`, `\begin{env}...\end{env}`
+    /// - Inline math: `\(...\)` or `$...$` (opening `$` not followed by space, closing `$` not preceded by space or followed by a digit, so `$100 ... $200` prices never false-trigger).
+    static func containsMath(_ text: String) -> Bool {
+        guard text.contains("$") || text.contains("\\(") || text.contains("\\[") || text.contains("\\begin{") else {
+            return false
         }
-        return result
+        let chars = Array(text)
+        let n = chars.count
+        var i = 0
+        var inCode = false
+        while i < n {
+            let ch = chars[i]
+            if ch == "`" {
+                inCode.toggle()
+                i += 1
+                continue
+            }
+            if inCode {
+                i += 1
+                continue
+            }
+            if ch == "\\" && i + 1 < n {
+                let next = chars[i + 1]
+                if next == "(" && text.contains("\\)") { return true }
+                if next == "[" && text.contains("\\]") { return true }
+                if next == "b",
+                   sliceEquals(chars, at: i, target: "\\begin{"),
+                   text.contains("\\end{") {
+                    return true
+                }
+                i += 2
+                continue
+            }
+            if ch == "$" {
+                // Display `$$...$$`
+                if i + 1 < n && chars[i + 1] == "$" {
+                    var j = i + 2
+                    while j + 1 < n {
+                        if chars[j] == "\\" { j += 2; continue }
+                        if chars[j] == "$" && chars[j + 1] == "$" {
+                            if j > i + 2 { return true }
+                            break
+                        }
+                        j += 1
+                    }
+                    i += 2
+                    continue
+                }
+                // Inline `$...$` (Pandoc / GitHub math delimiter rules)
+                if i + 1 < n && !chars[i + 1].isWhitespace && chars[i + 1] != "$" {
+                    var j = i + 1
+                    while j < n {
+                        if chars[j] == "\\" { j += 2; continue }
+                        if chars[j] == "`" || chars[j] == "\n" { break }
+                        if chars[j] == "$" {
+                            let prevSpace = chars[j - 1].isWhitespace
+                            let nextDigit = (j + 1 < n) && chars[j + 1].isASCII && chars[j + 1].isNumber
+                            if !prevSpace && !nextDigit && j > i + 1 {
+                                return true
+                            }
+                            break
+                        }
+                        j += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private static func sliceEquals(_ chars: [Character], at start: Int, target: String) -> Bool {
+        let t = Array(target)
+        guard start + t.count <= chars.count else { return false }
+        for k in 0..<t.count where chars[start + k] != t[k] { return false }
+        return true
     }
 
     private static func balanceStreamingInlineTail(_ text: String) -> String {
@@ -215,12 +268,18 @@ final class RippleMarkdownSplitter {
     enum Kind: Equatable {
         case heading
         case rule
+        case code
+        case table
+        case mathBlock
+        case list
+        case quote
         case block
     }
 
     struct Segment: Equatable {
         let text: String
         let kind: Kind
+        let hasMath: Bool
         let isTail: Bool
     }
 
@@ -250,7 +309,7 @@ final class RippleMarkdownSplitter {
             let start = source.utf8.index(source.startIndex, offsetBy: frozenRaw.utf8.count)
             let extra = source[start..<splitIdx]
             if !extra.isEmpty {
-                if isFenceBalanced(extra) && !startsWithIndentedContinuation(source[splitIdx...]) {
+                if isFenceAndMathBalanced(extra) && !startsWithIndentedContinuation(source[splitIdx...]) {
                     frozenRaw += extra
                     let preparedExtra = RippleMarkdownPreprocessor.prepare(String(extra), streaming: false)
                     frozenSegments.append(contentsOf: Self.splitBlocks(preparedExtra, markTail: false))
@@ -315,6 +374,7 @@ final class RippleMarkdownSplitter {
         var curIsTable = false
         var inFence: Character?
         var fenceLen = 0
+        var mathCloseToken: String?
 
         func flush() {
             while let first = cur.first, first.trimmingCharacters(in: .whitespaces).isEmpty { cur.removeFirst() }
@@ -326,7 +386,8 @@ final class RippleMarkdownSplitter {
                 curKind = .block
                 return
             }
-            rawBlocks.append((cur.joined(separator: "\n"), curKind))
+            let finalKind: Kind = curKind != .block ? curKind : (curIsTable ? .table : (curIsQuote ? .quote : (curIsList ? .list : .block)))
+            rawBlocks.append((cur.joined(separator: "\n"), finalKind))
             cur.removeAll(keepingCapacity: true)
             curIsList = false
             curIsQuote = false
@@ -339,8 +400,8 @@ final class RippleMarkdownSplitter {
             let line = lines[i]
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-            // 1. Track fenced code blocks (keep entire fence as one block).
-            if let ch = trimmed.first, ch == "`" || ch == "~" {
+            // 1. Track fenced code blocks (keep entire fence as one `.code` block).
+            if mathCloseToken == nil, let ch = trimmed.first, ch == "`" || ch == "~" {
                 let run = trimmed.prefix(while: { $0 == ch }).count
                 if run >= 3 {
                     if let active = inFence {
@@ -353,13 +414,13 @@ final class RippleMarkdownSplitter {
                         i += 1
                         continue
                     } else {
-                        // Indented fence inside an active list stays attached to the list.
                         let indentedInList = curIsList && (line.hasPrefix("  ") || line.hasPrefix("\t"))
                         if !indentedInList && !cur.isEmpty {
                             flush()
                         }
                         inFence = ch
                         fenceLen = run
+                        if !indentedInList { curKind = .code }
                         cur.append(line)
                         i += 1
                         continue
@@ -369,6 +430,29 @@ final class RippleMarkdownSplitter {
 
             if inFence != nil {
                 cur.append(line)
+                i += 1
+                continue
+            }
+
+            // 1b. Track multi-line display LaTeX blocks (`$$...$$`, `\[...\]`, `\begin{...}...\end{...}`).
+            if let closer = mathCloseToken {
+                cur.append(line)
+                if trimmed.contains(closer) {
+                    mathCloseToken = nil
+                    flush()
+                }
+                i += 1
+                continue
+            }
+            if !curIsQuote, let opener = detectDisplayMathOpener(trimmed) {
+                if !cur.isEmpty { flush() }
+                curKind = .mathBlock
+                cur.append(line)
+                if opener.closedOnSameLine {
+                    flush()
+                } else {
+                    mathCloseToken = opener.closer
+                }
                 i += 1
                 continue
             }
@@ -445,8 +529,48 @@ final class RippleMarkdownSplitter {
 
         guard !rawBlocks.isEmpty else { return [] }
         return rawBlocks.enumerated().map { idx, item in
-            Segment(text: item.0, kind: item.1, isTail: markTail && idx == rawBlocks.count - 1)
+            let hasMath: Bool
+            switch item.1 {
+            case .code, .table, .rule:
+                hasMath = false
+            case .mathBlock:
+                hasMath = true
+            case .heading, .list, .quote, .block:
+                hasMath = RippleMarkdownPreprocessor.containsMath(item.0)
+            }
+            return Segment(text: item.0, kind: item.1, hasMath: hasMath, isTail: markTail && idx == rawBlocks.count - 1)
         }
+    }
+
+    private struct MathOpener {
+        let closer: String
+        let closedOnSameLine: Bool
+    }
+
+    private static let mathEnvironments: Set<String> = [
+        "equation", "equation*", "align", "align*", "aligned", "gather", "gather*", "gathered",
+        "cases", "dcases", "rcases", "matrix", "pmatrix", "bmatrix", "Bmatrix", "vmatrix", "Vmatrix",
+        "smallmatrix", "array", "split", "multline", "multline*", "eqnarray", "eqnarray*", "flalign", "flalign*"
+    ]
+
+    private static func detectDisplayMathOpener(_ trimmed: String) -> MathOpener? {
+        if trimmed.hasPrefix("$$") {
+            let after = trimmed.dropFirst(2)
+            let closed = after.contains("$$")
+            return MathOpener(closer: "$$", closedOnSameLine: closed)
+        }
+        if trimmed.hasPrefix("\\[") {
+            let closed = trimmed.dropFirst(2).contains("\\]")
+            return MathOpener(closer: "\\]", closedOnSameLine: closed)
+        }
+        if trimmed.hasPrefix("\\begin{"), let closeBrace = trimmed.dropFirst(7).firstIndex(of: "}") {
+            let env = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 7)..<closeBrace])
+            if mathEnvironments.contains(env) {
+                let closer = "\\end{\(env)}"
+                return MathOpener(closer: closer, closedOnSameLine: trimmed.contains(closer))
+            }
+        }
+        return nil
     }
 
     private static func nextNonBlankLine(in lines: [String], after index: Int) -> String? {
@@ -498,24 +622,34 @@ final class RippleMarkdownSplitter {
         return false
     }
 
-    private func isFenceBalanced(_ slice: Substring) -> Bool {
+    private func isFenceAndMathBalanced(_ slice: Substring) -> Bool {
         var inFence: Character?
         var fenceLen = 0
+        var mathCloseToken: String?
         for rawLine in slice.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
-            guard let ch = trimmed.first, ch == "`" || ch == "~" else { continue }
-            let run = trimmed.prefix(while: { $0 == ch })
-            guard run.count >= 3 else { continue }
-            if let active = inFence {
-                if ch == active && run.count >= fenceLen && trimmed.dropFirst(run.count).allSatisfy({ $0.isWhitespace }) {
-                    inFence = nil
-                    fenceLen = 0
+            let trimmed = String(rawLine.drop(while: { $0 == " " || $0 == "\t" }))
+            if mathCloseToken == nil, let ch = trimmed.first, ch == "`" || ch == "~" {
+                let run = trimmed.prefix(while: { $0 == ch })
+                if run.count >= 3 {
+                    if let active = inFence {
+                        if ch == active && run.count >= fenceLen && trimmed.dropFirst(run.count).allSatisfy({ $0.isWhitespace }) {
+                            inFence = nil
+                            fenceLen = 0
+                        }
+                    } else {
+                        inFence = ch
+                        fenceLen = run.count
+                    }
+                    continue
                 }
-            } else {
-                inFence = ch
-                fenceLen = run.count
+            }
+            if inFence != nil { continue }
+            if let closer = mathCloseToken {
+                if trimmed.contains(closer) { mathCloseToken = nil }
+            } else if let opener = Self.detectDisplayMathOpener(trimmed), !opener.closedOnSameLine {
+                mathCloseToken = opener.closer
             }
         }
-        return inFence == nil
+        return inFence == nil && mathCloseToken == nil
     }
 }

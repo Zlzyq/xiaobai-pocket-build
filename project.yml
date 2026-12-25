@@ -13,6 +13,9 @@ packages:
   HighlightSwift:
     url: https://github.com/appstefan/HighlightSwift.git
     exactVersion: 1.2.0
+  LaTeXSwiftUI:
+    url: https://github.com/colinc86/LaTeXSwiftUI.git
+    exactVersion: 2.0.0
 
 settings:
   base:
@@ -21,7 +24,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "72"
+    CURRENT_PROJECT_VERSION: "73"
 
 targets:
   XiaoBaiPocket:
@@ -37,6 +40,8 @@ targets:
         product: MarkdownUI
       - package: HighlightSwift
         product: HighlightSwift
+      - package: LaTeXSwiftUI
+        product: LaTeXSwiftUI
     settings:
       base:
         PRODUCT_NAME: XiaoBaiPocket
@@ -72,6 +77,8 @@ targets:
         product: MarkdownUI
       - package: HighlightSwift
         product: HighlightSwift
+      - package: LaTeXSwiftUI
+        product: LaTeXSwiftUI
     settings:
       base:
         PRODUCT_NAME: Preview

@@ -68,11 +68,20 @@ struct RippleRenameSheet: View {
     }
 }
 
+/// Industry-standard iOS AI chat sidebar modeled on ChatGPT iOS / Claude iOS & Apple HIG:
+/// 1. Top pill search bar + New Chat (`square.and.pencil`) + batch-select (`ellipsis`).
+/// 2. Compact pinned workspace / mode entries (`生活助手` / `连接电脑` / `Muse` / `酒馆`).
+/// 3. Clean date-grouped conversation list with native iOS swipe actions & context menus.
+/// 4. Pinned bottom footer bar with explicit semantic foreground contrast (`已归档` + `设置`).
 struct RippleSidebar: View {
     @ObservedObject var scene: RippleScene
     let meta: RippleMeta
     let close: () -> Void
     let settings: () -> Void
+    var openTavern: (() -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var searchText = ""
     @State private var editing = false
     @State private var selected = Set<String>()
     @State private var confirming = false
@@ -80,12 +89,23 @@ struct RippleSidebar: View {
     @State private var renaming: RippleSessionTarget?
     @State private var showingArchive = false
 
+    private var sidebarBackground: Color {
+        colorScheme == .dark
+            ? Color(red: 0.090, green: 0.090, blue: 0.098)
+            : Color(red: 0.973, green: 0.973, blue: 0.980)
+    }
+
+    private var rowHighlightFill: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.075)
+    }
+
     private func confirmRemoval(_ item: RippleOption) {
         // Use a stable session ID. The list can refresh under an open menu.
         guard !editing, let key = item.family, available.contains(key),
               let data = try? JSONEncoder().encode([key]) else { return }
         scene.send("removeMany", meta.mode, String(decoding: data, as: UTF8.self))
     }
+
     private func rename(_ item: RippleOption) {
         guard let key = item.family, item.source != "local", !editing else { return }
         renaming = RippleSessionTarget(id: key, mode: meta.mode, title: item.title, generation: scene.generation)
@@ -94,12 +114,75 @@ struct RippleSidebar: View {
     private var available: Set<String> {
         Set(scene.sessions.filter { $0.remove != nil && $0.note != "运行中" }.compactMap(\.family))
     }
+
     private var chosen: Set<String> { selected.intersection(available) }
     private var verb: String { meta.desktop ? "归档" : "删除" }
+
+    private var filteredSessions: [RippleOption] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return scene.sessions }
+        return scene.sessions.filter { item in
+            item.title.localizedCaseInsensitiveContains(q) ||
+                (item.detail?.localizedCaseInsensitiveContains(q) ?? false)
+        }
+    }
 
     private func finishSelection() {
         editing = false
         selected.removeAll()
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("搜索", text: $searchText)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 36)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+
+            if !editing {
+                Button {
+                    RippleHaptic.light()
+                    close()
+                    scene.send("tap", "new-chat-btn")
+                } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("新对话")
+            }
+
+            if !scene.local && (!available.isEmpty || editing) {
+                selectionToggle
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
     }
 
     private var selectionToggle: some View {
@@ -108,13 +191,15 @@ struct RippleSidebar: View {
             if editing { finishSelection() } else { editing = true }
         } label: {
             if editing {
-                Text("取消").font(.subheadline).foregroundStyle(meta.isChromaticAccent ? meta.tint : RippleInk.text)
-                    .frame(minWidth: 44, minHeight: 44)
+                Text("取消")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .frame(minWidth: 44, minHeight: 40)
             } else {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(RippleInk.subdued)
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 40)
                     .contentShape(Rectangle())
             }
         }
@@ -128,42 +213,203 @@ struct RippleSidebar: View {
             Button(chosen == available ? "取消全选" : "全选") {
                 selected = chosen == available ? [] : available
             }
-            .frame(minWidth: 44, minHeight: 44)
+            .foregroundStyle(.primary)
+            .frame(minWidth: 44, minHeight: 40)
             .contentShape(Rectangle())
             Spacer()
             Button(role: .destructive) { confirming = true } label: {
                 RippleLabel(verb + " \(chosen.count)", meta.desktop ? .archive : .trash)
                     .foregroundStyle(chosen.isEmpty ? Color.secondary : Color.red)
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: 44, minHeight: 40)
                     .contentShape(Rectangle())
-            }.disabled(chosen.isEmpty)
-        }.font(.subheadline).frame(minHeight: 44).padding(.horizontal, 19)
-            .confirmationDialog("确定\(verb)这 \(chosen.count) 个对话？", isPresented: $confirming, titleVisibility: .visible) {
-                Button(verb, role: .destructive) {
-                    if !chosen.isEmpty, let data = try? JSONEncoder().encode(chosen) {
-                        scene.send("removeMany", meta.mode, String(decoding: data, as: UTF8.self))
-                    }
-                    finishSelection()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text(meta.desktop ? "将从电脑会话列表中归档，工作区文件保留。" : "对话将被删除，记忆与资料库副本保留。")
             }
+            .disabled(chosen.isEmpty)
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
+        .confirmationDialog("确定\(verb)这 \(chosen.count) 个对话？", isPresented: $confirming, titleVisibility: .visible) {
+            Button(verb, role: .destructive) {
+                if !chosen.isEmpty, let data = try? JSONEncoder().encode(chosen) {
+                    scene.send("removeMany", meta.mode, String(decoding: data, as: UTF8.self))
+                }
+                finishSelection()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(meta.desktop ? "将从电脑会话列表中归档，工作区文件保留。" : "对话将被删除，记忆与资料库副本保留。")
+        }
     }
+
+    @ViewBuilder
+    private var workspaceSection: some View {
+        let showModes = meta.modes.count > 1
+        let showTavern = openTavern != nil && !scene.local
+        if (showModes || showTavern) && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !editing {
+            VStack(spacing: 2) {
+                if showModes {
+                    if meta.modes.contains("life") {
+                        workspaceRow(
+                            title: "生活助手",
+                            icon: "bubble.left.and.bubble.right",
+                            active: meta.mode == "life",
+                            identifier: "ripple.mode.life"
+                        ) {
+                            if meta.mode != "life" {
+                                RippleHaptic.selection()
+                                scene.send("switch", "life")
+                            }
+                            close()
+                        }
+                    }
+                    if meta.modes.contains("dsh") {
+                        workspaceRow(
+                            title: "连接电脑",
+                            icon: "terminal",
+                            active: meta.mode == "dsh",
+                            identifier: "ripple.mode.dsh"
+                        ) {
+                            if meta.mode != "dsh" {
+                                RippleHaptic.selection()
+                                scene.send("switch", "dsh")
+                            }
+                            close()
+                        }
+                    }
+                    if meta.modes.contains("muse") {
+                        workspaceRow(
+                            title: "Muse",
+                            icon: "sparkles",
+                            active: meta.mode == "muse",
+                            identifier: "ripple.mode.muse"
+                        ) {
+                            if meta.mode != "muse" {
+                                RippleHaptic.selection()
+                                scene.send("switch", "muse")
+                            }
+                            close()
+                        }
+                    }
+                }
+                if let openTavern, showTavern {
+                    workspaceRow(
+                        title: "酒馆角色",
+                        icon: "books.vertical",
+                        active: false,
+                        identifier: "ripple.sidebar.tavern"
+                    ) {
+                        RippleHaptic.light()
+                        openTavern()
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
+            Divider()
+                .opacity(0.6)
+                .padding(.horizontal, 14)
+        }
+    }
+
+    private func workspaceRow(
+        title: String,
+        icon: String,
+        active: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 11) {
+                Image(systemName: icon)
+                    .font(.system(size: 16, weight: active ? .semibold : .regular))
+                    .foregroundStyle(active ? Color.primary : Color.secondary)
+                    .frame(width: 22, alignment: .center)
+                Text(title)
+                    .font(.subheadline.weight(active ? .semibold : .regular))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 40)
+            .background(active ? rowHighlightFill : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(RipplePress())
+        .accessibilityAddTraits(active ? [.isSelected] : [])
+        .accessibilityIdentifier(identifier)
+    }
+
+    private var footerBar: some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.65)
+            HStack(spacing: 10) {
+                if meta.desktop && !scene.local {
+                    Button {
+                        showingArchive = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "archivebox")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text("已归档")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(editing)
+                    .accessibilityLabel("已归档")
+                    .accessibilityIdentifier("ripple.archive")
+                } else {
+                    HStack(spacing: 9) {
+                        Circle()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                            .frame(width: 28, height: 28)
+                            .overlay {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                            }
+                        Text("Ripple")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.leading, 6)
+                }
+
+                Spacer(minLength: 4)
+
+                Button(action: settings) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("设置")
+                .accessibilityIdentifier("ripple.settings")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("对话").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                if !scene.local && (!available.isEmpty || editing) { selectionToggle }
-            }.frame(minHeight: 44).padding(.leading, 19).padding(.trailing, 10).padding(.top, 4)
+            topBar
             if editing { selectionBar }
+            workspaceSection
             List {
-                if scene.sessions.isEmpty {
-                    Text("还没有对话").foregroundStyle(.secondary)
-                        .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                if filteredSessions.isEmpty {
+                    Text(searchText.isEmpty ? "还没有对话" : "没有找到匹配的对话")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
-                ForEach(rippleGroups(scene.sessions)) { group in
+                ForEach(rippleGroups(filteredSessions)) { group in
                     Section {
                         ForEach(group.items) { item in
                             let rowDisabled = editing && (item.source == "local" || (item.family != nil && !available.contains(item.family ?? "")))
@@ -179,10 +425,10 @@ struct RippleSidebar: View {
                                 scene.send("select", item.id)
                                 if item.remove != nil || item.source == "local" { close() }
                             } label: {
-                                HStack(spacing: 6) {
+                                HStack(spacing: 8) {
                                     if editing, let key = item.family {
-                                        RippleIcon(selected.contains(key) ? .checked : .circle)
-                                            .foregroundStyle(selected.contains(key) ? (meta.isChromaticAccent ? meta.tint : RippleInk.text) : .secondary)
+                                        RippleIcon(selected.contains(key) ? .checked : .circle, 18)
+                                            .foregroundStyle(selected.contains(key) ? Color.primary : Color.secondary)
                                     }
                                     if isPinned {
                                         Image(systemName: "pin.fill")
@@ -190,24 +436,27 @@ struct RippleSidebar: View {
                                             .foregroundStyle(.secondary)
                                             .accessibilityHidden(true)
                                     }
-                                    Text(item.title).lineLimit(1).font(.body.weight(item.selected == true ? .medium : .regular))
-                                        .foregroundStyle(item.selected == true ? meta.sidebarSelectionText : RippleInk.text)
+                                    Text(item.title)
+                                        .lineLimit(1)
+                                        .font(.subheadline.weight(item.selected == true ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
                                     Spacer(minLength: 4)
                                     if item.note == "运行中" {
                                         RippleRunningMark().accessibilityLabel("运行中")
                                     } else if item.note == "已完成" {
-                                        Circle().fill(RippleInk.done).frame(width: 8, height: 8)
-                                            .frame(width: 18, height: 18).accessibilityLabel("已完成，有新回复")
-                                    } else if let note = item.note, !note.isEmpty {
-                                        Text(note)
-                                            .font(.caption)
-                                            .monospacedDigit()
-                                            .foregroundStyle(.tertiary)
+                                        Circle()
+                                            .fill(RippleInk.done)
+                                            .frame(width: 7, height: 7)
+                                            .frame(width: 16, height: 16)
+                                            .accessibilityLabel("已完成，有新回复")
                                     }
                                 }
-                                .frame(minHeight: 45).padding(.horizontal, 12)
-                                .background(item.selected == true ? meta.sidebarSelectionFill : .clear,
-                                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .frame(minHeight: 40)
+                                .padding(.horizontal, 11)
+                                .background(
+                                    item.selected == true ? rowHighlightFill : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
                                 .opacity(rowDisabled ? 0.45 : 1)
                                 .contentShape(Rectangle())
                             }
@@ -215,8 +464,9 @@ struct RippleSidebar: View {
                             .disabled(rowDisabled)
                             .accessibilityAddTraits(rowSelected ? [.isSelected] : [])
                             .accessibilityValue([isPinned ? "已置顶" : nil, item.note].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "，"))
-                            .listRowInsets(EdgeInsets(top: 1, leading: 7, bottom: 1, trailing: 7))
-                            .listRowBackground(Color.clear).listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 1, leading: 10, bottom: 1, trailing: 10))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
                             .contextMenu {
                                 if let note = item.note, !note.isEmpty, note != "运行中" { Text(note) }
                                 if !editing, item.source != "local", let key = item.family {
@@ -262,39 +512,20 @@ struct RippleSidebar: View {
                             }
                         }
                     } header: {
-                        Text(group.title).textCase(nil).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                            .listRowInsets(EdgeInsets(top: 6, leading: 19, bottom: 6, trailing: 12))
+                        Text(group.title)
+                            .textCase(nil)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .listRowInsets(EdgeInsets(top: 10, leading: 20, bottom: 4, trailing: 12))
                     }
                 }
             }
-            .listStyle(.plain).scrollContentBackground(.hidden).scrollDismissesKeyboard(.immediately)
-            HStack(spacing: 0) {
-                if meta.modes.count > 1 {
-                    RippleMode(scene: scene, mode: meta.mode, modes: meta.modes)
-                        .frame(width: CGFloat(meta.modes.count) * 50)
-                }
-                if meta.desktop && !scene.local {
-                    Button { showingArchive = true } label: {
-                        ViewThatFits(in: .horizontal) {
-                            RippleLabel("已归档", .archive).font(.subheadline.weight(.medium)).fixedSize()
-                            RippleIcon(.archive).target
-                        }.frame(minWidth: 44, minHeight: 44).padding(.horizontal, 4).contentShape(Rectangle())
-                    }.disabled(editing).accessibilityLabel("已归档").accessibilityIdentifier("ripple.archive")
-                }
-                Spacer(minLength: 2)
-                if !meta.desktop {
-                    Button {
-                        close()
-                        scene.send("tap", "new-chat-btn")
-                    } label: {
-                        RippleIcon(.newChat).target
-                    }.accessibilityLabel("新对话")
-                }
-                Button(action: settings) { Image(systemName: "gearshape").frame(width: 44, height: 44).contentShape(Rectangle()) }
-                    .accessibilityLabel("设置")
-                    .accessibilityIdentifier("ripple.settings")
-            }.font(.title3).padding(.horizontal, 8).padding(.bottom, 5)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.immediately)
+            footerBar
         }
+        .background(sidebarBackground.ignoresSafeArea())
         .buttonStyle(RipplePress())
         .sheet(item: $renaming) { RippleRenameSheet(scene: scene, target: $0) }
         .alert(meta.desktop ? "归档这条对话？" : "删除这条对话？", isPresented: Binding(get: { single != nil }, set: { if !$0 { single = nil } }),

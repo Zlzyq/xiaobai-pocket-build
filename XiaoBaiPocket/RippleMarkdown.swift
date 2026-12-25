@@ -1,4 +1,5 @@
 import HighlightSwift
+import LaTeXSwiftUI
 import MarkdownUI
 import SwiftUI
 import UIKit
@@ -64,8 +65,10 @@ final class RippleHighlightStore {
     }
 }
 
-/// Industry-benchmark Markdown renderer powered by `MarkdownUI` (Apple `cmark-gfm` + extensions)
-/// and `HighlightSwift` (`highlight.js` 50+ languages, Xcode Dark/Light palette).
+/// Industry-benchmark Markdown + LaTeX renderer powered by:
+/// - `MarkdownUI` (Apple `cmark-gfm` + GFM extensions)
+/// - `HighlightSwift` (`highlight.js` 50+ languages, Xcode Dark/Light palette)
+/// - `LaTeXSwiftUI` (MathJax 3 + SVG + SwiftDraw for full inline & block TeX equations)
 struct RippleMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
@@ -82,12 +85,22 @@ struct RippleMarkdown: View, Equatable {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(segments.indices, id: \.self) { index in
                 let seg = segments[index]
-                MarkdownSegmentView(
-                    text: seg.text,
-                    streaming: seg.isTail,
-                    isDark: colorScheme == .dark
-                )
-                .equatable()
+                Group {
+                    if seg.hasMath {
+                        RippleMathSegmentView(
+                            text: seg.text,
+                            kind: seg.kind,
+                            streaming: seg.isTail,
+                            isDark: colorScheme == .dark
+                        ).equatable()
+                    } else {
+                        MarkdownSegmentView(
+                            text: seg.text,
+                            streaming: seg.isTail,
+                            isDark: colorScheme == .dark
+                        ).equatable()
+                    }
+                }
                 .padding(.top, topBreathing(for: seg.kind, index: index))
                 .padding(.vertical, seg.kind == .rule ? 4 : 0)
             }
@@ -102,6 +115,138 @@ struct RippleMarkdown: View, Equatable {
     private func topBreathing(for kind: RippleMarkdownSplitter.Kind, index: Int) -> CGFloat {
         guard index > 0 else { return 0 }
         return kind == .heading ? 6 : 0
+    }
+}
+
+/// Real MathJax 3 equation renderer powered by `LaTeXSwiftUI` (`colinc86/LaTeXSwiftUI`).
+/// Handles standalone display blocks (`$$...$$`, `\[...\]`, `\begin{align|cases|pmatrix|...}`),
+/// inline CJK + LaTeX paragraphs (`$...$`, `\(...\)`), headings with math, blockquotes, and lists.
+private struct RippleMathSegmentView: View, Equatable {
+    let text: String
+    let kind: RippleMarkdownSplitter.Kind
+    let streaming: Bool
+    let isDark: Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.text == rhs.text && lhs.kind == rhs.kind && lhs.streaming == rhs.streaming && lhs.isDark == rhs.isDark
+    }
+
+    var body: some View {
+        switch kind {
+        case .heading:
+            let (level, bodyText) = parseHeading(text)
+            latexView(bodyText)
+                .font(headingFont(level))
+                .accessibilityAddTraits(.isHeader)
+        case .quote:
+            let stripped = text
+                .components(separatedBy: "\n")
+                .map { line -> String in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("> ") { return String(t.dropFirst(2)) }
+                    if t.hasPrefix(">") { return String(t.dropFirst(1)) }
+                    return line
+                }
+                .joined(separator: "\n")
+            HStack(spacing: 0) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 3)
+                latexView(stripped)
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 12)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        case .list:
+            let items = parseListItems(text)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items.indices, id: \.self) { idx in
+                    let item = items[idx]
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(item.marker)
+                            .font(.body)
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 16, alignment: .trailing)
+                        latexView(item.body)
+                            .font(.body)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, CGFloat(item.indent) * 14)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .mathBlock:
+            latexView(text)
+                .font(.body)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .center)
+        default:
+            latexView(text)
+                .font(.body)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func latexView(_ input: String) -> some View {
+        LaTeX(input)
+            .parsingMode(.onlyEquations)
+            .blockMode(.blockViews)
+            .renderingStyle(streaming ? .original : .wait)
+            .errorMode(.original)
+            .script(.cjk)
+            .processEscapes()
+            .unencoded()
+            .imageAccessibility(.input)
+            .lineSpacing(5)
+            .foregroundStyle(RippleInk.text)
+            .textSelection(.enabled)
+    }
+
+    private func parseHeading(_ raw: String) -> (Int, String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespaces)
+        let level = min(6, max(1, trimmed.prefix(while: { $0 == "#" }).count))
+        let content = trimmed.dropFirst(level).trimmingCharacters(in: .whitespaces)
+        return (level, content)
+    }
+
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: return .title2.bold()
+        case 2: return .title3.bold()
+        case 3: return .headline
+        default: return .subheadline.bold()
+        }
+    }
+
+    private struct MathListItem {
+        let indent: Int
+        let marker: String
+        let body: String
+    }
+
+    private func parseListItems(_ raw: String) -> [MathListItem] {
+        var items: [MathListItem] = []
+        for line in raw.components(separatedBy: "\n") {
+            let leadingSpaces = line.prefix(while: { $0 == " " || $0 == "\t" }).count
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+                items.append(MathListItem(indent: leadingSpaces / 2, marker: "•", body: String(trimmed.dropFirst(2))))
+            } else {
+                let digits = trimmed.prefix(while: { $0.isNumber })
+                if !digits.isEmpty, trimmed.dropFirst(digits.count).hasPrefix(". ") || trimmed.dropFirst(digits.count).hasPrefix(") ") {
+                    let body = String(trimmed.dropFirst(digits.count + 2))
+                    items.append(MathListItem(indent: leadingSpaces / 2, marker: "\(digits).", body: body))
+                } else if !items.isEmpty {
+                    let prev = items.removeLast()
+                    items.append(MathListItem(indent: prev.indent, marker: prev.marker, body: prev.body + "\n" + trimmed))
+                } else {
+                    items.append(MathListItem(indent: 0, marker: "•", body: trimmed))
+                }
+            }
+        }
+        return items
     }
 }
 

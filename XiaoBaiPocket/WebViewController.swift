@@ -278,6 +278,12 @@ final class WebViewController: UIViewController {
               document.documentElement.classList.add('native-ios-app');
               \(bootBgLine)
             }
+            (function () {
+              var s = document.createElement('style');
+              s.id = 'ripple-ios-nozoom';
+              s.textContent = 'html.native-ios-app :is(input,textarea,select){font-size:max(16px,1em)!important;-webkit-text-size-adjust:100%}';
+              (document.head || document.documentElement).appendChild(s);
+            })();
             """,
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
@@ -289,6 +295,7 @@ final class WebViewController: UIViewController {
         config.userContentController = userContent
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
+        config.ignoresViewportScaleLimits = false
         // Require user gesture for media playback so WebKit never grabs AVAudioSession on boot & kills background music!
         config.mediaTypesRequiringUserActionForPlayback = .all
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -309,6 +316,9 @@ final class WebViewController: UIViewController {
         }
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = false
+        webView.scrollView.bouncesZoom = false
+        webView.scrollView.minimumZoomScale = 1.0
+        webView.scrollView.maximumZoomScale = 1.0
         webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.delaysContentTouches = false
         webView.scrollView.alwaysBounceVertical = false
@@ -1174,6 +1184,12 @@ extension WebViewController: UIScrollViewDelegate {
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         return nil
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        if scrollView === webView.scrollView && abs(scrollView.zoomScale - 1.0) > 0.001 {
+            scrollView.setZoomScale(1.0, animated: false)
+        }
     }
 }
 

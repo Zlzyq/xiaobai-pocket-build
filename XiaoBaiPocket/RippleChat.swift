@@ -216,8 +216,8 @@ struct RippleChat: View {
             if let meta = scene.meta {
                 GeometryReader { geo in
                     let side = horizontalSizeClass == .regular
-                        ? min(360, max(280, geo.size.width * 0.42))
-                        : min(372, max(1, geo.size.width * 0.84))
+                        ? min(340, max(280, geo.size.width * 0.40))
+                        : min(328, max(260, geo.size.width * 0.82))
                     RippleDrawerScaffold(
                         side: side,
                         drawer: drawer,
@@ -225,10 +225,22 @@ struct RippleChat: View {
                         reduceMotion: reduceMotion,
                         onToggle: showDrawer,
                         main: chat(meta),
-                        sidebar: RippleSidebar(scene: scene, meta: meta, close: { showDrawer(false) }, settings: configure),
+                        sidebar: RippleSidebar(
+                            scene: scene,
+                            meta: meta,
+                            close: { showDrawer(false) },
+                            settings: configure,
+                            openTavern: scene.local ? nil : {
+                                showDrawer(false)
+                                scene.send("tavern")
+                            }
+                        ),
                         toast: meta.toast.isEmpty ? nil : RippleToast(scene: scene, meta: meta)
                     )
                 }
+                // Full-bleed drawer container behind status bar & home indicator (ChatGPT iOS standard)
+                // while mainHost stays pinned to safeAreaLayoutGuide inside NativeDrawerBridge.
+                .ignoresSafeArea(.container)
                 // Also suppress SwiftUI keyboard avoidance on iOS 16.0–16.3.
                 .ignoresSafeArea(.keyboard, edges: .bottom)
                 .overlay(alignment: .bottom) {
@@ -1842,6 +1854,7 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
         let mainHost: UIHostingController<Main>
         let sidebarHost: UIHostingController<Sidebar>
         private let scrimView = UIView()
+        private let sidebarDivider = UIView()
         private var sidebarWidthConstraint: NSLayoutConstraint!
         private var edgePan: UIScreenEdgePanGestureRecognizer!
         private var closePan: UIPanGestureRecognizer!
@@ -1879,13 +1892,13 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
 
             embed(mainHost, background: .clear)
             NSLayoutConstraint.activate([
-                mainHost.view.topAnchor.constraint(equalTo: view.topAnchor),
+                mainHost.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
                 mainHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 mainHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-                mainHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+                mainHost.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
             ])
 
-            scrimView.backgroundColor = UIColor.black.withAlphaComponent(0.28)
+            scrimView.backgroundColor = UIColor.black.withAlphaComponent(0.45)
             scrimView.alpha = 0
             scrimView.isHidden = true
             scrimView.translatesAutoresizingMaskIntoConstraints = false
@@ -1899,13 +1912,32 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
                 scrimView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
             ])
 
-            embed(sidebarHost, background: UIColor(RippleInk.canvas))
+            // ChatGPT iOS / Apple HIG elevated sidebar surface spanning full top-to-bottom height
+            // (including behind status bar & home indicator), with a crisp 0.5pt separator hairline.
+            let sidebarBg = UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0.090, green: 0.090, blue: 0.098, alpha: 1)
+                    : UIColor(red: 0.973, green: 0.973, blue: 0.980, alpha: 1)
+            }
+            embed(sidebarHost, background: sidebarBg)
+            sidebarHost.view.layer.shadowColor = UIColor.black.cgColor
+            sidebarHost.view.layer.shadowOpacity = 0.24
+            sidebarHost.view.layer.shadowRadius = 18
+            sidebarHost.view.layer.shadowOffset = CGSize(width: 4, height: 0)
+
+            sidebarDivider.backgroundColor = .separator
+            sidebarDivider.translatesAutoresizingMaskIntoConstraints = false
+            sidebarHost.view.addSubview(sidebarDivider)
             sidebarWidthConstraint = sidebarHost.view.widthAnchor.constraint(equalToConstant: sideWidth)
             NSLayoutConstraint.activate([
                 sidebarHost.view.topAnchor.constraint(equalTo: view.topAnchor),
                 sidebarHost.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
                 sidebarHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-                sidebarWidthConstraint
+                sidebarWidthConstraint,
+                sidebarDivider.topAnchor.constraint(equalTo: sidebarHost.view.topAnchor),
+                sidebarDivider.bottomAnchor.constraint(equalTo: sidebarHost.view.bottomAnchor),
+                sidebarDivider.trailingAnchor.constraint(equalTo: sidebarHost.view.trailingAnchor),
+                sidebarDivider.widthAnchor.constraint(equalToConstant: 0.5)
             ])
 
             edgePan = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
