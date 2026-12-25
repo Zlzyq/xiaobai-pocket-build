@@ -69,7 +69,7 @@ private struct ActivityDetailTextView: UIViewRepresentable {
         var isProgrammaticScroll = false
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard let box = scrollView as? TextBox, !box.isProgrammaticScroll else { return }
             let maxY = max(-box.adjustedContentInset.top,
