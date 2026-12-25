@@ -56,12 +56,13 @@ final class TimelineFollow: ObservableObject {
     }
 
     private(set) var explicitFollow = false
+    private var deferPublishing = false
     private var pendingPublish = false
     private(set) var showReturn = false {
-        didSet { if showReturn != oldValue { schedulePublish() } }
+        didSet { if showReturn != oldValue { notifyObservers() } }
     }
     private(set) var pinned = true {
-        didSet { if pinned != oldValue { schedulePublish() } }
+        didSet { if pinned != oldValue { notifyObservers() } }
     }
     private(set) var dragging = false
     private(set) var gap: CGFloat = 0
@@ -71,17 +72,28 @@ final class TimelineFollow: ObservableObject {
     private var viewportHeight: CGFloat = 0
     var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
 
-    // Coalesce SwiftUI return-button updates onto the next main runloop turn so
-    // layout/updateUIViewController/UIScrollViewDelegate passes never emit
-    // "Publishing changes from within view updates is not allowed" while
-    // synchronous UIKit reads of `pinned` and `showReturn` remain immediate.
-    private func schedulePublish() {
-        guard !pendingPublish else { return }
-        pendingPublish = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.pendingPublish = false
-            self.objectWillChange.send()
+    /// Defers `objectWillChange` to the next runloop turn while SwiftUI is mid-update
+    /// (`updateUIViewController` / layout / safe-area passes), avoiding
+    /// "Publishing changes from within view updates is not allowed" while preserving
+    /// immediate synchronous publishing outside view updates.
+    func performViewUpdate(_ body: () -> Void) {
+        let previous = deferPublishing
+        deferPublishing = true
+        defer { deferPublishing = previous }
+        body()
+    }
+
+    private func notifyObservers() {
+        if deferPublishing {
+            guard !pendingPublish else { return }
+            pendingPublish = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingPublish = false
+                self.objectWillChange.send()
+            }
+        } else {
+            objectWillChange.send()
         }
     }
 
@@ -466,6 +478,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         let width = collectionView.bounds.width
         let height = collectionView.bounds.height
         guard width > 1, height > 1 else { return }
+        follow.performViewUpdate {
+            layoutTimelineBounds(width: width, height: height)
+        }
+    }
+
+    private func layoutTimelineBounds(width: CGFloat, height: CGFloat) {
 
         let horizontalInset = max(21, floor((width - 720) / 2))
         let desiredInsets = UIEdgeInsets(top: 14, left: horizontalInset, bottom: 28, right: horizontalInset)
@@ -530,23 +548,25 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         guard isViewLoaded, collectionView.bounds.height > 1 else { return }
-        let prevInset = lastAdjustedInset
-        if collectionView.adjustedContentInset != prevInset {
-            let insetGrew = collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5
-            if insetGrew && !follow.pinned && !itemOrder.isEmpty {
-                let prevMinY = -prevInset.top
-                let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - collectionView.bounds.height)
-                let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
-                if prevGap <= 64 {
-                    follow.resume(explicit: true)
-                    chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+        follow.performViewUpdate {
+            let prevInset = lastAdjustedInset
+            if collectionView.adjustedContentInset != prevInset {
+                let insetGrew = collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5
+                if insetGrew && !follow.pinned && !itemOrder.isEmpty {
+                    let prevMinY = -prevInset.top
+                    let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - collectionView.bounds.height)
+                    let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
+                    if prevGap <= 64 {
+                        follow.resume(explicit: true)
+                        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+                    }
                 }
-            }
-            lastAdjustedInset = collectionView.adjustedContentInset
-            if follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
-                anchorToBottomSynchronously()
-            } else {
-                syncMetricsFromScrollView()
+                lastAdjustedInset = collectionView.adjustedContentInset
+                if follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
+                    anchorToBottomSynchronously()
+                } else {
+                    syncMetricsFromScrollView()
+                }
             }
         }
     }
@@ -1421,17 +1441,19 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: TimelineCollectionViewController, context: Context) {
         onControllerReady(controller)
-        controller.update(
-            scene: scene,
-            meta: meta,
-            lines: lines,
-            generation: generation,
-            focus: focus,
-            dockInset: dockInset,
-            env: env,
-            onSheet: onSheet,
-            onBlankTap: onBlankTap
-        )
+        follow.performViewUpdate {
+            controller.update(
+                scene: scene,
+                meta: meta,
+                lines: lines,
+                generation: generation,
+                focus: focus,
+                dockInset: dockInset,
+                env: env,
+                onSheet: onSheet,
+                onBlankTap: onBlankTap
+            )
+        }
     }
 }
 
