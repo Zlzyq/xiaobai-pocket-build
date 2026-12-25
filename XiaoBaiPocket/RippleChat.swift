@@ -214,31 +214,42 @@ struct RippleChat: View {
     var body: some View {
         Group {
             if let meta = scene.meta {
-                GeometryReader { geo in
-                    let side = horizontalSizeClass == .regular
-                        ? min(340, max(280, geo.size.width * 0.40))
-                        : min(328, max(260, geo.size.width * 0.82))
-                    RippleDrawerScaffold(
-                        side: side,
-                        drawer: drawer,
-                        enabled: meta.mode != "muse",
-                        reduceMotion: reduceMotion,
-                        onToggle: showDrawer,
-                        main: chat(meta),
-                        sidebar: RippleSidebar(
-                            scene: scene,
-                            meta: meta,
-                            close: { showDrawer(false) },
-                            settings: configure
-                        ),
-                        toast: meta.toast.isEmpty ? nil : RippleToast(scene: scene, meta: meta)
-                    )
+                ZStack {
+                    GeometryReader { geo in
+                        let side = horizontalSizeClass == .regular
+                            ? min(340, max(280, geo.size.width * 0.40))
+                            : min(328, max(260, geo.size.width * 0.82))
+                        RippleDrawerScaffold(
+                            side: side,
+                            drawer: drawer,
+                            enabled: meta.mode != "muse",
+                            reduceMotion: reduceMotion,
+                            onToggle: showDrawer,
+                            main: chat(meta),
+                            sidebar: RippleSidebar(
+                                scene: scene,
+                                meta: meta,
+                                close: { showDrawer(false) },
+                                settings: configure
+                            )
+                        )
+                    }
+                    // Full-bleed drawer container behind status bar & home indicator (ChatGPT iOS standard)
+                    // while mainHost stays pinned to safeAreaLayoutGuide inside NativeDrawerBridge.
+                    // Keep .ignoresSafeArea(.container) scoped strictly to the drawer layer so
+                    // overlays (toasts) and presented sheets always obey safeAreaInsets.
+                    .ignoresSafeArea(.container)
                 }
-                // Full-bleed drawer container behind status bar & home indicator (ChatGPT iOS standard)
-                // while mainHost stays pinned to safeAreaLayoutGuide inside NativeDrawerBridge.
-                .ignoresSafeArea(.container)
                 // Also suppress SwiftUI keyboard avoidance on iOS 16.0–16.3.
                 .ignoresSafeArea(.keyboard, edges: .bottom)
+                .overlay(alignment: .top) {
+                    if !meta.toast.isEmpty {
+                        RippleToast(scene: scene, meta: meta)
+                            .padding(.top, drawer ? 10 : 58)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: meta.toast)
                 .overlay(alignment: .bottom) {
                     if meta.recording {
                         RippleRecording(
@@ -449,9 +460,7 @@ struct RippleChat: View {
                         scene.send("close", previous)
                     }
                 })) {
-                    RipplePanel(scene: scene)
-                        .presentationDetents(scene.meta?.picker == "preset" ? [.fraction(0.78), .large] : [.medium, .large])
-                        .presentationDragIndicator(.visible)
+                    RipplePanelSheet(scene: scene, initialPicker: scene.meta?.picker ?? "")
                 }
             }
         }
@@ -2106,7 +2115,7 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
     }
 }
 
-private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: View {
+private struct RippleDrawerScaffold<Main: View, Sidebar: View>: View {
     let side: CGFloat
     let drawer: Bool
     let enabled: Bool
@@ -2114,30 +2123,59 @@ private struct RippleDrawerScaffold<Main: View, Sidebar: View, Toast: View>: Vie
     let onToggle: (Bool) -> Void
     let main: Main
     let sidebar: Sidebar
-    let toast: Toast?
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            NativeDrawerBridge(
-                side: side,
-                drawer: drawer,
-                enabled: enabled,
-                reduceMotion: reduceMotion,
-                onToggle: onToggle,
-                main: main
-                    .environment(\.colorScheme, colorScheme)
-                    .environment(\.dynamicTypeSize, dynamicTypeSize),
-                sidebar: sidebar
-                    .environment(\.colorScheme, colorScheme)
-                    .environment(\.dynamicTypeSize, dynamicTypeSize)
-                    .accessibilityAction(.escape) { onToggle(false) }
-            )
-            if let toast {
-                toast
-            }
-        }
+        NativeDrawerBridge(
+            side: side,
+            drawer: drawer,
+            enabled: enabled,
+            reduceMotion: reduceMotion,
+            onToggle: onToggle,
+            main: main
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.dynamicTypeSize, dynamicTypeSize),
+            sidebar: sidebar
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.dynamicTypeSize, dynamicTypeSize)
+                .accessibilityAction(.escape) { onToggle(false) }
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+}
+
+// Apple HIG-compliant sheet container for presets, models, workspaces & tasks:
+// keeps detent selection stable during async hydration so UISheetPresentationController
+// never jumps to the top edge, and lets list scrolling take priority over sheet drag.
+private struct RipplePanelSheet: View {
+    @ObservedObject var scene: RippleScene
+    @State private var detent: PresentationDetent
+    private let detents: Set<PresentationDetent>
+
+    init(scene: RippleScene, initialPicker: String) {
+        self.scene = scene
+        if initialPicker == "preset" {
+            let preferred = PresentationDetent.fraction(0.76)
+            _detent = State(initialValue: preferred)
+            detents = [preferred, .large]
+        } else {
+            _detent = State(initialValue: .medium)
+            detents = [.medium, .large]
+        }
+    }
+
+    var body: some View {
+        if #available(iOS 16.4, *) {
+            RipplePanel(scene: scene)
+                .presentationDetents(detents, selection: $detent)
+                .presentationDragIndicator(.visible)
+                .presentationContentInteraction(.scrolls)
+                .presentationCornerRadius(24)
+        } else {
+            RipplePanel(scene: scene)
+                .presentationDetents(detents, selection: $detent)
+                .presentationDragIndicator(.visible)
+        }
     }
 }

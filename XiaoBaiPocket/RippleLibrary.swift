@@ -614,28 +614,33 @@ struct RippleToast: View {
     let scene: RippleScene
     let meta: RippleMeta
     var body: some View {
-        VStack {
-            HStack(spacing: 10) {
-                Text(meta.toast).font(.subheadline).lineLimit(3)
-                if meta.undo {
-                    Button("撤销") { scene.send("undo") }
-                        .bold().foregroundStyle(RippleInk.accent)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
+        HStack(spacing: 10) {
+            Text(meta.toast)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .multilineTextAlignment(.center)
+            if meta.undo {
+                Button("撤销") { scene.send("undo") }
+                    .bold()
+                    .foregroundStyle(RippleInk.accent)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
-            .padding(.leading, 18)
-            .padding(.trailing, meta.undo ? 10 : 18)
-            .padding(.vertical, meta.undo ? 4 : 13)
-            .rippleSurface(22)
-            Spacer()
-        }.padding(.horizontal).padding(.top, 8).frame(maxWidth: .infinity)
-            .onAppear {
-                UIAccessibility.post(notification: .announcement, argument: meta.toast)
-            }
-            .onValueChange(of: meta.toast) { text in
-                if !text.isEmpty { UIAccessibility.post(notification: .announcement, argument: text) }
-            }
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, meta.undo ? 10 : 18)
+        .padding(.vertical, meta.undo ? 4 : 11)
+        .rippleSurface(22)
+        .shadow(color: .black.opacity(0.16), radius: 12, y: 4)
+        .padding(.horizontal, 16)
+        .allowsHitTesting(meta.undo)
+        .onAppear {
+            UIAccessibility.post(notification: .announcement, argument: meta.toast)
+        }
+        .onValueChange(of: meta.toast) { text in
+            if !text.isEmpty { UIAccessibility.post(notification: .announcement, argument: text) }
+        }
     }
 }
 
@@ -792,16 +797,20 @@ struct RipplePanel: View {
                 } else {
                     List { RippleChoices(scene: scene, rows: scene.options) }
                 }
-            }.navigationTitle(scene.meta?.panel == "tasks" ? "任务记录" : (scene.meta?.panelTitle ?? ""))
-                .navigationBarTitleDisplayMode(.inline)
-                .overlay(alignment: .top) {
-                    if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
+            }
+            .navigationTitle(scene.meta?.panel == "tasks" ? "任务记录" : (scene.meta?.panelTitle ?? ""))
+            .navigationBarTitleDisplayMode(.inline)
+            .overlay(alignment: .top) {
+                if let meta = scene.meta, !meta.toast.isEmpty {
+                    RippleToast(scene: scene, meta: meta)
+                        .padding(.top, 8)
                 }
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { scene.send("close", scene.meta?.panel ?? "") }
-                    }
+            }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { scene.send("close", scene.meta?.panel ?? "") }
                 }
+            }
         }
     }
 }

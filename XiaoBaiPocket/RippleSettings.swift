@@ -102,7 +102,10 @@ struct RippleSettings: View {
             .listStyle(.insetGrouped)
             .rippleScrollEdge()
             .overlay(alignment: .top) {
-                if let meta = scene.meta, !meta.toast.isEmpty { RippleToast(scene: scene, meta: meta) }
+                if let meta = scene.meta, !meta.toast.isEmpty {
+                    RippleToast(scene: scene, meta: meta)
+                        .padding(.top, 8)
+                }
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
@@ -560,6 +563,12 @@ private struct RipplePreferenceList: View {
     var body: some View {
         RipplePicker(scene: scene, preset: presets, fromSettings: true)
             .navigationTitle(presets ? "Agent 预设" : "模型与思考")
+            .overlay(alignment: .top) {
+                if let meta = scene.meta, !meta.toast.isEmpty {
+                    RippleToast(scene: scene, meta: meta)
+                        .padding(.top, 8)
+                }
+            }
     }
 }
 

@@ -1377,14 +1377,16 @@ extension WebViewController: WKScriptMessageHandler {
 
         case "haptic":
             let style = (body["style"] as? String) ?? "light"
-            if style == "cancel" {
-                RippleHaptic.soft()
-            } else if style == "success" {
-                RippleHaptic.success()
-            } else if style == "medium" {
-                RippleHaptic.medium()
-            } else {
-                RippleHaptic.light()
+            switch style {
+            case "cancel", "soft": RippleHaptic.soft()
+            case "success": RippleHaptic.success()
+            case "warning": RippleHaptic.warning()
+            case "error": RippleHaptic.error()
+            case "heavy": RippleHaptic.heavy()
+            case "rigid": RippleHaptic.rigid()
+            case "medium": RippleHaptic.medium()
+            case "selection": RippleHaptic.selection()
+            default: RippleHaptic.light()
             }
 
         case "pickPhotos":

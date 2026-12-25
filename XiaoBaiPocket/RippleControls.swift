@@ -196,15 +196,21 @@ struct RippleSkeleton: View {
 @MainActor enum RippleHaptic {
     private static let lightImpact = UIImpactFeedbackGenerator(style: .light)
     private static let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
+    private static let heavyImpact = UIImpactFeedbackGenerator(style: .heavy)
+    private static let rigidImpact = UIImpactFeedbackGenerator(style: .rigid)
     private static let softImpact = UIImpactFeedbackGenerator(style: .soft)
     private static let selector = UISelectionFeedbackGenerator()
     private static let notifier = UINotificationFeedbackGenerator()
     static func prepareLight() { lightImpact.prepare() }
     static func light() { lightImpact.impactOccurred() }
     static func medium() { mediumImpact.impactOccurred() }
+    static func heavy() { heavyImpact.impactOccurred() }
+    static func rigid() { rigidImpact.impactOccurred() }
     static func soft() { softImpact.impactOccurred() }
     static func selection() { selector.selectionChanged() }
     static func success() { notifier.notificationOccurred(.success) }
+    static func warning() { notifier.notificationOccurred(.warning) }
+    static func error() { notifier.notificationOccurred(.error) }
 }
 
 private struct RippleDockInsetKey: EnvironmentKey {

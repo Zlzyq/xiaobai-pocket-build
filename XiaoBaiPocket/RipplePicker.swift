@@ -51,10 +51,11 @@ struct RipplePicker: View {
         .listStyle(.insetGrouped)
         .scrollDismissesKeyboard(.immediately)
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(ChoiceSearch(enabled: preset ? rows.count > 6 : Set(rows.map { $0.family ?? $0.id }).count > 6, query: $query, preset: preset))
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic),
+                    prompt: preset ? "搜索预设" : "搜索模型")
         .toolbar {
             if preset {
-                ToolbarItem(placement: .navigationBarTrailing) {
+                ToolbarItem(placement: fromSettings ? .navigationBarTrailing : .navigationBarLeading) {
                     Menu {
                         Button { showDetails.toggle() } label: {
                             if fromSettings { Label(showDetails ? "收起说明" : "展开说明", systemImage: "text.alignleft") }
@@ -106,6 +107,7 @@ struct RipplePicker: View {
         let selected = fromSettings ? row.selected == true :
             ((scene.meta?.current ?? "").isEmpty ? row.selected == true : row.active == true)
         return Button {
+            RippleHaptic.selection()
             scene.send(fromSettings ? "defaultPreset" : "select", row.id)
         } label: {
             HStack(spacing: 12) {
@@ -158,6 +160,7 @@ struct RipplePicker: View {
     private func effortButtons(_ model: Model) -> some View {
         ForEach(model.levels) { level in
             Button {
+                RippleHaptic.selection()
                 scene.send("select", level.id)
             } label: {
                 Text(level.title).font(.subheadline)
@@ -211,18 +214,6 @@ struct RipplePicker: View {
             Text(fromSettings && scene.meta?.desktop == false ? "新对话的默认模型与思考程度" : "点名称切换模型，也可以直接选择思考程度")
                 .textCase(nil)
         }
-    }
-}
-
-private struct ChoiceSearch: ViewModifier {
-    let enabled: Bool
-    @Binding var query: String
-    let preset: Bool
-    @ViewBuilder func body(content: Content) -> some View {
-        if enabled || !query.isEmpty {
-            content.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                               prompt: preset ? "搜索预设" : "搜索模型")
-        } else { content }
     }
 }
 
