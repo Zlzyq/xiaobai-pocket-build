@@ -131,7 +131,7 @@ struct RippleChat: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var drawer = false
     @State private var settings = false
-    @State private var pendingTavern = false
+    @State private var pendingFeature: String? = nil
     @State private var pendingStartCall: RippleVoiceBinding?
     @State private var voiceStudio = false
     @State private var removal: RippleSessionTarget?
@@ -229,19 +229,7 @@ struct RippleChat: View {
                             scene: scene,
                             meta: meta,
                             close: { showDrawer(false) },
-                            settings: configure,
-                            openTavern: scene.local ? nil : {
-                                showDrawer(false)
-                                scene.send("tavern")
-                            },
-                            openRpg: scene.local ? nil : {
-                                showDrawer(false)
-                                scene.send("rpg")
-                            },
-                            openResearch: scene.local ? nil : {
-                                showDrawer(false)
-                                scene.send("research")
-                            }
+                            settings: configure
                         ),
                         toast: meta.toast.isEmpty ? nil : RippleToast(scene: scene, meta: meta)
                     )
@@ -343,12 +331,17 @@ struct RippleChat: View {
                 }
                 .fullScreenCover(isPresented: $settings, onDismiss: {
                     scene.send("settings", "close")
-                    if pendingTavern {
-                        pendingTavern = false
-                        scene.send("tavern")
+                    if let feature = pendingFeature {
+                        pendingFeature = nil
+                        scene.send(feature)
                     }
                 }) {
-                    RippleSettings(scene: scene, openTavern: { pendingTavern = true })
+                    RippleSettings(
+                        scene: scene,
+                        openTavern: { pendingFeature = "tavern" },
+                        openRpg: { pendingFeature = "rpg" },
+                        openResearch: { pendingFeature = "research" }
+                    )
                 }
                 .fullScreenCover(item: $attachmentPreview, onDismiss: { scene.closePhoto() }) { item in
                     RipplePhotoPreview(scene: scene, item: item)

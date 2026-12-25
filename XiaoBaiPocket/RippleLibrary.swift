@@ -78,9 +78,6 @@ struct RippleSidebar: View {
     let meta: RippleMeta
     let close: () -> Void
     let settings: () -> Void
-    var openTavern: (() -> Void)? = nil
-    var openRpg: (() -> Void)? = nil
-    var openResearch: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -247,90 +244,48 @@ struct RippleSidebar: View {
     @ViewBuilder
     private var workspaceSection: some View {
         let showModes = meta.modes.count > 1
-        let showTavern = openTavern != nil && !scene.local
-        if (showModes || showTavern) && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !editing {
+        if showModes && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !editing {
             VStack(spacing: 2) {
-                if showModes {
-                    if meta.modes.contains("life") {
-                        workspaceRow(
-                            title: "生活助手",
-                            icon: "bubble.left.and.bubble.right",
-                            active: meta.mode == "life",
-                            identifier: "ripple.mode.life"
-                        ) {
-                            if meta.mode != "life" {
-                                RippleHaptic.selection()
-                                scene.send("switch", "life")
-                            }
-                            close()
+                if meta.modes.contains("life") {
+                    workspaceRow(
+                        title: "生活助手",
+                        icon: "bubble.left.and.bubble.right",
+                        active: meta.mode == "life",
+                        identifier: "ripple.mode.life"
+                    ) {
+                        if meta.mode != "life" {
+                            RippleHaptic.selection()
+                            scene.send("switch", "life")
                         }
-                    }
-                    if meta.modes.contains("dsh") {
-                        workspaceRow(
-                            title: "连接电脑",
-                            icon: "terminal",
-                            active: meta.mode == "dsh",
-                            identifier: "ripple.mode.dsh"
-                        ) {
-                            if meta.mode != "dsh" {
-                                RippleHaptic.selection()
-                                scene.send("switch", "dsh")
-                            }
-                            close()
-                        }
-                    }
-                    if meta.modes.contains("muse") {
-                        workspaceRow(
-                            title: "Muse",
-                            icon: "sparkles",
-                            active: meta.mode == "muse",
-                            identifier: "ripple.mode.muse"
-                        ) {
-                            if meta.mode != "muse" {
-                                RippleHaptic.selection()
-                                scene.send("switch", "muse")
-                            }
-                            close()
-                        }
+                        close()
                     }
                 }
-                if let openTavern, showTavern {
-                    let tavernRunning = (meta.watches ?? []).filter { $0.mode == "tavern" }.count
+                if meta.modes.contains("dsh") {
                     workspaceRow(
-                        title: "酒馆角色",
-                        icon: "books.vertical",
-                        badge: tavernRunning > 0 ? "运行中" : nil,
-                        active: false,
-                        identifier: "ripple.sidebar.tavern"
+                        title: "连接电脑",
+                        icon: "terminal",
+                        active: meta.mode == "dsh",
+                        identifier: "ripple.mode.dsh"
                     ) {
-                        RippleHaptic.light()
-                        openTavern()
+                        if meta.mode != "dsh" {
+                            RippleHaptic.selection()
+                            scene.send("switch", "dsh")
+                        }
+                        close()
                     }
                 }
-                if let openRpg, showTavern {
-                    let rpgRunning = (meta.watches ?? []).filter { $0.mode == "rpg" }.count
+                if meta.modes.contains("muse") {
                     workspaceRow(
-                        title: "互动跑团",
-                        icon: "dice",
-                        badge: rpgRunning > 0 ? "推演中" : nil,
-                        active: false,
-                        identifier: "ripple.sidebar.rpg"
+                        title: "Muse",
+                        icon: "sparkles",
+                        active: meta.mode == "muse",
+                        identifier: "ripple.mode.muse"
                     ) {
-                        RippleHaptic.light()
-                        openRpg()
-                    }
-                }
-                if let openResearch, showTavern {
-                    let resRunning = (meta.watches ?? []).filter { $0.mode == "research" }.count
-                    workspaceRow(
-                        title: "深度研究",
-                        icon: "doc.text.magnifyingglass",
-                        badge: resRunning > 0 ? "并行 \(resRunning)" : nil,
-                        active: false,
-                        identifier: "ripple.sidebar.research"
-                    ) {
-                        RippleHaptic.light()
-                        openResearch()
+                        if meta.mode != "muse" {
+                            RippleHaptic.selection()
+                            scene.send("switch", "muse")
+                        }
+                        close()
                     }
                 }
             }

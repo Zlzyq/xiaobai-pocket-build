@@ -8,6 +8,8 @@ import UserNotifications
 struct RippleSettings: View {
     @ObservedObject var scene: RippleScene
     var openTavern: (() -> Void)? = nil
+    var openRpg: (() -> Void)? = nil
+    var openResearch: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var locking = false
     @State private var about = false
@@ -80,10 +82,10 @@ struct RippleSettings: View {
                         Section("隐私与数据") {
                             privacy(meta)
                         }
-                        if meta.desktop {
-                            Section("探索") {
-                                tavernEntry
-                            }
+                        Section("探索") {
+                            tavernEntry
+                            rpgEntry
+                            researchEntry
                         }
                     }
                     Section {
@@ -523,10 +525,32 @@ struct RippleSettings: View {
             if let openTavern { openTavern() }
             dismiss()
         } label: {
-            rowLabel("酒馆 · 人物卡", "sparkles", "角色空间", pushChevron: true)
+            rowLabel("酒馆 · 人物卡", "books.vertical", "角色空间", pushChevron: true)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("ripple.settings.tavern")
+    }
+
+    private var rpgEntry: some View {
+        Button {
+            if let openRpg { openRpg() }
+            dismiss()
+        } label: {
+            rowLabel("互动跑团", "dice", "任意题材文字冒险", pushChevron: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("ripple.settings.rpg")
+    }
+
+    private var researchEntry: some View {
+        Button {
+            if let openResearch { openResearch() }
+            dismiss()
+        } label: {
+            rowLabel("深度研究", "doc.text.magnifyingglass", "全网核验决策报告", pushChevron: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("ripple.settings.research")
     }
 }
 
