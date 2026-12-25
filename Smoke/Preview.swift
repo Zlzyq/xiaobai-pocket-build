@@ -363,7 +363,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             await capture("stream")
             update(["order":["r"], "lines":[line("r",rich,false)]])
             await capture("rich")
-            let code = """
+            let code = #"""
             ### 今日安排与代码检查
             | 时段 | 地点 | 状态 |
             |:---|:---:|---:|
@@ -397,7 +397,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             $$
             x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}, \quad \int_{-\infty}^{\infty} e^{-x^2}\,dx = \sqrt{\pi}
             $$
-            """
+            """#
             update(["order":["c"], "lines":[line("c",code,false)]])
             await capture("code")
             let images = ["partial","stream","rich","code"].compactMap { name in
