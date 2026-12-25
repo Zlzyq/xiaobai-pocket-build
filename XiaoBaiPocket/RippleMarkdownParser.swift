@@ -103,7 +103,7 @@ enum RippleMarkdownPreprocessor {
         return joined
     }
 
-    private static func pipeColumns(_ line: String) -> Int? {
+    static func pipeColumns(_ line: String) -> Int? {
         guard line.contains("|") else { return nil }
         var values: [String] = []
         var cell = ""
@@ -124,7 +124,7 @@ enum RippleMarkdownPreprocessor {
         return values.count >= 2 ? values.count : nil
     }
 
-    private static func isTableSeparator(_ line: String, expectedColumns: Int) -> Bool {
+    static func isTableSeparator(_ line: String, expectedColumns: Int) -> Bool {
         guard line.contains("|") else { return false }
         var values = line.split(separator: "|", omittingEmptySubsequences: false).map {
             $0.trimmingCharacters(in: .whitespaces)
@@ -206,62 +206,296 @@ enum RippleMarkdownPreprocessor {
     }
 }
 
-/// Splits long actively-streaming Markdown documents at safe blank-line boundaries
-/// outside fenced code blocks so completed blocks stay frozen (and get full Highlight.js
-/// syntax colors immediately) while only the tiny live tail re-parses per token.
+/// Splits Markdown into independent single-block segments so:
+/// 1. Each `Markdown(segment)` view has 1 top-level block, eliminating `MarkdownUI`'s
+///    async `BlockSequence` `PreferenceKey` Pass-1 vs Pass-2 height drift inside `ChatLayout`.
+/// 2. Long actively-streaming messages keep completed top-level blocks frozen and cached
+///    across both streaming deltas and final completion for O(1) incremental updates.
 final class RippleMarkdownSplitter {
+    enum Kind: Equatable {
+        case heading
+        case rule
+        case block
+    }
+
     struct Segment: Equatable {
         let text: String
+        let kind: Kind
         let isTail: Bool
     }
 
     private var frozenRaw = ""
-    private var frozenSegments: [String] = []
+    private var frozenSegments: [Segment] = []
+    private var lastSource = ""
+    private var lastStreaming = false
+    private var lastResult: [Segment] = []
 
     func split(_ source: String, streaming: Bool) -> [Segment] {
         guard !source.isEmpty else {
-            frozenRaw = ""
-            frozenSegments = []
+            resetCache()
             return []
         }
-        guard streaming, source.utf8.count >= 512, !source.contains("\r"),
-              let split = source.range(of: "\n\n", options: .backwards) else {
+        if source == lastSource && streaming == lastStreaming {
+            return lastResult
+        }
+
+        let result: [Segment]
+        if streaming, !source.contains("\r"),
+           let splitIdx = source.range(of: "\n\n", options: .backwards)?.upperBound {
+            let finished = source[..<splitIdx]
+            if !frozenRaw.isEmpty && !finished.utf8.starts(with: frozenRaw.utf8) {
+                frozenRaw = ""
+                frozenSegments = []
+            }
+            let start = source.utf8.index(source.startIndex, offsetBy: frozenRaw.utf8.count)
+            let extra = source[start..<splitIdx]
+            if !extra.isEmpty {
+                if isFenceBalanced(extra) && !startsWithIndentedContinuation(source[splitIdx...]) {
+                    frozenRaw += extra
+                    let preparedExtra = RippleMarkdownPreprocessor.prepare(String(extra), streaming: false)
+                    frozenSegments.append(contentsOf: Self.splitBlocks(preparedExtra, markTail: false))
+                } else {
+                    let tailPrepared = RippleMarkdownPreprocessor.prepare(String(source[start...]), streaming: true)
+                    var combined = frozenSegments
+                    combined.append(contentsOf: Self.splitBlocks(tailPrepared, markTail: true))
+                    result = combined
+                    cache(source: source, streaming: streaming, result: result)
+                    return result
+                }
+            }
+            var combined = frozenSegments
+            let tailPrepared = RippleMarkdownPreprocessor.prepare(String(source[splitIdx...]), streaming: true)
+            combined.append(contentsOf: Self.splitBlocks(tailPrepared, markTail: true))
+            result = combined
+        } else if !streaming, !frozenRaw.isEmpty, !source.contains("\r"), source.utf8.starts(with: frozenRaw.utf8) {
+            // Preserve identical frozen block boundaries across live -> settled completion
+            // so the reader's scroll position never shifts when streaming ends.
+            let start = source.utf8.index(source.startIndex, offsetBy: frozenRaw.utf8.count)
+            var combined = frozenSegments
+            let tailPrepared = RippleMarkdownPreprocessor.prepare(String(source[start...]), streaming: false)
+            combined.append(contentsOf: Self.splitBlocks(tailPrepared, markTail: false))
+            result = combined
+        } else {
             frozenRaw = ""
             frozenSegments = []
             let prepared = RippleMarkdownPreprocessor.prepare(source, streaming: streaming)
-            return prepared.isEmpty ? [] : [Segment(text: prepared, isTail: streaming)]
+            result = Self.splitBlocks(prepared, markTail: streaming)
         }
 
-        let finished = source[..<split.upperBound]
-        if !frozenRaw.isEmpty && !finished.utf8.starts(with: frozenRaw.utf8) {
-            frozenRaw = ""
-            frozenSegments = []
+        cache(source: source, streaming: streaming, result: result)
+        return result
+    }
+
+    private func resetCache() {
+        frozenRaw = ""
+        frozenSegments = []
+        lastSource = ""
+        lastStreaming = false
+        lastResult = []
+    }
+
+    private func cache(source: String, streaming: Bool, result: [Segment]) {
+        lastSource = source
+        lastStreaming = streaming
+        lastResult = result
+    }
+
+    /// Splits a preprocessed Markdown string into top-level logical blocks
+    /// (keeping fenced code blocks, tables, blockquotes, and lists intact).
+    static func splitBlocks(_ prepared: String, markTail: Bool) -> [Segment] {
+        guard !prepared.isEmpty else { return [] }
+        let lines = prepared.components(separatedBy: "\n")
+        var rawBlocks: [(String, Kind)] = []
+        rawBlocks.reserveCapacity(max(1, lines.count / 2))
+
+        var cur: [String] = []
+        var curKind: Kind = .block
+        var curIsList = false
+        var curIsQuote = false
+        var curIsTable = false
+        var inFence: Character?
+        var fenceLen = 0
+
+        func flush() {
+            while let first = cur.first, first.trimmingCharacters(in: .whitespaces).isEmpty { cur.removeFirst() }
+            while let last = cur.last, last.trimmingCharacters(in: .whitespaces).isEmpty { cur.removeLast() }
+            guard !cur.isEmpty else {
+                curIsList = false
+                curIsQuote = false
+                curIsTable = false
+                curKind = .block
+                return
+            }
+            rawBlocks.append((cur.joined(separator: "\n"), curKind))
+            cur.removeAll(keepingCapacity: true)
+            curIsList = false
+            curIsQuote = false
+            curIsTable = false
+            curKind = .block
         }
 
-        let start = source.utf8.index(source.startIndex, offsetBy: frozenRaw.utf8.count)
-        let extra = source[start..<split.upperBound]
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
 
-        if !extra.isEmpty {
-            if isFenceBalanced(extra) {
-                frozenRaw += extra
-                let preparedExtra = RippleMarkdownPreprocessor.prepare(String(extra), streaming: false)
-                if !preparedExtra.isEmpty {
-                    frozenSegments.append(preparedExtra)
+            // 1. Track fenced code blocks (keep entire fence as one block).
+            if let ch = trimmed.first, ch == "`" || ch == "~" {
+                let run = trimmed.prefix(while: { $0 == ch }).count
+                if run >= 3 {
+                    if let active = inFence {
+                        cur.append(line)
+                        if ch == active && run >= fenceLen && trimmed.dropFirst(run).allSatisfy({ $0.isWhitespace }) {
+                            inFence = nil
+                            fenceLen = 0
+                            flush()
+                        }
+                        i += 1
+                        continue
+                    } else {
+                        // Indented fence inside an active list stays attached to the list.
+                        let indentedInList = curIsList && (line.hasPrefix("  ") || line.hasPrefix("\t"))
+                        if !indentedInList && !cur.isEmpty {
+                            flush()
+                        }
+                        inFence = ch
+                        fenceLen = run
+                        cur.append(line)
+                        i += 1
+                        continue
+                    }
                 }
-            } else {
-                let tailAll = RippleMarkdownPreprocessor.prepare(String(source[start...]), streaming: true)
-                var result = frozenSegments.map { Segment(text: $0, isTail: false) }
-                if !tailAll.isEmpty { result.append(Segment(text: tailAll, isTail: true)) }
-                return result
+            }
+
+            if inFence != nil {
+                cur.append(line)
+                i += 1
+                continue
+            }
+
+            // 2. Blank line separates top-level blocks unless followed by an indented list continuation.
+            if trimmed.isEmpty {
+                if curIsList, let nextNonBlank = nextNonBlankLine(in: lines, after: i),
+                   nextNonBlank.hasPrefix("  ") || nextNonBlank.hasPrefix("\t") {
+                    cur.append(line)
+                } else {
+                    flush()
+                }
+                i += 1
+                continue
+            }
+
+            // 3. Single ATX heading (`#`..`######` + space) is always its own standalone block.
+            if isATXHeading(trimmed) {
+                if !cur.isEmpty { flush() }
+                cur.append(line)
+                curKind = .heading
+                flush()
+                i += 1
+                continue
+            }
+
+            // 4. Thematic break (`---`, `***`, `___`) is always its own standalone block.
+            if isThematicBreak(trimmed) && !curIsQuote {
+                if !cur.isEmpty { flush() }
+                cur.append(line)
+                curKind = .rule
+                flush()
+                i += 1
+                continue
+            }
+
+            // 5. GFM table start (`header` + `|---|` separator).
+            if !curIsTable && !curIsQuote && !curIsList,
+               i + 1 < lines.count,
+               let cols = RippleMarkdownPreprocessor.pipeColumns(trimmed),
+               RippleMarkdownPreprocessor.isTableSeparator(lines[i + 1].trimmingCharacters(in: .whitespaces), expectedColumns: cols) {
+                if !cur.isEmpty { flush() }
+                curIsTable = true
+                cur.append(line)
+                i += 1
+                continue
+            }
+            if curIsTable && !trimmed.contains("|") {
+                flush()
+            }
+
+            // 6. Blockquote transition.
+            let lineIsQuote = trimmed.hasPrefix(">")
+            if curIsQuote && !lineIsQuote {
+                flush()
+            } else if !curIsQuote && lineIsQuote {
+                if !cur.isEmpty { flush() }
+                curIsQuote = true
+            }
+
+            // 7. Tight list directly after a plain paragraph without a blank line.
+            let lineIsList = isListMarker(trimmed)
+            if !curIsList && !curIsQuote && !curIsTable && lineIsList {
+                if !cur.isEmpty { flush() }
+                curIsList = true
+            } else if cur.isEmpty && lineIsList {
+                curIsList = true
+            }
+
+            cur.append(line)
+            i += 1
+        }
+        flush()
+
+        guard !rawBlocks.isEmpty else { return [] }
+        return rawBlocks.enumerated().map { idx, item in
+            Segment(text: item.0, kind: item.1, isTail: markTail && idx == rawBlocks.count - 1)
+        }
+    }
+
+    private static func nextNonBlankLine(in lines: [String], after index: Int) -> String? {
+        var j = index + 1
+        while j < lines.count {
+            if !lines[j].trimmingCharacters(in: .whitespaces).isEmpty {
+                return lines[j]
+            }
+            j += 1
+        }
+        return nil
+    }
+
+    private func startsWithIndentedContinuation(_ slice: Substring) -> Bool {
+        guard let firstLine = slice.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first else {
+            return false
+        }
+        return firstLine.hasPrefix("  ") || firstLine.hasPrefix("\t")
+    }
+
+    private static func isATXHeading(_ trimmed: String) -> Bool {
+        let hashes = trimmed.prefix(while: { $0 == "#" }).count
+        guard hashes >= 1 && hashes <= 6 else { return false }
+        let rest = trimmed.dropFirst(hashes)
+        return rest.isEmpty || rest.first == " " || rest.first == "\t"
+    }
+
+    private static func isThematicBreak(_ trimmed: String) -> Bool {
+        guard let marker = trimmed.first, marker == "-" || marker == "*" || marker == "_" else { return false }
+        var count = 0
+        for ch in trimmed {
+            if ch == marker { count += 1 }
+            else if ch != " " && ch != "\t" { return false }
+        }
+        return count >= 3
+    }
+
+    private static func isListMarker(_ trimmed: String) -> Bool {
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
+            return true
+        }
+        let digits = trimmed.prefix(while: { $0.isNumber })
+        if !digits.isEmpty && digits.count <= 9 {
+            let after = trimmed.dropFirst(digits.count)
+            if after.hasPrefix(". ") || after.hasPrefix(") ") {
+                return true
             }
         }
-
-        var result = frozenSegments.map { Segment(text: $0, isTail: false) }
-        let tail = RippleMarkdownPreprocessor.prepare(String(source[split.upperBound...]), streaming: true)
-        if !tail.isEmpty {
-            result.append(Segment(text: tail, isTail: true))
-        }
-        return result
+        return false
     }
 
     private func isFenceBalanced(_ slice: Substring) -> Bool {

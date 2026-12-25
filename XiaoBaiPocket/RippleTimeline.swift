@@ -56,8 +56,13 @@ final class TimelineFollow: ObservableObject {
     }
 
     private(set) var explicitFollow = false
-    @Published private(set) var showReturn = false
-    @Published private(set) var pinned = true
+    private var pendingPublish = false
+    private(set) var showReturn = false {
+        didSet { if showReturn != oldValue { schedulePublish() } }
+    }
+    private(set) var pinned = true {
+        didSet { if pinned != oldValue { schedulePublish() } }
+    }
     private(set) var dragging = false
     private(set) var gap: CGFloat = 0
     private var towardEnd: CGFloat = 0
@@ -65,6 +70,20 @@ final class TimelineFollow: ObservableObject {
     private(set) var contentHeight: CGFloat = 0
     private var viewportHeight: CGFloat = 0
     var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
+
+    // Coalesce SwiftUI return-button updates onto the next main runloop turn so
+    // layout/updateUIViewController/UIScrollViewDelegate passes never emit
+    // "Publishing changes from within view updates is not allowed" while
+    // synchronous UIKit reads of `pinned` and `showReturn` remain immediate.
+    private func schedulePublish() {
+        guard !pendingPublish else { return }
+        pendingPublish = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingPublish = false
+            self.objectWillChange.send()
+        }
+    }
 
     func resetForConversation(liveID: String?) {
         endMarker = nil

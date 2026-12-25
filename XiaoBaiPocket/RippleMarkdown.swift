@@ -79,14 +79,17 @@ struct RippleMarkdown: View, Equatable {
 
     var body: some View {
         let segments = splitter.split(source, streaming: streaming)
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(segments.indices, id: \.self) { index in
                 let seg = segments[index]
                 MarkdownSegmentView(
                     text: seg.text,
                     streaming: seg.isTail,
                     isDark: colorScheme == .dark
-                ).equatable()
+                )
+                .equatable()
+                .padding(.top, topBreathing(for: seg.kind, index: index))
+                .padding(.vertical, seg.kind == .rule ? 4 : 0)
             }
             if streaming && !UIAccessibility.isVoiceOverRunning {
                 StreamingCaretView(reduceMotion: reduceMotion)
@@ -94,6 +97,11 @@ struct RippleMarkdown: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .tint(RippleInk.accent)
+    }
+
+    private func topBreathing(for kind: RippleMarkdownSplitter.Kind, index: Int) -> CGFloat {
+        guard index > 0 else { return 0 }
+        return kind == .heading ? 6 : 0
     }
 }
 
@@ -155,7 +163,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading1 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.16))
-                    .markdownMargin(top: 16, bottom: 10)
                     .markdownTextStyle {
                         FontWeight(.bold)
                         FontSize(.em(1.48))
@@ -165,7 +172,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading2 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.16))
-                    .markdownMargin(top: 16, bottom: 8)
                     .markdownTextStyle {
                         FontWeight(.bold)
                         FontSize(.em(1.26))
@@ -175,7 +181,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading3 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.18))
-                    .markdownMargin(top: 14, bottom: 6)
                     .markdownTextStyle {
                         FontWeight(.semibold)
                         FontSize(.em(1.12))
@@ -185,7 +190,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading4 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.18))
-                    .markdownMargin(top: 12, bottom: 6)
                     .markdownTextStyle {
                         FontWeight(.semibold)
                         FontSize(.em(1.02))
@@ -195,7 +199,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading5 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.18))
-                    .markdownMargin(top: 10, bottom: 4)
                     .markdownTextStyle {
                         FontWeight(.semibold)
                         FontSize(.em(0.94))
@@ -205,7 +208,6 @@ private struct MarkdownSegmentView: View, Equatable {
             .heading6 { configuration in
                 configuration.label
                     .relativeLineSpacing(.em(0.18))
-                    .markdownMargin(top: 10, bottom: 4)
                     .markdownTextStyle {
                         FontWeight(.semibold)
                         FontSize(.em(0.88))
@@ -217,7 +219,6 @@ private struct MarkdownSegmentView: View, Equatable {
                 configuration.label
                     .fixedSize(horizontal: false, vertical: true)
                     .relativeLineSpacing(.em(0.28))
-                    .markdownMargin(top: 0, bottom: 12)
             }
             .blockquote { configuration in
                 HStack(spacing: 0) {
@@ -231,7 +232,6 @@ private struct MarkdownSegmentView: View, Equatable {
                         .padding(.leading, 12)
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                .markdownMargin(top: 4, bottom: 12)
             }
             .codeBlock { configuration in
                 RippleCodeBlockView(
@@ -239,11 +239,10 @@ private struct MarkdownSegmentView: View, Equatable {
                     content: configuration.content,
                     streaming: streaming
                 )
-                .markdownMargin(top: 4, bottom: 14)
             }
             .listItem { configuration in
                 configuration.label
-                    .markdownMargin(top: .em(0.28))
+                    .padding(.vertical, 2)
             }
             .taskListMarker { configuration in
                 Image(systemName: configuration.isCompleted ? "checkmark.square.fill" : "square")
@@ -263,16 +262,15 @@ private struct MarkdownSegmentView: View, Equatable {
                                 Color.primary.opacity(isDark ? 0.075 : 0.045)
                             )
                         )
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7)
+                                .allowsHitTesting(false)
+                        )
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .rippleScrollBounceBasedOnSize()
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.7)
-                        .allowsHitTesting(false)
-                )
-                .markdownMargin(top: 4, bottom: 14)
             }
             .tableCell { configuration in
                 configuration.label
@@ -291,7 +289,6 @@ private struct MarkdownSegmentView: View, Equatable {
                 Rectangle()
                     .fill(Color.primary.opacity(0.18))
                     .frame(height: 1)
-                    .markdownMargin(top: 14, bottom: 14)
             }
     }
 }

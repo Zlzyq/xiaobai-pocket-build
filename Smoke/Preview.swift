@@ -370,7 +370,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             | 夜间 | 灯塔观景台 | 20:30 |
 
             > 记得带一件**薄外套**，海风会变凉。
-            > - 带充电宝
+            > - [ ] 带充电宝
             > - [x] 检查路线
 
             ```swift
@@ -407,7 +407,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             let unclosedPrepared = RippleMarkdownPreprocessor.prepare("```python\ndef hi():\n    return 1", streaming: true)
             precondition(unclosedPrepared.hasSuffix("\n```"), "Streaming open code fence must be balanced")
             let settledSegs = splitter.split(code, streaming: false)
-            precondition(settledSegs.count == 1 && settledSegs[0].isTail == false)
+            precondition(settledSegs.count >= 4 && settledSegs.allSatisfy { !$0.isTail })
             await checkStreamReading(in: host.view)
             let drawer = RippleSidebar(scene: scene, meta: scene.meta!, close: {}, settings: {})
                 .frame(width: 348).background(.regularMaterial).frame(maxWidth: .infinity, alignment: .leading)
