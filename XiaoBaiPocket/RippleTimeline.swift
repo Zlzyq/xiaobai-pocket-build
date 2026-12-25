@@ -607,16 +607,25 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
         hadLines = !lines.isEmpty
 
-        // Auto-expand live steps deterministically outside SwiftUI onAppear so
-        // cell layout is never re-entrant and state survives completion & reuse.
+        // Auto-expand live steps and stream live thinking directly into view
+        // until the user explicitly toggles or the final answer begins arriving.
         let autoExpand = UserDefaults.standard.object(forKey: "ripple.progress.expand") as? Bool ?? true
         if autoExpand {
-            for line in lines where line.live && line.activity != nil {
-                if activityStates[line.id]?.manualExpanded == nil {
-                    var st = activityStates[line.id] ?? RippleActivityState()
+            for line in lines where line.live {
+                guard let activity = line.activity else { continue }
+                var st = activityStates[line.id] ?? RippleActivityState()
+                if st.manualExpanded == nil {
                     st.manualExpanded = true
-                    activityStates[line.id] = st
                 }
+                if !st.userToggledTool {
+                    if let liveThink = activity.tools.last(where: { $0.kind == "thinking" && $0.status == "running" && !($0.input ?? "").isEmpty }) {
+                        st.openTool = liveThink.id
+                    } else if !line.text.isEmpty && !st.openTool.isEmpty {
+                        // Answer text started arriving: auto-collapse thinking detail cleanly while keeping it 1 tap away.
+                        st.openTool = ""
+                    }
+                }
+                activityStates[line.id] = st
             }
         }
         // Prune state for removed lines.

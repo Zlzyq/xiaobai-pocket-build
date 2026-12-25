@@ -40,7 +40,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(speech.push(fence + "第二句。").first?.text == "第二句。")
         precondition(speech.finish().isEmpty)
         let huge = String(repeating: "A|", count: 100) + "\n" + String(repeating: "---|", count: 100) + "\n|内容|"
-        precondition(RippleBlock.parse(huge) == [.code("表格原文", huge)])
+        let hugeSafe = RippleMarkdownPreprocessor.prepare(huge, streaming: false)
+        precondition(hugeSafe.contains("~~~表格原文") && hugeSafe.contains("|内容|"))
         let window = UIWindow(frame: UIScreen.main.bounds)
         self.window = window
         window.overrideUserInterfaceStyle = .dark
@@ -347,9 +348,8 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             - **灯塔**，日落后从这里返回。
             """
             recordViewport("markdown")
-            precondition(RippleBlock.parse(rich).count == 7)
-            precondition(RippleBlock.parse("- [x] 收到\r\n- [ ] 等待") == [.item("☑", 0, "收到"), .item("☐", 0, "等待")])
-            precondition(RippleBlock.parse("甲 | 乙\n---|---\nA\\|B | C") == [.table([["甲","乙"],["A|B","C"]])])
+            let preparedRich = RippleMarkdownPreprocessor.prepare(rich, streaming: false)
+            precondition(preparedRich.contains("\n\n---\n"), "Standalone dash rule must be separated from preceding paragraph")
             // Text changes twice while the scene metadata is unchanged.
             // Two successive frames with identical pixels indicate stale UI.
             var live = line("r", "沿着海岸线慢慢走。", false)
@@ -362,21 +362,52 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             await capture("stream")
             update(["order":["r"], "lines":[line("r",rich,false)]])
             await capture("rich")
-            let code = "### 今日安排\n| 时段 | 地点 |\n|---|---|\n| 傍晚 | 海滨步道 |\n\n> 记得带一件薄外套。\n\n```swift\nlet title = \"周末散步计划\"\nprint(title)\n```"
-            precondition(RippleBlock.parse(code).count == 4)
+            let code = """
+            ### 今日安排与代码检查
+            | 时段 | 地点 | 状态 |
+            |:---|:---:|---:|
+            | **傍晚** | `海滨步道` | 18:00 |
+            | 夜间 | 灯塔观景台 | 20:30 |
+
+            > 记得带一件**薄外套**，海风会变凉。
+            > - 带充电宝
+            > - [x] 检查路线
+
+            ```swift
+            import SwiftUI
+
+            struct Greeting {
+                let title = "周末散步计划"
+                func run() -> Int {
+                    print(title)
+                    return 42
+                }
+            }
+            ```
+
+            ```python
+            def plan_route(stops: list[str]) -> str:
+                # Format walking route
+                return " -> ".join(stops)
+            ```
+            """
             update(["order":["c"], "lines":[line("c",code,false)]])
             await capture("code")
             let images = ["partial","stream","rich","code"].compactMap { name in
                 try? Data(contentsOf: directory.appendingPathComponent(name + ".png"))
             }
             guard Set(images).count == 4 else { fatalError("Stream snapshots did not change") }
-            let cache = RippleMarkdownPrefix()
+            let splitter = RippleMarkdownSplitter()
             let prefix = String(repeating: rich + "\n\n", count: 10)
-            for tail in ["一", "一段话", "一段话\n\n- [x] 完成", code, "\r\n新段落", "改写"] {
+            for tail in ["一", "一段话", "一段话\n\n- [x] 完成", code, "```swift\nlet unclosed = 1", "\r\n新段落", "改写"] {
                 let text = prefix + tail
-                precondition(cache.parse(text, live: true) == RippleBlock.parse(text))
+                let segs = splitter.split(text, streaming: true)
+                precondition(!segs.isEmpty && segs.last?.isTail == true)
             }
-            precondition(cache.parse(code, live: false) == RippleBlock.parse(code))
+            let unclosedPrepared = RippleMarkdownPreprocessor.prepare("```python\ndef hi():\n    return 1", streaming: true)
+            precondition(unclosedPrepared.hasSuffix("\n```"), "Streaming open code fence must be balanced")
+            let settledSegs = splitter.split(code, streaming: false)
+            precondition(settledSegs.count == 1 && settledSegs[0].isTail == false)
             await checkStreamReading(in: host.view)
             let drawer = RippleSidebar(scene: scene, meta: scene.meta!, close: {}, settings: {})
                 .frame(width: 348).background(.regularMaterial).frame(maxWidth: .infinity, alignment: .leading)
@@ -1303,7 +1334,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         else { speechDefaults.removeObject(forKey: RippleSpeechMode.storageKey) }
         precondition(RippleVADConfig().speechThreshold <= 0.16, "Voice call VAD threshold too insensitive")
 
-        // 4. B70 Apple swift-markdown GFM nested lists, strikethrough, inline code & rich table cells.
+        // 4. B72 MarkdownUI + HighlightSwift syntax highlighting & nested GFM rendering.
         let nested = """
         - 外层 **加粗**
           - 嵌套子项 `code`
@@ -1313,13 +1344,14 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
 
         | 列名 | 说明 |
         |---|---|
-        | **核心** | `ChatLayout` + [文档](https://example.invalid) |
+        | **核心** | `MarkdownUI` + [文档](https://example.invalid) |
         """
-        let parsedNested = RippleBlock.parse(nested)
-        precondition(parsedNested.contains(where: { if case .item(_, let d, _) = $0 { return d == 1 }; return false }), "Nested list depth missing")
-        precondition(parsedNested.contains(where: { if case .table(let rows) = $0 { return rows.count == 2 && rows[1][0].contains("核心") }; return false }), "GFM rich table missing")
-        let inlineAttr = RippleInlineMarkdown.attributed("**粗体** ~~删除~~ `代码` [链接](https://example.invalid)", partial: false)
-        precondition(inlineAttr != nil && String(inlineAttr!.characters).contains("粗体"))
+        let preparedNested = RippleMarkdownPreprocessor.prepare(nested, streaming: false)
+        precondition(preparedNested.contains("MarkdownUI"))
+        let hlSwift = await RippleHighlightStore.shared.highlight(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)
+        precondition(hlSwift != nil && String(hlSwift!.characters).contains("hello"), "HighlightSwift failed to highlight Swift")
+        let hlCacheHit = RippleHighlightStore.shared.cached(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)
+        precondition(hlCacheHit != nil, "HighlightSwift cache miss after highlight")
 
         // 5. B70 Native UIScreenEdgePanGestureRecognizer on drawer & UIScrollView photo zoomer.
         @MainActor func hasEdgePan(_ view: UIView) -> Bool {

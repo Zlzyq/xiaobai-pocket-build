@@ -43,6 +43,7 @@ struct RippleActivity: Decodable, Equatable {
 struct RippleActivityState: Equatable {
     var manualExpanded: Bool?
     var openTool: String = ""
+    var userToggledTool: Bool = false
 }
 
 struct RippleActivityDetailPayload: Identifiable, Equatable {
@@ -58,12 +59,27 @@ private struct ActivityDetailTextView: UIViewRepresentable {
     let text: String
     let monospaced: Bool
     let maxHeight: CGFloat?
+    var autoFollowBottom: Bool = false
 
     final class TextBox: UITextView {
         var renderedText = ""
         var renderedMonospaced = false
         var renderedTextStyle: UIContentSizeCategory?
+        var userScrolledUp = false
+        var isProgrammaticScroll = false
     }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard let box = scrollView as? TextBox, !box.isProgrammaticScroll else { return }
+            let maxY = max(-box.adjustedContentInset.top,
+                           box.contentSize.height + box.adjustedContentInset.bottom - box.bounds.height)
+            let gap = max(0, maxY - box.contentOffset.y)
+            box.userScrolledUp = gap > 24
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     static func font(monospaced: Bool) -> UIFont {
         let base = UIFont.preferredFont(forTextStyle: .footnote)
@@ -115,6 +131,7 @@ private struct ActivityDetailTextView: UIViewRepresentable {
         view.text = text
         view.renderedText = text
         view.renderedMonospaced = monospaced
+        view.delegate = context.coordinator
         return view
     }
 
@@ -126,9 +143,28 @@ private struct ActivityDetailTextView: UIViewRepresentable {
             view.renderedTextStyle = category
         }
         if view.renderedText != text {
+            let previous = view.renderedText
+            let isAppend = !previous.isEmpty && text.hasPrefix(previous)
+            let savedOffset = view.contentOffset
             view.text = text
             view.renderedText = text
-            view.contentOffset = .zero
+            if autoFollowBottom && !view.userScrolledUp {
+                view.layoutIfNeeded()
+                let maxY = max(-view.adjustedContentInset.top,
+                               view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
+                view.isProgrammaticScroll = true
+                view.contentOffset = CGPoint(x: 0, y: maxY)
+                view.isProgrammaticScroll = false
+            } else if isAppend {
+                view.isProgrammaticScroll = true
+                view.contentOffset = savedOffset
+                view.isProgrammaticScroll = false
+            } else {
+                view.userScrolledUp = false
+                view.isProgrammaticScroll = true
+                view.contentOffset = .zero
+                view.isProgrammaticScroll = false
+            }
         }
         if let maxHeight {
             let overflow = Self.isLikelyOverflowing(text)
@@ -228,6 +264,7 @@ struct RippleActivityView: View {
         var next = state
         if !key.isEmpty { next.manualExpanded = true }
         next.openTool = key
+        next.userToggledTool = true
         commit(next)
         if !key.isEmpty {
             scene.send("expandSteps", line.id)
@@ -333,7 +370,12 @@ struct RippleActivityView: View {
             .padding(.trailing, 2)
             .frame(minHeight: 36)
             Divider().opacity(0.6)
-            ActivityDetailTextView(text: text, monospaced: monospaced, maxHeight: 220)
+            ActivityDetailTextView(
+                text: text,
+                monospaced: monospaced,
+                maxHeight: 220,
+                autoFollowBottom: step.status == "running"
+            )
         }
         .background(.primary.opacity(0.055), in: shape)
         .overlay(shape.strokeBorder(.primary.opacity(0.10), lineWidth: 0.7).allowsHitTesting(false))
