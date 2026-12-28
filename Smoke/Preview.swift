@@ -813,32 +813,44 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         await capture("b79-modes")
         let samples: [(String, String, String)] = [
             ("remote", "workspace", #"""
-            {"page":"home","title":"原生 DSH","subtitle":"ripple.example.test","rows":[
-              {"id":"w","group":"workspace","title":"旅行相册","detail":"Album"},
-              {"id":"s1","title":"检查照片归档进度","detail":"旅行相册","busy":true},
-              {"id":"s2","title":"整理拍摄日期","detail":"旅行相册"}]}
+            {"page":"home","title":"原生 DSH","subtitle":"sakura.r53667944.nyat.app","rows":[
+              {"id":"w1","group":"workspace","title":"Pixel Survival","detail":"E:/made in AI/Pixel Survival","badge":"2"},
+              {"id":"w2","group":"workspace","title":"Ripple iOS","detail":"E:/xiaobai_ai/源码/iOS","badge":"1"},
+              {"id":"s1","group":"w1","title":"排查 B80 樱花隧道重连状态","detail":"Pixel Survival","badge":"DeepSeek V4 · 高","busy":true},
+              {"id":"s2","group":"w2","title":"核对原生界面安全区与键盘高度","detail":"Ripple iOS","badge":"DeepSeek V4"}]}
             """#),
             ("remote", "desktop", #"""
-            {"page":"chat","id":"s1","title":"检查照片归档进度","subtitle":"旅行相册","ready":true,
-             "lines":[{"id":"1","role":"user","text":"帮我看看这个月的照片都归档了吗？"},
-                      {"id":"2","role":"assistant","text":"还有 **12 张** 照片待整理，我可以按日期归入对应的文件夹。","tools":[{"title":"检查相册目录","detail":"已完成","group":"done"}]}],
-             "approvals":[{"id":"a1","title":"归档 12 张照片","detail":"整理到旅行相册"}]}
+            {"page":"chat","id":"s1","title":"排查 B80 樱花隧道重连状态","subtitle":"Pixel Survival","detail":"DeepSeek V4 · 高","host":"sakura.r53667944.nyat.app","cwd":"E:/made in AI/Pixel Survival","ready":true,
+             "lines":[{"id":"1","role":"user","text":"帮我检查这个项目的构建脚本并运行测试。"},
+                      {"id":"2","role":"assistant","reasoning":"先检查仓库根目录的脚本与最近改动，确认依赖完整后再运行单元测试。","text":"已检查构建配置，发现 **2 项** 待确认改动，准备运行完整测试集。","detail":"DeepSeek V4 · 2.4s · 1.2k tokens",
+                       "tools":[{"id":"t1","toolName":"read_file","title":"读取文件","args":"package.json","result":"version 2.0.0","elapsed":"0.3s","group":"done"},
+                                {"id":"t2","toolName":"bash","title":"执行终端命令","args":"git status -sb","result":"M server.mjs","elapsed":"0.5s","group":"done"}],
+                       "files":[{"id":"f1","title":"server.mjs","detail":"E:/made in AI/xiaobai_ai · 84 KB"}]}],
+             "approvals":[{"id":"a1","toolName":"pwsh","title":"执行 PowerShell","reason":"运行项目测试套件验证修改","command":"node --test tests/ripple-phone.test.mjs","detail":"node --test tests/ripple-phone.test.mjs"}]}
             """#),
             ("research", "report", #"""
-            {"page":"chat","id":"r1","title":"周末海边徒步","subtitle":"深度调研","lines":[
-              {"id":"r","role":"report","title":"看日出，适合走东线还是西线？","text":"建议走 **东线**。沿海步道视野开阔，清晨可以从灯塔看到日出。\n\n### 推荐路线\n从北门出发，沿木栈道抵达灯塔。返程经过观景台，避开涨潮时段。","sources":[{"id":"1","title":"步道指南","url":"https://example.org/1"},{"id":"2","title":"潮汐表","url":"https://example.org/2"}],"notes":["路线长度与潮汐"]}],"choices":["哪段路适合拍照？","返程有公交车吗？"]}
+            {"page":"chat","id":"r1","title":"2026 年轻薄本避坑对比","subtitle":"深度研究","lines":[
+              {"id":"r","role":"report","title":"2026 年 3000～5000 元轻薄本怎么选？","stage":"done","detail":"24s",
+               "queries":["2026 轻薄本 真实差评 避坑","4000 元 续航 屏幕 实测对比"],
+               "learnings":["优先 100% sRGB 护眼屏与双风扇散热 [1]","避开单铜管低色域入门型号 [2]"],
+               "text":"优先看 **屏幕色域、续航与实测噪音** [1]。同价位建议选择 16GB/1TB 起步、双热管散热的型号。\n\n### 核心建议\n- **综合均衡**：金属机身 + 75Wh 以上电池 [1]\n- **避坑要点**：警惕标称高刷但实测频闪严重的低价款 [2]","sources":[{"id":"1","title":"2026 轻薄本横评与续航实测","detail":"zhihu.com","group":"2026-12","snippet":"实测 12 款主流型号在办公场景下的真实续航与温控表现。","url":"https://example.org/1"},{"id":"2","title":"购机避坑清单与常见通病","detail":"smzdm.com","group":"2026-12","snippet":"汇总真实买家三个月后的长期反馈与售后要点。","url":"https://example.org/2"}],"notes":["路线长度与潮汐"]}],"choices":["4000 元档哪款续航最稳？","需要剪辑视频要加多少预算？"]}
             """#),
             ("rpg", "adventure", #"""
-            {"page":"chat","id":"g1","title":"雾中灯塔","subtitle":"旧港 · 钟楼","stats":["HP 18/20","法力 6/8","理智 80","金币 4"],"die":16,"detail":"洞察 · 16 + 2 = 18 · DC 12 · 检定成功","lines":[
-              {"id":"1","role":"assistant","text":"雾从石阶下涌上来，钟楼的门虚掩着。门缝里漏出一线暖光。"},
-              {"id":"2","role":"user","text":"检查台阶上的脚印"},
-              {"id":"3","role":"assistant","text":"两行脚印，一深一浅。它们在门前停了下来，只有较浅的那行继续走进了塔里。"}],"choices":["推开钟楼的门","绕到塔后查看"]}
+            {"page":"chat","id":"g1","title":"凡人修仙 · 青云问道","subtitle":"青云宗 · 外门药园","stats":["HP 112/120","灵力 84/100","道心 85","灵石 24"],"die":16,
+             "rpg":{"name":"林尘","realm":"炼气一层","root":"木火双伪灵根","location":"青云宗 · 外门药园","timeLabel":"第一年春","hp":112,"maxHp":120,"mp":84,"maxMp":100,"exp":45,"maxExp":100,"san":85,"maxSan":100,"gold":24,"mpLabel":"灵力","expLabel":"修为","sanLabel":"道心","currencyLabel":"灵石"},
+             "armedRoll":{"stat":"insight","label":"洞察 / 侦查","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功"},
+             "detail":"洞察 · 16 + 2 = 18 · DC 12 · 检定成功",
+             "lines":[
+              {"id":"1","role":"assistant","text":"晨雾未散，青云宗外门药园的灵露还挂在叶尖。韩铁柱压低声音朝你招手：“林师弟，坊市里有个散修在低价甩卖残破玉简，你去不去？”"},
+              {"id":"2","role":"user","mode":"do","text":"仔细观察韩铁柱的神色，并查看灵田长势","roll":{"label":"洞察 / 侦查","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功"}},
+              {"id":"3","role":"assistant","text":"你敏锐察觉他袖口沾着黑市才有的赤砂粉，这消息多半不假，但沈师姐巡查在即。","deltas":["修为 +10","道心 +2"]}],
+             "choices":["先迎候沈师姐巡查，再打听残破玉简","借口取灵泉水，悄悄随韩铁柱去坊市"]}
             """#),
             ("tavern", "character", #"""
-            {"page":"chat","id":"t1","title":"青岚","subtitle":"沉浸剧情","lines":[
-              {"id":"1","role":"assistant","text":"*她把灯放在木桌上。*\n\n你也听见远处的钟声了吗？"},
-              {"id":"2","role":"user","text":"听到了。那是从海上传来的吗？"},
-              {"id":"3","role":"assistant","text":"她侧过头，等最后一声回响落下。\n\n“是从雾里来的。你看，那边有一条船。”","version":1,"versions":3}]}
+            {"page":"chat","id":"t1","title":"白璃","subtitle":"沉浸剧情","lines":[
+              {"id":"1","role":"assistant","text":"*她将纸灯轻轻放在木桌上，火光映亮眼底。*\n\n“你也听见远处的钟声了吗？”"},
+              {"id":"2","role":"user","text":"听到了，像是从雾气深处传来的。"},
+              {"id":"3","role":"assistant","text":"*她侧过头，指尖轻点窗棂，等最后一声回响落下。*\n\n“是从旧港来的。你看，那边有一条船正靠岸。”","version":2,"versions":3}]}
             """#)
         ]
         for (kind, name, json) in samples {
