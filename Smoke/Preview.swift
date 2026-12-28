@@ -64,7 +64,10 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         }
         verifyB67Invariants()
         if ProcessInfo.processInfo.arguments.contains("-dshOnly") {
-            Task { @MainActor in await previewDesktop() }
+            Task { @MainActor in
+                await previewPhoneModes()
+                await previewDesktop()
+            }
             return true
         }
         var launchClock = RippleLaunchClock()
@@ -755,6 +758,62 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(scene.lines.last?.text == "刷新末条")
     }
 
+    // Exercise the actual mode picker route and SwiftUI presentation with
+    // isolated data. No desktop commands, accounts, or live research jobs.
+    private func previewPhoneModes() async {
+        load(true, nativePhone: true)
+        precondition(scene.meta?.phoneModes == ["dsh","life","muse","remote"])
+        await capture("b79-modes")
+        let samples: [(String, String, String)] = [
+            ("remote", "workspace", #"""
+            {"page":"home","title":"原生 DSH","subtitle":"ripple.example.test","rows":[
+              {"id":"w","group":"workspace","title":"旅行相册","detail":"Album"},
+              {"id":"s1","title":"检查照片归档进度","detail":"旅行相册","busy":true},
+              {"id":"s2","title":"整理拍摄日期","detail":"旅行相册"}]}
+            """#),
+            ("remote", "desktop", #"""
+            {"page":"chat","id":"s1","title":"检查照片归档进度","subtitle":"旅行相册","ready":true,
+             "lines":[{"id":"1","role":"user","text":"帮我看看这个月的照片都归档了吗？"},
+                      {"id":"2","role":"assistant","text":"还有 **12 张** 照片待整理，我可以按日期归入对应的文件夹。","tools":[{"title":"检查相册目录","detail":"已完成","group":"done"}]}],
+             "approvals":[{"id":"a1","title":"归档 12 张照片","detail":"整理到旅行相册"}]}
+            """#),
+            ("research", "report", #"""
+            {"page":"chat","id":"r1","title":"周末海边徒步","subtitle":"深度调研","lines":[
+              {"id":"r","role":"report","title":"看日出，适合走东线还是西线？","text":"建议走 **东线**。沿海步道视野开阔，清晨可以从灯塔看到日出。\n\n### 推荐路线\n从北门出发，沿木栈道抵达灯塔。返程经过观景台，避开涨潮时段。","sources":[{"id":"1","title":"步道指南","url":"https://example.org/1"},{"id":"2","title":"潮汐表","url":"https://example.org/2"}],"notes":["路线长度与潮汐"]}],"choices":["哪段路适合拍照？","返程有公交车吗？"]}
+            """#),
+            ("rpg", "adventure", #"""
+            {"page":"chat","id":"g1","title":"雾中灯塔","subtitle":"旧港 · 钟楼","stats":["HP 18/20","法力 6/8","理智 80","金币 4"],"die":16,"detail":"洞察 · 16 + 2 = 18 · DC 12 · 检定成功","lines":[
+              {"id":"1","role":"assistant","text":"雾从石阶下涌上来，钟楼的门虚掩着。门缝里漏出一线暖光。"},
+              {"id":"2","role":"user","text":"检查台阶上的脚印"},
+              {"id":"3","role":"assistant","text":"两行脚印，一深一浅。它们在门前停了下来，只有较浅的那行继续走进了塔里。"}],"choices":["推开钟楼的门","绕到塔后查看"]}
+            """#),
+            ("tavern", "character", #"""
+            {"page":"chat","id":"t1","title":"青岚","subtitle":"沉浸剧情","lines":[
+              {"id":"1","role":"assistant","text":"*她把灯放在木桌上。*\n\n你也听见远处的钟声了吗？"},
+              {"id":"2","role":"user","text":"听到了。那是从海上传来的吗？"},
+              {"id":"3","role":"assistant","text":"她侧过头，等最后一声回响落下。\n\n“是从雾里来的。你看，那边有一条船。”","version":1,"versions":3}]}
+            """#)
+        ]
+        for (kind, name, json) in samples {
+            window?.overrideUserInterfaceStyle = ["report","character"].contains(name) ? .light : .dark
+            var opened = false
+            scene.phoneTransport = { packet in
+                guard let body = packet["value"] as? [String:Any], body["kind"] as? String == kind,
+                      body["op"] as? String == "begin" else { return "" }
+                opened = true
+                return json
+            }
+            if kind == "remote" { scene.send("switch", kind) }
+            else { scene.openPhone(kind) }
+            await capture("b79-" + name)
+            precondition(opened && scene.meta?.mode == "dsh" && scene.phone?.kind == kind)
+            scene.phone = nil
+            try? await Task.sleep(nanoseconds: 650_000_000)
+        }
+        scene.phoneTransport = nil
+        window?.overrideUserInterfaceStyle = .dark
+    }
+
     // Native DSH snapshots and input assertions without a host or model.
     private func previewDesktop() async {
         let input = scene.input
@@ -1439,9 +1498,10 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
     }
 
     private func load(_ desktop: Bool = false, running: Bool = false, recording: Bool = false, narrow: Bool = false,
-                      cancelling: Bool = false, active: Int? = nil, unread: Int? = nil) {
+                      cancelling: Bool = false, active: Int? = nil, unread: Int? = nil, nativePhone: Bool = false) {
         var meta: [String:Any] = [
-            "enabledModes":desktop ? ["dsh"] : RippleMeta.allModes,
+            "enabledModes":desktop && !nativePhone ? ["dsh"] : RippleMeta.allModes,
+            "phoneViews":nativePhone,
             "mode":"life", "title":"周末散步计划", "greeting":"下午好", "subtitle":"今天想聊些什么？",
             "model":"DeepSeek","level":"快速","accent":"deepseek","context":"","ready":true,"busy":false,"streaming":false,
             "earlier":false,"approval":false,"panel":"","panelTitle":"","toast":"","banner":"","queued":"",
