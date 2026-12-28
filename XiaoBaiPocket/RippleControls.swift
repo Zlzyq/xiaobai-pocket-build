@@ -16,6 +16,7 @@ enum RippleGlyph: String, CaseIterable {
     case undo = "arrow.uturn.backward", sparkle = "sparkles", list = "list.bullet", text = "text.alignleft"
     case warning = "exclamationmark.circle", message, document = "doc.text", eraser
     case external = "arrow.up.right", approval = "checkmark.square"
+    case remote = "network"
 
     private var outline: Bool {
         switch self {

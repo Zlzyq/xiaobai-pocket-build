@@ -243,7 +243,7 @@ struct RippleSidebar: View {
 
     @ViewBuilder
     private var workspaceSection: some View {
-        let showModes = meta.modes.count > 1
+        let showModes = meta.phoneModes.count > 1
         if showModes && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !editing {
             VStack(spacing: 2) {
                 if meta.modes.contains("life") {
@@ -286,6 +286,15 @@ struct RippleSidebar: View {
                             scene.send("switch", "muse")
                         }
                         close()
+                    }
+                }
+                if meta.phoneModes.contains("remote") {
+                    workspaceRow(title: "原生 DSH", icon: "network",
+                                 active: scene.phone?.kind == "remote",
+                                 identifier: "ripple.mode.remote") {
+                        RippleHaptic.selection()
+                        close()
+                        scene.openPhone("remote")
                     }
                 }
             }

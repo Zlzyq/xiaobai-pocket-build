@@ -66,6 +66,13 @@ struct RippleMeta: Decodable {
     static let modesKey = "RippleEnabledModes"
     static let voiceCallEnabledKey = "ripple.voice.callEnabled"
     var enabledModes: [String]?
+    var phoneViews: Bool?
+    // The PC service is a shared prerequisite. Never feed the fourth mode
+    // into the three legacy notebook, draft or first-turn protocols.
+    var phoneModes: [String] {
+        guard phoneViews == true, modes.contains("dsh"), !modes.contains("remote") else { return modes }
+        return modes + ["remote"]
+    }
     var modes: [String] { enabledModes ?? Self.allModes }
     var desktop: Bool { mode == "dsh" }
     var isChromaticAccent: Bool {
@@ -514,10 +521,32 @@ struct RippleCropPayload: Identifiable {
     }
 
     @Published private(set) var revision = 0
+    @Published var phone: RipplePhoneRoute?
+    var phoneTransport: (([String: Any]) async throws -> String)?
+    func openPhone(_ kind: String, target: String = "") {
+        guard !local, let meta, meta.phoneViews == true,
+              meta.recording == false, meta.finishing != true,
+              ["remote","tavern","research","rpg"].contains(kind),
+              kind != "remote" || meta.phoneModes.contains(kind) else { return }
+        input.field.closeTray()
+        input.field.endEditing(true)
+        phone = RipplePhoneRoute(kind: kind, target: target)
+    }
+
+    func requestPhone(_ value: [String: Any]) async throws -> String {
+        guard !token.isEmpty, let phoneTransport else { throw URLError(.notConnectedToInternet) }
+        let epoch = token
+        let reply = try await phoneTransport(["token":epoch, "generation":generation,
+                                              "action":"phone", "value":value])
+        guard epoch == token else { throw CancellationError() }
+        return reply
+    }
+
     var output: (([String: Any]) -> Void)?
     var onCallEvent: ((RippleCallBridgeEvent) -> Void)?
 
     func send(_ action: String, _ value: String = "", _ extra: String = "", requestID: String = "") {
+        if action == "switch", value == "remote" { openPhone(value); return }
         guard !token.isEmpty else { return }
         var packet: [String: Any] = ["token":token, "generation":generation, "action":action, "value":value, "extra":extra]
         if !requestID.isEmpty { packet["requestID"] = requestID }
@@ -867,6 +896,7 @@ struct RippleCropPayload: Identifiable {
         wallpaperDecodeTask?.cancel(); wallpaperDecodeTask = nil
         recentDecodeTask?.cancel(); recentDecodeTask = nil
         cancelThumbDecodes()
+        phone = nil
         token = ""
         cropRequest = nil
         generation = 0

@@ -344,7 +344,8 @@ struct RippleChat: View {
                     scene.send("settings", "close")
                     if let feature = pendingFeature {
                         pendingFeature = nil
-                        scene.send(feature)
+                        if meta.phoneViews == true { scene.openPhone(feature) }
+                        else { scene.send(feature) }
                     }
                 }) {
                     RippleSettings(
@@ -353,6 +354,9 @@ struct RippleChat: View {
                         openRpg: { pendingFeature = "rpg" },
                         openResearch: { pendingFeature = "research" }
                     )
+                }
+                .fullScreenCover(item: $scene.phone) { route in
+                    RipplePhoneView(scene: scene, route: route).id(route.id)
                 }
                 .fullScreenCover(item: $attachmentPreview, onDismiss: { scene.closePhoto() }) { item in
                     RipplePhotoPreview(scene: scene, item: item)
@@ -713,6 +717,11 @@ private struct MuseHeader: View {
                     }.accessibilityLabel("设置")
                 }
                 Spacer(minLength: 4)
+                if scene.meta?.phoneModes.contains("remote") == true {
+                    Button { scene.openPhone("remote") } label: {
+                        RippleIcon(.remote).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    }.accessibilityLabel("原生 DSH")
+                }
                 Text("Muse")
                     .font(.headline)
                     .padding(.horizontal, 16)
@@ -830,8 +839,8 @@ struct RippleMode: View {
     @Environment(\.colorScheme) private var scheme
     let modes: [String]
     var clear = false
-    private let icons: [String: RippleGlyph] = ["life": .phone, "dsh": .terminal, "muse": .desktop]
-    private let labels = ["life": "手机生活模式", "dsh": "DSH 模式", "muse": "Muse 模式"]
+    private let icons: [String: RippleGlyph] = ["life": .phone, "dsh": .terminal, "muse": .desktop, "remote": .remote]
+    private let labels = ["life": "手机生活模式", "dsh": "DSH 模式", "muse": "Muse 模式", "remote": "原生 DSH"]
     var body: some View {
         // Keep the outer pill as Liquid Glass and the sliding lens as a light
         // translucent capsule (never glass nested inside glass).
@@ -877,11 +886,12 @@ private struct RippleModeMenu: View {
     let meta: RippleMeta
     var showModes = true
     var body: some View {
-        if showModes && meta.modes.count > 1 {
+        if showModes && meta.phoneModes.count > 1 {
             Picker("模式", selection: Binding(get: { meta.mode }, set: { scene.send("switch", $0) })) {
                 if meta.modes.contains("life") { RippleLabel("生活助手", .phone).tag("life") }
                 if meta.modes.contains("dsh") { RippleLabel("连接电脑", .terminal).tag("dsh") }
                 if meta.modes.contains("muse") { RippleLabel("Muse", .desktop).tag("muse") }
+                if meta.phoneModes.contains("remote") { RippleLabel("原生 DSH", .remote).tag("remote") }
             }.pickerStyle(.inline)
         }
         if meta.desktop {
@@ -911,9 +921,9 @@ private struct RippleHome: View {
                     scene.input.field.closeTray()
                     scene.input.field.endEditing(true)
                 }
-            if meta.mode != "muse" && meta.modes.count > 1 {
-                RippleMode(scene: scene, mode: meta.mode, modes: meta.modes, clear: meta.photo == true)
-                    .frame(width: CGFloat(meta.modes.count) * 62)
+            if meta.mode != "muse" && meta.phoneModes.count > 1 {
+                RippleMode(scene: scene, mode: meta.mode, modes: meta.phoneModes, clear: meta.photo == true)
+                    .frame(width: CGFloat(meta.phoneModes.count) * 62)
             }
         }
         .padding(.bottom, dockInset)
@@ -1147,7 +1157,7 @@ private struct RippleDock: View {
     private var shortcuts: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                if meta.modes.count > 1 {
+                if meta.phoneModes.count > 1 {
                     Menu { RippleModeMenu(scene: scene, meta: meta) } label: {
                         RippleIcon(.more)
                             .frame(width: 44, height: 38).overlay(Capsule()

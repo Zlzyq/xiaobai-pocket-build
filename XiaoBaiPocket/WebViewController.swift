@@ -149,6 +149,18 @@ final class WebViewController: UIViewController {
         ripple.output = { [weak self] packet in
             self?.sendSceneCommand(packet)
         }
+        ripple.phoneTransport = { [weak self] packet in
+            guard let self, let origin = self.resolvedServerURL(), let url = self.webView.url,
+                  RippleOrigin.matches(url, origin) else { throw URLError(.badURL) }
+            let result = try await self.webView.callAsyncJavaScript(
+                "return await window.__rippleSceneAction?.(packet)",
+                arguments: ["packet":packet], in: nil, contentWorld: .page)
+            guard let result = result as? String, let current = self.webView.url,
+                  RippleOrigin.matches(current, origin), self.resolvedServerURL() == origin else {
+                throw URLError(.networkConnectionLost)
+            }
+            return result
+        }
         ripple.transfer = { [weak self] packet in
             guard let self, let url = self.webView.url,
                   RippleOrigin.matches(url, self.resolvedServerURL()) else { return false }
@@ -722,7 +734,12 @@ final class WebViewController: UIViewController {
         guard Date().timeIntervalSince(pending.date) < 120 else { return }
         ripple.input.field.endEditing(true)
         if meta.taskLinks == true, let target = RippleTaskNotice.destination(pending.info, server: url) {
-            ripple.send("openTask", target.mode, target.id)
+            if meta.phoneViews == true, ["research", "rpg", "tavern"].contains(target.mode) {
+                ripple.openPhone(target.mode, target: target.id)
+            } else {
+                ripple.phone = nil
+                ripple.send("openTask", target.mode, target.id)
+            }
         } else if meta.panel != "tasks" {
             ripple.send("tap", "tasks-btn")
         }
