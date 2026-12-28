@@ -381,8 +381,8 @@ struct PhoneChatCard<Content: View, Trailing: View>: View {
         title: String,
         tone: PhoneChatCardTone = .neutral,
         titleMaxLines: Int = 1,
-        @ViewBuilder trailing: () -> Trailing = { EmptyView() },
-        @ViewBuilder content: () -> Content
+        @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() },
+        @ViewBuilder content: @escaping () -> Content
     ) {
         self.icon = icon
         self.title = title
