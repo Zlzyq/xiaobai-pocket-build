@@ -64,16 +64,22 @@ struct RippleMeta: Decodable {
         }
     }
     static let modesKey = "RippleEnabledModes"
+    static let remoteEnabledKey = "ripple.phone.remoteEnabled"
     static let voiceCallEnabledKey = "ripple.voice.callEnabled"
     var enabledModes: [String]?
     var phoneViews: Bool?
+    // RippleScene overlays the device preference on every incoming snapshot.
+    var remoteEnabled: Bool?
     // The PC service is a shared prerequisite. Never feed the fourth mode
     // into the three legacy notebook, draft or first-turn protocols.
     var phoneModes: [String] {
-        guard phoneViews == true, modes.contains("dsh"), !modes.contains("remote") else { return modes }
+        guard phoneViews == true, remoteEnabled == true, modes.contains("dsh") else { return modes }
         return modes + ["remote"]
     }
-    var modes: [String] { enabledModes ?? Self.allModes }
+    var modes: [String] {
+        guard let enabledModes else { return Self.allModes }
+        return enabledModes.contains("remote") ? enabledModes.filter { $0 != "remote" } : enabledModes
+    }
     var desktop: Bool { mode == "dsh" }
     var isChromaticAccent: Bool {
         accent != "deepseek" && accent != "default" && accent != "graphite" && !accent.isEmpty
@@ -522,6 +528,19 @@ struct RippleCropPayload: Identifiable {
 
     @Published private(set) var revision = 0
     @Published var phone: RipplePhoneRoute?
+    // Keep B79's default on upgrade. The shared DSH process and its saved
+    // sessions belong to the PC and must not be stopped by a phone preference.
+    private(set) var remoteEnabled = UserDefaults.standard.object(forKey: RippleMeta.remoteEnabledKey) as? Bool ?? true
+
+    func setRemoteEnabled(_ enabled: Bool) {
+        guard enabled != remoteEnabled else { return }
+        UserDefaults.standard.set(enabled, forKey: RippleMeta.remoteEnabledKey)
+        remoteEnabled = enabled
+        dockRevision &+= 1
+        meta?.remoteEnabled = enabled
+        if !enabled && phone?.kind == "remote" { phone = nil }
+    }
+
     var phoneTransport: (([String: Any]) async throws -> String)?
     func openPhone(_ kind: String, target: String = "") {
         guard !local, let meta, meta.phoneViews == true,
@@ -534,6 +553,11 @@ struct RippleCropPayload: Identifiable {
     }
 
     func requestPhone(_ value: [String: Any]) async throws -> String {
+        // Permit teardown after disabling so the JS reader can abort its stream.
+        if value["kind"] as? String == "remote", value["op"] as? String != "close" {
+            guard meta?.phoneModes.contains("remote") == true, phone?.kind == "remote",
+                  let owner = value["owner"] as? String, owner == phone?.id.uuidString else { throw CancellationError() }
+        }
         guard !token.isEmpty, let phoneTransport else { throw URLError(.notConnectedToInternet) }
         let epoch = token
         let reply = try await phoneTransport(["token":epoch, "generation":generation,
@@ -687,7 +711,8 @@ struct RippleCropPayload: Identifiable {
         if changed || patch.meta != nil || patch.attachments != nil || patch.recent != nil {
             dockRevision &+= 1
         }
-        if let next = patch.meta {
+        if var next = patch.meta {
+            next.remoteEnabled = remoteEnabled
             meta = next
             input.setAccent(next.accent)
         }

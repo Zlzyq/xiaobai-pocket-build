@@ -52,7 +52,20 @@ export SIMCTL_CHILD_RIPPLE_PREVIEW_RUN="$(uuidgen)"
 RESULTS="$DATA/Documents/$SIMCTL_CHILD_RIPPLE_PREVIEW_RUN"
 mkdir -p "$RESULTS"
 launch_args=(-AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
-if [[ "${DSH_ONLY:-false}" == true ]]; then launch_args+=(-dshOnly); fi
+if [[ "${DSH_ONLY:-false}" == true ]]; then
+  # Verify the setting survives process termination with a fresh SwiftUI scene.
+  xcrun simctl launch --stderr="$PWD/preview-stderr.log" "$UDID" com.ripple.preview "${launch_args[@]}" -disableRemote
+  for i in {1..60}; do
+    if test -s "$RESULTS/remote-disabled"; then break; fi
+    sleep 1
+  done
+  if ! test -s "$RESULTS/remote-disabled"; then
+    tail -40 preview-stderr.log || true
+    exit 1
+  fi
+  xcrun simctl terminate "$UDID" com.ripple.preview
+  launch_args+=(-dshOnly -expectRemoteOff)
+fi
 launch=$(xcrun simctl launch --stderr="$PWD/preview-stderr.log" "$UDID" com.ripple.preview "${launch_args[@]}")
 pid="${launch##*: }"
 echo "$launch"
@@ -82,7 +95,7 @@ if test -s "$RESULTS/keyboard.csv"; then
   cat previews/keyboard.csv
 fi
 if [[ "${DSH_ONLY:-false}" == true ]]; then
-  for screen in dsh-home dsh-typing dsh-long dsh-busy dsh-files actions-dark actions-light select-text answer-skeleton answer-live share-retry; do test -s "$RESULTS/$screen.png"; done
+  for screen in b80-settings-on b80-settings-off b80-after-relaunch b79-modes b79-desktop dsh-home dsh-typing dsh-long dsh-busy dsh-files actions-dark actions-light select-text answer-skeleton answer-live share-retry; do test -s "$RESULTS/$screen.png"; done
   echo DSH_SMOKE_OK
   exit 0
 fi

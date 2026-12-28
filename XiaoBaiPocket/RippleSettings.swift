@@ -55,7 +55,7 @@ struct RippleSettings: View {
                             Button("更改连接地址") { dismiss(); scene.send("address") }
                         }
                     }
-                    if meta.enabledModes != nil || (!scene.local && meta.mode == "life") {
+                    if meta.enabledModes != nil || meta.phoneViews == true || (!scene.local && meta.mode == "life") {
                         connectionSection(meta)
                     }
                     if !scene.local && meta.mode != "muse" {
@@ -439,13 +439,24 @@ struct RippleSettings: View {
                 modeToggle("life", "生活助手", "iphone", meta)
                 modeToggle("muse", "Muse", "desktopcomputer", meta)
             }
+            if meta.phoneViews == true {
+                Toggle(isOn: Binding(get: { scene.remoteEnabled }, set: { scene.setRemoteEnabled($0) })) {
+                    rowLabel("原生 DSH", "network",
+                             scene.remoteEnabled && !meta.modes.contains("dsh") ? "需连接电脑" : "")
+                }
+                .tint(Color(uiColor: .systemGreen))
+                .accessibilityIdentifier("ripple.settings.mode.remote")
+                .accessibilityHint("仅在本机启用或关闭原生 DSH，保留电脑会话。")
+            }
             if !scene.local && meta.mode == "life" {
                 serviceStatus
             }
         } header: {
             Text("模式与连接")
         } footer: {
-            if meta.enabledModes != nil {
+            if meta.phoneViews == true {
+                Text("原生 DSH 仅在本机生效，使用时需开启「连接电脑」。其余三项同步到所有设备，至少保留一项。关闭模式会保留聊天记录。")
+            } else if meta.enabledModes != nil {
                 Text("关闭后将隐藏入口并停用电脑上的对应服务，所有设备同步生效。聊天记录保留，至少开启一种模式。")
             }
         }

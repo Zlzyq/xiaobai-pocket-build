@@ -63,8 +63,21 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             precondition(glyph.template(size: 22).size.width > 0, "Missing icon: " + glyph.rawValue)
         }
         verifyB67Invariants()
+        if ProcessInfo.processInfo.arguments.contains("-disableRemote") {
+            Task { @MainActor in await previewRemoteSetting() }
+            return true
+        }
         if ProcessInfo.processInfo.arguments.contains("-dshOnly") {
             Task { @MainActor in
+                if ProcessInfo.processInfo.arguments.contains("-expectRemoteOff") {
+                    load(true, nativePhone: true)
+                    precondition(!scene.remoteEnabled && scene.meta?.phoneModes == RippleMeta.allModes)
+                    scene.send("switch", "remote")
+                    precondition(scene.phone == nil && scene.meta?.mode == "dsh")
+                    await capture("b80-after-relaunch")
+                    scene.setRemoteEnabled(true)
+                    precondition(scene.meta?.phoneModes == RippleMeta.allModes + ["remote"])
+                }
                 await previewPhoneModes()
                 await previewDesktop()
             }
@@ -756,6 +769,40 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         // The last position still belongs to the intact array after a bad order.
         update(["lines":[line("answer", "刷新末条", false)]])
         precondition(scene.lines.last?.text == "刷新末条")
+    }
+
+    // The simulator terminates this process and verifies the preference on a cold launch.
+    private func previewRemoteSetting() async {
+        load(true, nativePhone: true)
+        scene.setRemoteEnabled(true)
+        window?.rootViewController = UIHostingController(rootView: RippleSettings(scene: scene))
+        await capture("b80-settings-on")
+        let revision = scene.dockRevision
+        scene.send("switch", "remote")
+        guard let route = scene.phone else { fatalError("Missing enabled fourth mode") }
+        scene.setRemoteEnabled(false)
+        precondition(scene.phone == nil && scene.dockRevision != revision)
+        precondition(scene.meta?.phoneModes == RippleMeta.allModes && scene.meta?.mode == "dsh")
+        load(true, nativePhone: true)
+        precondition(scene.meta?.phoneModes == RippleMeta.allModes)
+        scene.openPhone("remote")
+        precondition(scene.phone == nil)
+        var operations: [String] = []
+        scene.phoneTransport = { packet in
+            let body = packet["value"] as? [String:Any]
+            operations.append(body?["op"] as? String ?? "")
+            return "{}"
+        }
+        for op in ["begin","send","poll","close"] {
+            _ = try? await scene.requestPhone(["op":op,"kind":"remote","owner":route.id.uuidString])
+        }
+        precondition(operations == ["close"])
+        scene.phoneTransport = nil
+        scene.openPhone("research")
+        precondition(scene.phone?.kind == "research")
+        scene.phone = nil
+        await capture("b80-settings-off")
+        try! Data("ok".utf8).write(to: directory.appendingPathComponent("remote-disabled"))
     }
 
     // Exercise the actual mode picker route and SwiftUI presentation with
