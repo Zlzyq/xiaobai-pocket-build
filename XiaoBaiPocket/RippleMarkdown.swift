@@ -240,7 +240,7 @@ struct RippleMarkdown: View, Equatable {
         let border = Color.primary.opacity(isDark ? 0.16 : 0.12)
         let codeCardFill = Color.primary.opacity(isDark ? 0.09 : 0.055)
 
-        let headingStyle = MarkdownHeadingTextStyle(
+        let headingStyle = MarkdownRenderConfig.MarkdownHeadingTextStyle(
             h1Font: makeFonts(size: titleSize, weight: .bold, lineHeight: titleSize * 1.24),
             h2Font: makeFonts(size: sectionSize, weight: .bold, lineHeight: sectionSize * 1.26),
             h3Font: makeFonts(size: subheadingSize, weight: .semibold, lineHeight: subheadingSize * 1.30),
@@ -250,7 +250,7 @@ struct RippleMarkdown: View, Equatable {
             textColor: RippleInk.text
         )
 
-        let tableStyle = MarkdownTableTextStyle(
+        let tableStyle = MarkdownRenderConfig.MarkdownTableTextStyle(
             textFonts: tableFonts,
             headerTextColor: RippleInk.text,
             regularTextColor: RippleInk.text,
@@ -259,7 +259,7 @@ struct RippleMarkdown: View, Equatable {
             actionButtonColor: RippleInk.accent
         )
 
-        let inlineStyle = MarkdownInlineTextStyle(
+        let inlineStyle = MarkdownRenderConfig.MarkdownInlineTextStyle(
             boldTextColor: RippleInk.text,
             linkTextFont: linkFont,
             linkTextColor: RippleInk.accent,
@@ -267,7 +267,7 @@ struct RippleMarkdown: View, Equatable {
             codeTextFont: codeFont,
             codeTextColor: RippleInk.text,
             codeBackgroundColor: surfaceFill,
-            codeUnderlineColor: .clear
+            codeUnderlineColor: Color.clear
         )
 
         let codeFonts = TextFonts(
@@ -290,9 +290,9 @@ struct RippleMarkdown: View, Equatable {
         return MarkdownRenderConfig.default
             .withShouldAnimateText(value: animate)
             .withBlockSpacing(value: 10)
-            .withParagraphStyle(value: MarkdownTextStyle(textFonts: bodyFonts, textColor: RippleInk.text))
-            .withOrderedListStyle(value: MarkdownTextStyle(textFonts: listFonts, textColor: RippleInk.text))
-            .withBlockQuoteStyle(value: MarkdownTextStyle(textFonts: bodyFonts, textColor: RippleInk.subdued))
+            .withParagraphStyle(value: MarkdownRenderConfig.MarkdownTextStyle(textFonts: bodyFonts, textColor: RippleInk.text))
+            .withOrderedListStyle(value: MarkdownRenderConfig.MarkdownTextStyle(textFonts: listFonts, textColor: RippleInk.text))
+            .withBlockQuoteStyle(value: MarkdownRenderConfig.MarkdownTextStyle(textFonts: bodyFonts, textColor: RippleInk.subdued))
             .withHeadingStyle(value: headingStyle)
             .withTableStyle(value: tableStyle)
             .withInlineStyle(value: inlineStyle)
