@@ -58,6 +58,7 @@ import UIKit
                 discoverHome
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             RippleInk.canvas.ignoresSafeArea()
         }

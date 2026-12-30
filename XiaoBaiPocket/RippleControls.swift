@@ -1,10 +1,9 @@
 import SwiftUI
 import UIKit
 
-// Use SF Symbols for standard actions. These four outline marks match the
-// supplied artwork and use the same template tint in SwiftUI and UIKit.
+// Use native SF Symbols everywhere so icons stay crisp, uniform, and Dynamic-Type scaled.
 enum RippleGlyph: String, CaseIterable {
-    case copy, share, usage, checklist
+    case copy = "doc.on.doc", share = "square.and.arrow.up", usage = "cylinder.split.1x2", checklist = "checklist"
     case edit = "pencil", menu = "line.3.horizontal", history = "clock.arrow.circlepath"
     case newChat = "square.and.pencil", refresh = "arrow.clockwise", layers = "square.3.layers.3d"
     case back = "chevron.backward", forward = "chevron.forward", up = "chevron.up", down = "chevron.down"
@@ -18,77 +17,20 @@ enum RippleGlyph: String, CaseIterable {
     case external = "arrow.up.right", approval = "checkmark.square"
     case remote = "network"
 
-    private var outline: Bool {
-        switch self {
-        case .copy, .share, .usage, .checklist: return true
-        default: return false
-        }
-    }
-
-    // Scale the original 24 pt paths as vectors, including the round stroke.
-    private func draw() -> CGPath {
-        let p = CGMutablePath()
-        func move(_ x: CGFloat, _ y: CGFloat) { p.move(to: CGPoint(x: x, y: y)) }
-        func to(_ x: CGFloat, _ y: CGFloat) { p.addLine(to: CGPoint(x: x, y: y)) }
-        func curve(_ a: CGFloat, _ b: CGFloat, _ c: CGFloat, _ d: CGFloat, _ x: CGFloat, _ y: CGFloat) {
-            p.addCurve(to: CGPoint(x:x,y:y), control1: CGPoint(x:a,y:b), control2: CGPoint(x:c,y:d))
-        }
-        switch self {
-        case .copy:
-            p.addRoundedRect(in: CGRect(x:3,y:8,width:13,height:13), cornerWidth:4, cornerHeight:4)
-            move(8,5); curve(8.6,3.4,9.8,2.7,12,2.7); to(17,2.7)
-            curve(20,2.7,21.3,4,21.3,7); to(21.3,12); curve(21.3,14,20.6,15.5,19,16)
-        case .share:
-            move(2.5,19); curve(3.5,11,7,8,13,8); to(13,3); to(21.5,12)
-            to(13,21); to(13,15); curve(9,15,6,16,2.5,19); p.closeSubpath()
-        case .usage:
-            p.addEllipse(in: CGRect(x:4,y:3,width:16,height:6))
-            move(4,6); to(4,18); curve(4,22,20,22,20,18); to(20,6)
-            move(4,12); curve(4,16,20,16,20,12)
-        case .checklist:
-            for y: CGFloat in [6,18] {
-                p.addEllipse(in: CGRect(x:2.5,y:y-3,width:6,height:6))
-                move(13,y); to(21.5,y)
-            }
-        default: break
-        }
-        return p
-    }
-
-    private static let paths = Dictionary(uniqueKeysWithValues: allCases.filter { $0.outline }.map { ($0, $0.draw()) })
     private static let templateCache = NSCache<NSString, UIImage>()
 
     func template(size: CGFloat) -> UIImage {
         let key = "\(rawValue):\(Int((size * 10).rounded()))" as NSString
         if let cached = Self.templateCache.object(forKey: key) { return cached }
-        let rendered: UIImage
-        if let path = Self.paths[self] {
-            let renderer = UIGraphicsImageRenderer(size: CGSize(width: size, height: size))
-            rendered = renderer.image { context in
-                let g = context.cgContext
-                g.scaleBy(x: size / 24, y: size / 24)
-                g.setLineWidth(1.75)
-                g.setLineCap(.round)
-                g.setLineJoin(.round)
-                g.addPath(path)
-                g.strokePath()
-            }.withRenderingMode(.alwaysTemplate)
-        } else {
-            let config = UIImage.SymbolConfiguration(pointSize: size * 0.82, weight: .medium)
-            rendered = UIImage(systemName: rawValue, withConfiguration: config) ?? UIImage()
-        }
+        let config = UIImage.SymbolConfiguration(pointSize: size * 0.82, weight: .medium)
+        let rendered = UIImage(systemName: rawValue, withConfiguration: config) ?? UIImage()
         Self.templateCache.setObject(rendered, forKey: key)
         return rendered
     }
 
     @ViewBuilder func image(size: CGFloat) -> some View {
-        if let path = Self.paths[self] {
-            Path(path).applying(CGAffineTransform(scaleX: size / 24, y: size / 24))
-                .stroke(style: StrokeStyle(lineWidth: size * 1.75 / 24, lineCap: .round, lineJoin: .round))
-        } else {
-            Image(systemName: rawValue).symbolRenderingMode(.monochrome)
-                .font(.system(size: size * 0.82, weight: .regular))
-        }
+        Image(systemName: rawValue).symbolRenderingMode(.monochrome)
+            .font(.system(size: size * 0.82, weight: .regular))
     }
 }
 
@@ -116,7 +58,7 @@ struct RippleLabel: View {
     let title: String
     let icon: RippleGlyph
     init(_ title: String, _ icon: RippleGlyph) { self.title = title; self.icon = icon }
-    var body: some View { Label { Text(title) } icon: { Image(uiImage: icon.template(size: 19)) } }
+    var body: some View { Label(title, systemImage: icon.rawValue) }
 }
 
 struct RipplePress: ButtonStyle {

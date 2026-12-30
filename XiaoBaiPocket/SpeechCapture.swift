@@ -1,17 +1,16 @@
 import AVFoundation
+import Foundation
 import Speech
 import WebKit
 
-/// Industry-benchmark hybrid speech capture:
-/// - `.cloud` (default): dual-track hardware-AGC `.voiceChat` recording to AAC `.m4a`
-///   (fallback PCM `.wav`) uploaded to the user's server `/api/stt` (SenseVoice / Whisper)
-///   for maximum sensitivity and accuracy, while running Apple online `SFSpeechRecognizer`
-///   simultaneously for live preview and zero-friction fallback.
-/// - `.appleCloud`: Apple online server-assisted recognition with automatic punctuation
-///   and silent mid-hold restart on silence (`1110`).
-/// - `.onDevice`: pure Apple on-device offline recognition.
-///
-/// Never pops up nagging re-record modals when no speech was heard — silent taps close cleanly.
+/// Rock-solid dictation built strictly on Apple's highest-level public APIs:
+/// - `AVAudioRecorder` writes 16 kHz mono AAC `.m4a` straight to disk (zero `AVAudioEngine`
+///   tap locks, zero `setVoiceProcessingEnabled` Bluetooth deadlocks, zero 0 Hz format crashes).
+/// - On stop, releases `AVAudioSession` immediately so system audio resumes cleanly.
+/// - Cloud mode uploads `.m4a` to `/api/stt` with a strict 8 s timeout; if unavailable,
+///   falls back seamlessly to iOS 26+ `SpeechAnalyzer`/`SpeechTranscriber` or `SFSpeechURLRecognitionRequest`.
+/// - Apple / offline modes use iOS 26+ `SpeechAnalyzer` (`analyzeSequence(from:)`) directly
+///   on the flushed file, warming assets in the background without blocking the first tap.
 final class SpeechCapture {
     typealias Output = (_ callback: String, _ value: Any, _ captureID: String) -> Void
 
@@ -20,32 +19,12 @@ final class SpeechCapture {
         let locale: String
         let mode: RippleSpeechMode
         let serverOrigin: URL?
-        var engine: AVAudioEngine?
-        var request: SFSpeechAudioBufferRecognitionRequest?
-        var task: SFSpeechRecognitionTask?
+        var recorder: AVAudioRecorder?
+        var meterTimer: DispatchSourceTimer?
+        var audioURL: URL?
         var ownsSession = false
         var ending = false
-        var heardAudio = false
-        var accumulatedPrefix = ""
-        var segmentLatest = ""
-        var lastPartial: TimeInterval = 0
-        var pendingPartial = false
-        var published = ""
-        var appleRestartCount = 0
-        var appleFinished = false
-        var waitingAppleFallback = false
-        var cloudTask: Task<Void, Never>?
-        var audioURL: URL?
-        var audioMimeType: String = "audio/mp4"
-        var sampleRate: Double = 0
-
-        // Core Audio tap runs on a real-time thread. Never race append vs close.
-        private let gate = NSLock()
-        private var input: SFSpeechAudioBufferRecognitionRequest?
-        private var audioFile: AVAudioFile?
-        private var recordedFrames: Int64 = 0
-        private var lastMeter: TimeInterval = 0
-        private var sawAudio = false
+        var transcribeTask: Task<Void, Never>?
 
         init(id: String, locale: String, mode: RippleSpeechMode, serverOrigin: URL?) {
             self.id = id
@@ -54,107 +33,9 @@ final class SpeechCapture {
             self.serverOrigin = serverOrigin
         }
 
-        var fullTranscript: String {
-            let prefix = accumulatedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-            let seg = segmentLatest.trimmingCharacters(in: .whitespacesAndNewlines)
-            if prefix.isEmpty { return seg }
-            if seg.isEmpty { return prefix }
-            return prefix + seg
-        }
-
-        var recordedDuration: Double {
-            gate.lock()
-            let frames = recordedFrames
-            gate.unlock()
-            return sampleRate > 0 ? Double(frames) / sampleRate : 0
-        }
-
-        func accept(_ request: SFSpeechAudioBufferRecognitionRequest?) {
-            gate.lock()
-            input = request
-            gate.unlock()
-        }
-
-        func attachFile(_ file: AVAudioFile, url: URL, mimeType: String, sampleRate: Double) {
-            self.audioURL = url
-            self.audioMimeType = mimeType
-            self.sampleRate = sampleRate
-            gate.lock()
-            audioFile = file
-            recordedFrames = 0
-            gate.unlock()
-        }
-
-        func didHearAudio() -> Bool {
-            gate.lock()
-            let heard = sawAudio
-            gate.unlock()
-            return heard
-        }
-
-        func append(_ buffer: AVAudioPCMBuffer) -> Double? {
-            guard buffer.frameLength > 0 else { return nil }
-            gate.lock()
-            let activeInput = input
-            let activeFile = audioFile
-            if activeInput == nil && activeFile == nil {
-                gate.unlock()
-                return nil
-            }
-            activeInput?.append(buffer)
-            if let activeFile {
-                do {
-                    try activeFile.write(from: buffer)
-                    recordedFrames += Int64(buffer.frameLength)
-                } catch {
-                    // Drop file capture on write failure; Apple live track continues.
-                    audioFile = nil
-                }
-            }
-            sawAudio = true
-            let now = ProcessInfo.processInfo.systemUptime
-            let meter = now - lastMeter >= 0.07
-            if meter { lastMeter = now }
-            gate.unlock()
-
-            guard meter else { return nil }
-            let frames = Int(buffer.frameLength)
-            let step = max(1, frames / 128)
-            var sum: Float = 0
-            var count = 0
-            if let data = buffer.floatChannelData?[0] {
-                for i in stride(from: 0, to: frames, by: step) {
-                    let s = data[i]; sum += s * s; count += 1
-                }
-            } else if let data = buffer.int16ChannelData?[0] {
-                let scale = Float(Int16.max)
-                for i in stride(from: 0, to: frames, by: step) {
-                    let s = Float(data[i]) / scale; sum += s * s; count += 1
-                }
-            } else if let data = buffer.int32ChannelData?[0] {
-                let scale = Float(Int32.max)
-                for i in stride(from: 0, to: frames, by: step) {
-                    let s = Float(data[i]) / scale; sum += s * s; count += 1
-                }
-            } else {
-                return nil
-            }
-            guard count > 0 else { return nil }
-            return min(1.0, max(0.06, Double(sqrt(sum / Float(count))) * 9.5))
-        }
-
-        /// Closes the tap, signals EOF to Apple speech, and deallocates `AVAudioFile`
-        /// so MP4/WAV headers are cleanly flushed to disk before cloud upload.
-        func endInput() {
-            gate.lock()
-            let active = input
-            input = nil
-            audioFile = nil
-            gate.unlock()
-            active?.endAudio()
-            engine?.inputNode.removeTap(onBus: 0)
-            if engine?.isRunning == true { engine?.stop() }
-            engine = nil
+        func stopMeter() {
+            meterTimer?.cancel()
+            meterTimer = nil
         }
 
         func removeTempAudio() {
@@ -167,39 +48,29 @@ final class SpeechCapture {
     private let queue = DispatchQueue(label: "com.xiaobai.pocket.speech", qos: .userInitiated)
     private let serverOrigin: () -> URL?
     private let output: Output
-    private var recognizer: SFSpeechRecognizer?
     private var current: Turn?
-    private static let noSpeechDetectedCode = 1110
-    private static let maxMidHoldRestarts = 3
-    private var configObserver: NSObjectProtocol?
     private var resetObserver: NSObjectProtocol?
+
+    private static let cloudTimeoutSeconds: Double = 8.0
+    private static let localTimeoutSeconds: Double = 6.0
 
     init(serverOrigin: @escaping () -> URL? = { nil }, output: @escaping Output) {
         self.serverOrigin = serverOrigin
         self.output = output
-        // Preload only the recognizer. Do not activate the microphone at launch.
-        queue.async { [weak self] in
-            self?.recognizer = SFSpeechRecognizer(locale: Locale(identifier: "zh-CN"))
-        }
-        let nc = NotificationCenter.default
-        resetObserver = nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: AVAudioSession.sharedInstance(), queue: nil) { [weak self] _ in
+        resetObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: nil
+        ) { [weak self] _ in
             self?.queue.async {
                 guard let self, let turn = self.current else { return }
                 self.fail(turn, "音频服务已重置，请重新按住说话")
             }
         }
-        configObserver = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] note in
-            self?.queue.async {
-                guard let self, let turn = self.current, let eng = turn.engine, note.object as AnyObject? === eng else { return }
-                if !turn.ending { self.fail(turn, "音频设备已切换，请重新按住说话") }
-            }
-        }
     }
 
     deinit {
-        let nc = NotificationCenter.default
-        if let configObserver { nc.removeObserver(configObserver) }
-        if let resetObserver { nc.removeObserver(resetObserver) }
+        if let resetObserver { NotificationCenter.default.removeObserver(resetObserver) }
     }
 
     func start(id: String, locale: String) {
@@ -207,7 +78,7 @@ final class SpeechCapture {
         let origin = serverOrigin()
         queue.async { [weak self] in
             guard let self else { return }
-            if let old = self.current { self.dispose(old, cancel: true) }
+            if let old = self.current { self.dispose(old) }
             let turn = Turn(id: id, locale: locale, mode: mode, serverOrigin: origin)
             self.current = turn
             self.authorize(turn)
@@ -215,29 +86,32 @@ final class SpeechCapture {
     }
 
     private func authorize(_ turn: Turn) {
-        guard current === turn else { return }
+        guard current === turn, !turn.ending else { return }
         let cloudCapable = turn.mode == .cloud && turn.serverOrigin != nil
-        let speechStatus = SFSpeechRecognizer.authorizationStatus()
-        if speechStatus == .notDetermined {
-            SFSpeechRecognizer.requestAuthorization { [weak self] _ in
-                guard let self else { return }
-                self.queue.async { self.authorize(turn) }
+
+        // Request Speech permission only when local Apple recognition is required;
+        // cloud `/api/stt` needs microphone access alone.
+        if !cloudCapable {
+            let speechStatus = SFSpeechRecognizer.authorizationStatus()
+            if speechStatus == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { [weak self] _ in
+                    self?.queue.async { self?.authorize(turn) }
+                }
+                return
             }
-            return
+            if speechStatus != .authorized {
+                fail(turn, "请在系统设置中允许 Ripple 使用语音识别")
+                return
+            }
         }
-        // In cloud mode, microphone alone is sufficient even if Apple Speech permission was denied.
-        if speechStatus != .authorized && !cloudCapable {
-            fail(turn, "请在系统设置中允许 Ripple 使用语音识别")
-            return
-        }
+
         if #available(iOS 17.0, *) {
             switch AVAudioApplication.shared.recordPermission {
             case .granted:
-                begin(turn, retry: false, allowAppleSpeech: speechStatus == .authorized)
+                beginRecording(turn)
             case .undetermined:
                 AVAudioApplication.requestRecordPermission { [weak self] _ in
-                    guard let self else { return }
-                    self.queue.async { self.authorize(turn) }
+                    self?.queue.async { self?.authorize(turn) }
                 }
             default:
                 fail(turn, "请在系统设置中允许 Ripple 使用麦克风")
@@ -246,11 +120,10 @@ final class SpeechCapture {
             let session = AVAudioSession.sharedInstance()
             switch session.recordPermission {
             case .granted:
-                begin(turn, retry: false, allowAppleSpeech: speechStatus == .authorized)
+                beginRecording(turn)
             case .undetermined:
                 session.requestRecordPermission { [weak self] _ in
-                    guard let self else { return }
-                    self.queue.async { self.authorize(turn) }
+                    self?.queue.async { self?.authorize(turn) }
                 }
             default:
                 fail(turn, "请在系统设置中允许 Ripple 使用麦克风")
@@ -258,243 +131,58 @@ final class SpeechCapture {
         }
     }
 
-    private func begin(_ turn: Turn, retry: Bool, allowAppleSpeech: Bool) {
+    private func beginRecording(_ turn: Turn) {
         guard current === turn, !turn.ending else { return }
-        let cloudEnabled = turn.mode == .cloud && turn.serverOrigin != nil
-
-        var activeRecognizer: SFSpeechRecognizer?
-        if allowAppleSpeech {
-            if recognizer?.locale.identifier != Locale(identifier: turn.locale).identifier {
-                recognizer = SFSpeechRecognizer(locale: Locale(identifier: turn.locale))
-            }
-            if let rec = recognizer, rec.isAvailable || rec.supportsOnDeviceRecognition {
-                activeRecognizer = rec
-            }
-        }
-        if !cloudEnabled && activeRecognizer == nil {
-            fail(turn, "语音识别暂不可用，请稍后再试")
-            return
-        }
-
         do {
-            if !turn.ownsSession {
-                let session = AVAudioSession.sharedInstance()
-                #if compiler(>=6.2)
-                let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetoothHFP]
-                #else
-                let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetooth]
-                #endif
-                guard try RippleAudioSessionCoordinator.activate("dictation", configure: {
-                    // `.voiceChat` engages Apple's hardware AGC & noise suppression for much better soft-voice sensitivity.
-                    try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
-                    try session.setActive(true)
-                }) else {
-                    fail(turn, "通话中暂不支持语音输入")
-                    return
-                }
-                turn.ownsSession = true
-            }
-            let engine = AVAudioEngine()
-            let node = engine.inputNode
-            // Enable Voice Processing I/O before reading outputFormat so format reflects the active hardware graph.
-            try? node.setVoiceProcessingEnabled(true)
-            let format = node.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
-                if retry {
-                    fail(turn, "麦克风通道尚未就绪，请检查耳机连接后重试")
-                } else {
-                    queue.asyncAfter(deadline: .now() + 0.14) { [weak self] in
-                        self?.begin(turn, retry: true, allowAppleSpeech: allowAppleSpeech)
-                    }
-                }
+            let session = AVAudioSession.sharedInstance()
+            #if compiler(>=6.2)
+            let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetoothHFP]
+            #else
+            let options: AVAudioSession.CategoryOptions = [.duckOthers, .defaultToSpeaker, .allowBluetooth]
+            #endif
+            guard try RippleAudioSessionCoordinator.activate("dictation", configure: {
+                try session.setCategory(.playAndRecord, mode: .default, options: options)
+                try session.setActive(true)
+            }) else {
+                fail(turn, "通话中暂不支持语音输入")
                 return
             }
+            turn.ownsSession = true
 
-            turn.engine = engine
-
-            // Track 1 (Cloud mode): record compressed AAC `.m4a` (fallback PCM `.wav`) for `/api/stt`.
-            var fileReady = false
-            if cloudEnabled {
-                fileReady = prepareAudioFile(for: turn, format: format)
-            }
-            if !fileReady && activeRecognizer == nil {
-                fail(turn, "录音初始化失败，请重试")
+            let fileURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ripple-stt-\(UUID().uuidString).m4a")
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 16_000,
+                AVNumberOfChannelsKey: 1,
+                AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+                AVEncoderBitRateKey: 32_000
+            ]
+            let recorder = try AVAudioRecorder(url: fileURL, settings: settings)
+            recorder.isMeteringEnabled = true
+            guard recorder.prepareToRecord(), recorder.record() else {
+                try? FileManager.default.removeItem(at: fileURL)
+                fail(turn, "启动录音失败，请检查麦克风权限")
                 return
             }
+            turn.audioURL = fileURL
+            turn.recorder = recorder
 
-            // Track 2: start Apple live recognizer (online for `.cloud`/`.appleCloud`, offline for `.onDevice`).
-            if let rec = activeRecognizer {
-                startAppleTask(for: turn, recognizer: rec)
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 0.07, repeating: 0.07)
+            timer.setEventHandler { [weak self, weak turn] in
+                guard let self, let turn, self.current === turn, !turn.ending,
+                      let rec = turn.recorder, rec.isRecording else { return }
+                rec.updateMeters()
+                let db = max(-60.0, Double(rec.averagePower(forChannel: 0)))
+                let normalized = min(1.0, max(0.06, pow(10.0, db / 36.0)))
+                self.output("__onNativeSpeechLevel", normalized, turn.id)
             }
-
-            node.removeTap(onBus: 0)
-            node.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak turn] buffer, _ in
-                guard let self, let turn, let level = turn.append(buffer) else { return }
-                self.queue.async {
-                    guard self.current === turn, !turn.ending else { return }
-                    turn.heardAudio = true
-                    self.output("__onNativeSpeechLevel", level, turn.id)
-                }
-            }
-            engine.prepare()
-            try engine.start()
+            turn.meterTimer = timer
+            timer.resume()
             output("__onNativeSpeechReady", true, turn.id)
         } catch {
             fail(turn, "启动录音失败，请检查麦克风或音频设备")
-        }
-    }
-
-    private func prepareAudioFile(for turn: Turn, format: AVAudioFormat) -> Bool {
-        let dir = FileManager.default.temporaryDirectory
-        let baseName = "ripple-stt-\(UUID().uuidString)"
-        let m4aURL = dir.appendingPathComponent("\(baseName).m4a")
-        let bitRate = format.sampleRate <= 16_000 ? 24_000 : (format.sampleRate <= 24_000 ? 32_000 : 48_000)
-        let aacSettings: [String: Any] = [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: format.sampleRate,
-            AVNumberOfChannelsKey: Int(format.channelCount),
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-            AVEncoderBitRateKey: bitRate
-        ]
-        if let file = try? AVAudioFile(forWriting: m4aURL, settings: aacSettings,
-                                       commonFormat: format.commonFormat, interleaved: format.isInterleaved) {
-            turn.attachFile(file, url: m4aURL, mimeType: "audio/mp4", sampleRate: format.sampleRate)
-            return true
-        }
-        try? FileManager.default.removeItem(at: m4aURL)
-
-        let wavURL = dir.appendingPathComponent("\(baseName).wav")
-        if let file = try? AVAudioFile(forWriting: wavURL, settings: format.settings,
-                                       commonFormat: format.commonFormat, interleaved: format.isInterleaved) {
-            turn.attachFile(file, url: wavURL, mimeType: "audio/wav", sampleRate: format.sampleRate)
-            return true
-        }
-        try? FileManager.default.removeItem(at: wavURL)
-        return false
-    }
-
-    private func startAppleTask(for turn: Turn, recognizer: SFSpeechRecognizer) {
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        request.addsPunctuation = true
-        let useOnDevice = (turn.mode == .onDevice) && recognizer.supportsOnDeviceRecognition
-        request.requiresOnDeviceRecognition = useOnDevice
-        if turn.locale.lowercased().hasPrefix("zh") {
-            request.contextualStrings = ["小白", "酒馆", "人物卡", "工作区", "DeepSeek", "Ripple", "白璃", "星霜书屋"]
-        }
-        turn.request = request
-        turn.segmentLatest = ""
-        turn.appleFinished = false
-        turn.accept(request)
-
-        turn.task = recognizer.recognitionTask(with: request) { [weak self, weak turn] result, error in
-            guard let self, let turn else { return }
-            self.queue.async {
-                guard self.current === turn, turn.request === request else { return }
-                let segText = result?.bestTranscription.formattedString ?? ""
-                if !segText.isEmpty { turn.segmentLatest = segText }
-                let combined = turn.fullTranscript
-                let changed = !combined.isEmpty && combined != turn.published
-
-                if let error = error as NSError? {
-                    #if DEBUG
-                    print("[SpeechCapture] Apple ASR \(error.domain) \(error.code): \(error.localizedDescription)")
-                    #endif
-                    // While the user is still holding/speaking, never kill the recording on a brief silence (1110)
-                    // or transient Apple hiccup — seamlessly preserve transcript and restart recognition.
-                    if !turn.ending {
-                        if error.code == Self.noSpeechDetectedCode || turn.mode == .cloud {
-                            if !turn.segmentLatest.isEmpty {
-                                turn.accumulatedPrefix = turn.fullTranscript
-                                turn.segmentLatest = ""
-                            }
-                            if turn.appleRestartCount < Self.maxMidHoldRestarts, turn.engine?.isRunning == true {
-                                turn.appleRestartCount += 1
-                                turn.task?.cancel()
-                                turn.task = nil
-                                self.startAppleTask(for: turn, recognizer: recognizer)
-                                return
-                            }
-                            // Cloud recording keeps running even if Apple preview stops.
-                            if turn.mode == .cloud && turn.audioURL != nil {
-                                turn.accept(nil)
-                                turn.request = nil
-                                turn.task = nil
-                                turn.appleFinished = true
-                                return
-                            }
-                        }
-                        if !combined.isEmpty {
-                            self.publishPartial(turn)
-                        }
-                        // Non-recoverable Apple error in non-cloud mode: silently dismiss if empty, else keep partial.
-                        if error.code == Self.noSpeechDetectedCode {
-                            self.finishSilentlyOrWithTranscript(turn)
-                        } else {
-                            let hint = error.domain == NSURLErrorDomain ? "语音服务连接失败，请检查网络" :
-                                useOnDevice ? "离线语音识别中断，可在设置切换云端识别" :
-                                "语音识别中断，请稍后重试"
-                            self.fail(turn, hint)
-                        }
-                        return
-                    }
-
-                    // Ending phase:
-                    turn.appleFinished = true
-                    if turn.mode == .cloud && turn.cloudTask != nil {
-                        // Cloud `/api/stt` upload is in flight; let it decide the final outcome.
-                        return
-                    }
-                    self.finishSilentlyOrWithTranscript(turn)
-                    return
-                }
-
-                if result?.isFinal == true {
-                    turn.appleFinished = true
-                    if turn.mode == .cloud && turn.cloudTask != nil {
-                        // Cloud upload is still running; hold Apple final as backup.
-                        return
-                    }
-                    if turn.ending || turn.waitingAppleFallback {
-                        self.finishSilentlyOrWithTranscript(turn)
-                    } else if !combined.isEmpty {
-                        // Apple finalized early (e.g. 50s limit) while user still holds mic.
-                        if turn.mode == .cloud && turn.audioURL != nil {
-                            turn.accumulatedPrefix = combined
-                            turn.segmentLatest = ""
-                            turn.accept(nil)
-                            turn.request = nil
-                            turn.task = nil
-                            self.publishPartial(turn)
-                        } else {
-                            self.complete(turn, text: combined)
-                        }
-                    }
-                } else if changed && !turn.ending {
-                    self.publishPartial(turn)
-                }
-            }
-        }
-    }
-
-    private func publishPartial(_ turn: Turn) {
-        guard !turn.pendingPartial else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        let remaining = 0.05 - (now - turn.lastPartial)
-        if remaining <= 0 {
-            let text = turn.fullTranscript
-            guard !text.isEmpty else { return }
-            turn.lastPartial = now
-            turn.published = text
-            output("__onNativeSpeechPartial", text, turn.id)
-            return
-        }
-        turn.pendingPartial = true
-        queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
-            guard let self, self.current === turn, !turn.ending else { return }
-            turn.pendingPartial = false
-            self.publishPartial(turn)
         }
     }
 
@@ -502,74 +190,207 @@ final class SpeechCapture {
         queue.async { [weak self] in
             guard let self, let turn = self.current, turn.id == id else { return }
             if cancel {
-                self.dispose(turn, cancel: true)
+                self.dispose(turn)
                 return
             }
             guard !turn.ending else { return }
-            guard turn.request != nil || turn.audioURL != nil else {
-                self.fail(turn, "麦克风尚未就绪，请重新按住说话")
-                return
-            }
-            let liveText = turn.fullTranscript
-            if !liveText.isEmpty && liveText != turn.published {
-                turn.published = liveText
-                self.output("__onNativeSpeechPartial", liveText, turn.id)
-            }
             turn.ending = true
-            let duration = turn.recordedDuration
-            // Closes tap, ends Apple request, and flushes AVAudioFile headers cleanly to disk.
-            turn.endInput()
+            turn.stopMeter()
 
-            // Cloud path: upload recorded audio to `/api/stt` (SenseVoice / Whisper) if audio was captured.
-            if turn.mode == .cloud, let origin = turn.serverOrigin, let fileURL = turn.audioURL, duration >= 0.22 {
-                let mimeType = turn.audioMimeType
-                turn.audioURL = nil // Ownership transferred to cloudTask (guaranteed cleanup in defer).
-                turn.cloudTask = Task.detached(priority: .userInitiated) { [weak self] in
-                    defer { try? FileManager.default.removeItem(at: fileURL) }
-                    let cloudText = await Self.transcribeViaCloudSTT(fileURL: fileURL, mimeType: mimeType, origin: origin)
-                    guard let self else { return }
-                    self.queue.async {
-                        guard self.current === turn else { return }
-                        turn.cloudTask = nil
-                        if let cloudText, !cloudText.isEmpty {
-                            self.complete(turn, text: cloudText)
-                            return
-                        }
-                        // Cloud unavailable / 503 / empty -> seamlessly fall back to Apple online result.
-                        let fallback = turn.fullTranscript
-                        if !fallback.isEmpty {
-                            self.complete(turn, text: fallback)
-                            return
-                        }
-                        if turn.task != nil && !turn.appleFinished {
-                            turn.waitingAppleFallback = true
-                            self.queue.asyncAfter(deadline: .now() + 1.8) { [weak self] in
-                                guard let self, self.current === turn else { return }
-                                self.finishSilentlyOrWithTranscript(turn)
-                            }
-                            return
-                        }
-                        self.finishSilentlyOrWithTranscript(turn)
+            let duration = turn.recorder?.currentTime ?? 0
+            turn.recorder?.stop()
+            turn.recorder = nil
+            self.releaseSession(turn)
+
+            guard let fileURL = turn.audioURL, duration >= 0.22 else {
+                self.output("__onNativeSpeechError", "", turn.id)
+                self.dispose(turn)
+                return
+            }
+            turn.audioURL = nil // Ownership transferred to transcribeTask.
+
+            let mode = turn.mode
+            let origin = turn.serverOrigin
+            let localeID = turn.locale
+            turn.transcribeTask = Task.detached(priority: .userInitiated) { [weak self] in
+                defer { try? FileManager.default.removeItem(at: fileURL) }
+                let text = await Self.transcribe(fileURL: fileURL, localeID: localeID, mode: mode, origin: origin)
+                guard !Task.isCancelled, let self else { return }
+                self.queue.async {
+                    guard self.current === turn else { return }
+                    if let text, !text.isEmpty {
+                        self.output("__onNativeSpeechFinal", text, turn.id)
+                    } else {
+                        self.output("__onNativeSpeechError", "", turn.id)
                     }
+                    self.dispose(turn)
                 }
-                return
-            }
-
-            // Short accidental tap or non-cloud mode: remove any temp audio and finalize via Apple track.
-            turn.removeTempAudio()
-            if turn.task == nil || turn.appleFinished {
-                self.finishSilentlyOrWithTranscript(turn)
-                return
-            }
-            let waitSec: TimeInterval = (turn.mode == .onDevice) ? 2.4 : 4.5
-            self.queue.asyncAfter(deadline: .now() + waitSec) { [weak self] in
-                guard let self, self.current === turn else { return }
-                self.finishSilentlyOrWithTranscript(turn)
             }
         }
     }
 
-    private static func transcribeViaCloudSTT(fileURL: URL, mimeType: String, origin: URL) async -> String? {
+    func interrupt(notify: Bool) {
+        queue.async { [weak self] in
+            guard let self, let turn = self.current else { return }
+            if notify { self.fail(turn, "录音被中断，请重新按住说话") }
+            else { self.dispose(turn) }
+        }
+    }
+
+    private func fail(_ turn: Turn, _ message: String) {
+        output("__onNativeSpeechError", message, turn.id)
+        dispose(turn)
+    }
+
+    private func releaseSession(_ turn: Turn) {
+        guard turn.ownsSession else { return }
+        turn.ownsSession = false
+        RippleAudioSessionCoordinator.release("dictation")
+    }
+
+    private func dispose(_ turn: Turn) {
+        if current === turn { current = nil }
+        turn.transcribeTask?.cancel()
+        turn.transcribeTask = nil
+        turn.stopMeter()
+        turn.recorder?.stop()
+        turn.recorder = nil
+        turn.removeTempAudio()
+        releaseSession(turn)
+    }
+
+    // MARK: - Bounded Transcription Pipeline
+
+    private static func transcribe(fileURL: URL, localeID: String, mode: RippleSpeechMode, origin: URL?) async -> String? {
+        if mode == .cloud, let origin {
+            if let cloud = await withTimeout(seconds: cloudTimeoutSeconds, {
+                await transcribeViaCloudSTT(fileURL: fileURL, origin: origin)
+            }) {
+                return cloud
+            }
+            guard !Task.isCancelled else { return nil }
+            // Seamless local fallback if cloud `/api/stt` times out or is unavailable.
+            guard SFSpeechRecognizer.authorizationStatus() == .authorized else { return nil }
+        }
+        return await withTimeout(seconds: localTimeoutSeconds) {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                if let modern = await transcribeWithSpeechAnalyzer(fileURL: fileURL, localeID: localeID) {
+                    return modern
+                }
+            }
+            #endif
+            return await transcribeWithLegacyURLRequest(fileURL: fileURL, localeID: localeID, onDeviceOnly: mode == .onDevice)
+        }
+    }
+
+    private static func withTimeout(seconds: Double, _ operation: @escaping @Sendable () async -> String?) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await operation() }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private static func transcribeWithSpeechAnalyzer(fileURL: URL, localeID: String) async -> String? {
+        let requested = Locale(identifier: localeID)
+        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: requested) else {
+            return nil
+        }
+        let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
+        let status = await AssetInventory.status(forModules: [transcriber])
+        if status != .installed {
+            if status == .supported {
+                // Warm Apple's on-device model in the background; never stall this turn.
+                Task.detached(priority: .utility) {
+                    let bgTranscriber = SpeechTranscriber(locale: locale, preset: .transcription)
+                    if let req = try? await AssetInventory.assetInstallationRequest(supporting: [bgTranscriber]) {
+                        try? await req.downloadAndInstall()
+                    }
+                }
+            }
+            return nil
+        }
+        guard let audioFile = try? AVAudioFile(forReading: fileURL) else { return nil }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let collector = Task<String, Never> {
+            var finalized: [String] = []
+            var latest = ""
+            do {
+                for try await result in transcriber.results {
+                    let piece = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !piece.isEmpty {
+                        latest = piece
+                        if result.isFinal { finalized.append(piece) }
+                    }
+                }
+            } catch {
+                // Cancellation or EOF returns whatever text was already recognized.
+            }
+            let joined = finalized.joined().trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? latest : joined
+        }
+        do {
+            _ = try await analyzer.analyzeSequence(from: audioFile)
+            try await analyzer.finalizeAndFinishThroughEndOfInput()
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            collector.cancel()
+            return nil
+        }
+        let text = await collector.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+    #endif
+
+    private static func transcribeWithLegacyURLRequest(fileURL: URL, localeID: String, onDeviceOnly: Bool) async -> String? {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)),
+              recognizer.isAvailable || recognizer.supportsOnDeviceRecognition else {
+            return nil
+        }
+        let request = SFSpeechURLRecognitionRequest(url: fileURL)
+        request.shouldReportPartialResults = false
+        request.taskHint = .dictation
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = onDeviceOnly && recognizer.supportsOnDeviceRecognition
+        if localeID.lowercased().hasPrefix("zh") {
+            request.contextualStrings = ["小白", "酒馆", "人物卡", "工作区", "DeepSeek", "Ripple", "白璃", "星霜书屋"]
+        }
+        return await withCheckedContinuation { continuation in
+            var resumed = false
+            let lock = NSLock()
+            let finish: (String?) -> Void = { value in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !resumed else { return }
+                resumed = true
+                continuation.resume(returning: value)
+            }
+            let task = recognizer.recognitionTask(with: request) { result, error in
+                if let result, result.isFinal {
+                    let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    finish(text.isEmpty ? nil : text)
+                } else if error != nil {
+                    let text = result?.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    finish((text?.isEmpty == false) ? text : nil)
+                }
+            }
+            if Task.isCancelled {
+                task.cancel()
+                finish(nil)
+            }
+        }
+    }
+
+    private static func transcribeViaCloudSTT(fileURL: URL, origin: URL) async -> String? {
         guard let scheme = origin.scheme?.lowercased(), ["http", "https"].contains(scheme),
               let host = origin.host, !host.isEmpty,
               origin.user == nil, origin.password == nil else { return nil }
@@ -578,11 +399,10 @@ final class SpeechCapture {
         comps.host = host
         comps.port = origin.port
         comps.path = "/api/stt"
-        guard let endpoint = comps.url else { return nil }
-
-        guard let audioData = try? Data(contentsOf: fileURL),
-              audioData.count >= 300, audioData.count <= 15_000_000 else { return nil }
-        guard !Task.isCancelled else { return nil }
+        guard let endpoint = comps.url,
+              let audioData = try? Data(contentsOf: fileURL),
+              audioData.count >= 300, audioData.count <= 15_000_000,
+              !Task.isCancelled else { return nil }
 
         let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
@@ -598,13 +418,12 @@ final class SpeechCapture {
             $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == host.lowercased() &&
             (!$0.isSecure || scheme == "https")
         }
-        let payload: [String: Any] = [
+        guard let body = try? JSONSerialization.data(withJSONObject: [
             "audioBase64": audioData.base64EncodedString(),
-            "mimeType": mimeType
-        ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+            "mimeType": "audio/mp4"
+        ]) else { return nil }
 
-        var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
+        var req = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: cloudTimeoutSeconds)
         req.httpMethod = "POST"
         for (k, v) in HTTPCookie.requestHeaderFields(with: allowed) {
             req.setValue(v, forHTTPHeaderField: k)
@@ -631,59 +450,7 @@ final class SpeechCapture {
             }
             return text
         } catch {
-            #if DEBUG
-            print("[SpeechCapture] /api/stt fallback triggered: \(error.localizedDescription)")
-            #endif
             return nil
         }
-    }
-
-    func interrupt(notify: Bool) {
-        queue.async { [weak self] in
-            guard let self, let turn = self.current else { return }
-            if notify { self.fail(turn, "录音被中断，请重新按住说话") }
-            else { self.dispose(turn, cancel: true) }
-        }
-    }
-
-    /// Delivers any recognized text; if genuinely silent, closes the recording HUD cleanly
-    /// with an empty error string so no fallback dictation popup or nagging alert appears.
-    private func finishSilentlyOrWithTranscript(_ turn: Turn) {
-        let text = turn.fullTranscript
-        if !text.isEmpty {
-            complete(turn, text: text)
-        } else {
-            output("__onNativeSpeechError", "", turn.id)
-            dispose(turn, cancel: true)
-        }
-    }
-
-    private func fail(_ turn: Turn, _ message: String) {
-        let text = turn.fullTranscript
-        if !text.isEmpty && text != turn.published {
-            output("__onNativeSpeechPartial", text, turn.id)
-        }
-        output("__onNativeSpeechError", message, turn.id)
-        dispose(turn, cancel: true)
-    }
-
-    private func complete(_ turn: Turn, text: String) {
-        // Hand off the transcript before AVAudioSession restores background audio.
-        output("__onNativeSpeechFinal", text, turn.id)
-        dispose(turn, cancel: false)
-    }
-
-    private func dispose(_ turn: Turn, cancel: Bool) {
-        current = nil
-        turn.cloudTask?.cancel()
-        turn.cloudTask = nil
-        turn.endInput()
-        if cancel { turn.task?.cancel() }
-        turn.task = nil
-        turn.request = nil
-        turn.removeTempAudio()
-        guard turn.ownsSession else { return }
-        turn.ownsSession = false
-        RippleAudioSessionCoordinator.release("dictation")
     }
 }

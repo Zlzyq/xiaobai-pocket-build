@@ -88,6 +88,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 workspaceHome
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             RippleInk.canvas.ignoresSafeArea()
         }

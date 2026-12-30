@@ -139,6 +139,7 @@ private struct TavernEditTarget: Identifiable {
                 shelfHomePage
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
                 RippleInk.canvas

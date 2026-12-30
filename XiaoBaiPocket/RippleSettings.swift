@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import ImageIO
 import SwiftUI
 import UserNotifications
+import WebKit
 
 struct RippleSettings: View {
     @ObservedObject var scene: RippleScene
@@ -153,6 +154,7 @@ struct RippleSettings: View {
         case "desktopcomputer", "person.crop.square", "sparkles", "wand.and.stars": return .purple
         case "iphone", "photo", "location", "books.vertical": return .cyan
         case "hand.raised", "rectangle.topthird.inset.filled": return .indigo
+        case "folder.fill": return .blue
         case "chart.line.uptrend.xyaxis", "bell.fill": return .orange
         case "link", "terminal", "phone": return .green
         case "mic.fill": return .blue
@@ -432,6 +434,11 @@ struct RippleSettings: View {
                 }
             }.navigationTitle("数据控制")
         } label: { rowLabel("数据控制", "hand.raised") }
+        NavigationLink {
+            RippleVaultPicker(serverOrigin: meta.serverOrigin ?? "")
+        } label: {
+            rowLabel("聊天记录存放目录", "folder.fill")
+        }
         if meta.mode == "life" {
             NavigationLink { RippleMemory(scene: scene) } label: { rowLabel("记忆与档案", "books.vertical") }
             NavigationLink {
@@ -934,6 +941,276 @@ private struct RippleTopBarSettings: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
         )
+    }
+}
+
+private struct RippleVaultInfo: Decodable {
+    let ok: Bool?
+    let vaultDir: String?
+    let defaultVaultDir: String?
+    let isCustom: Bool?
+    let message: String?
+}
+
+private struct RippleDirEntry: Decodable, Identifiable {
+    let name: String
+    let path: String
+    var id: String { path }
+}
+
+private struct RippleDirListing: Decodable {
+    let path: String?
+    let crumbs: [RippleDirEntry]?
+    let entries: [RippleDirEntry]?
+    let message: String?
+}
+
+/// Lets the user choose which permitted PC workspace directory stores exported
+/// chat Markdown logs and uploaded photos/files (backed by `/api/vault`).
+/// Note: Import WebKit only where cookie access is needed; read cookies via HTTPCookieStorage/WKWebsiteDataStore.
+private struct RippleVaultPicker: View {
+    let serverOrigin: String
+    @State private var info: RippleVaultInfo?
+    @State private var currentPath = ""
+    @State private var crumbs: [RippleDirEntry] = []
+    @State private var entries: [RippleDirEntry] = []
+    @State private var loading = false
+    @State private var saving = false
+    @State private var status = ""
+    @State private var error = ""
+
+    var body: some View {
+        List {
+            Section {
+                if let vaultDir = info?.vaultDir, !vaultDir.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(vaultDir)
+                            .font(.system(.footnote, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                        Text(info?.isCustom == true ? "自定义存放目录（聊天记录与上传附件都会写入这里）" : "默认电脑资料库目录")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(loading ? "正在读取电脑配置…" : "未读取到当前目录")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if info?.isCustom == true {
+                    Button("恢复默认目录") {
+                        Task { await saveVault(path: "") }
+                    }
+                    .disabled(saving)
+                }
+            } header: {
+                Text("当前存放位置")
+            }
+
+            if !status.isEmpty {
+                Section {
+                    Label(status, systemImage: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(RippleInk.done)
+                }
+            }
+            if !error.isEmpty {
+                Section {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundStyle(RippleInk.warning)
+                    Button("重试") {
+                        Task { await loadAll(path: currentPath) }
+                    }
+                }
+            }
+
+            Section {
+                if !currentPath.isEmpty {
+                    Button {
+                        Task { await saveVault(path: currentPath) }
+                    } label: {
+                        HStack {
+                            Label(saving ? "正在保存…" : "存到当前文件夹", systemImage: "folder.badge.plus")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if saving { ProgressView().controlSize(.small) }
+                        }
+                    }
+                    .disabled(saving)
+                }
+                if !crumbs.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Button("根目录") { Task { await loadDirectories(path: "") } }
+                                .font(.caption.weight(.medium))
+                            ForEach(crumbs) { crumb in
+                                Text("/").font(.caption).foregroundStyle(.tertiary)
+                                Button(crumb.name) { Task { await loadDirectories(path: crumb.path) } }
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+                if loading && entries.isEmpty {
+                    ProgressView("正在读取电脑文件夹…")
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 12)
+                } else if entries.isEmpty {
+                    Text(currentPath.isEmpty ? "没有可用工作区目录，请先在电脑 DSH 中打开一个工作区。" : "此文件夹下没有子文件夹。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(entries) { entry in
+                        Button {
+                            Task { await loadDirectories(path: entry.path) }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder.fill")
+                                    .foregroundStyle(.secondary)
+                                Text(entry.name)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("选择电脑工作区文件夹")
+            } footer: {
+                Text("仅允许选择电脑 DSH 已打开的工作区或其子目录。切换后，新产生的聊天记录和上传文件会写入新目录，旧文件不会自动搬移或删除。")
+            }
+        }
+        .navigationTitle("聊天记录存放目录")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await loadAll(path: "") }
+        .refreshable { await loadAll(path: currentPath) }
+    }
+
+    private func endpoint(_ path: String, query: [URLQueryItem] = []) -> URL? {
+        guard let origin = URL(string: serverOrigin),
+              let scheme = origin.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = origin.host, !host.isEmpty else { return nil }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = host
+        comps.port = origin.port
+        comps.path = path
+        if !query.isEmpty { comps.queryItems = query }
+        return comps.url
+    }
+
+    private func makeSessionRequest(url: URL, method: String = "GET", body: [String: Any]? = nil) async -> URLRequest? {
+        guard let host = url.host?.lowercased(), let scheme = url.scheme?.lowercased() else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        req.httpMethod = method
+        let cookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                WKWebsiteDataStore.default().httpCookieStore.getAllCookies { list in
+                    continuation.resume(returning: list)
+                }
+            }
+        }
+        let allowed = cookies.filter {
+            ["pa_session", "pa_device"].contains($0.name) && $0.path == "/" &&
+            $0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == host &&
+            (!$0.isSecure || scheme == "https")
+        }
+        for (k, v) in HTTPCookie.requestHeaderFields(with: allowed) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return req
+    }
+
+    private func performRequest(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        let client = URLSession(configuration: config, delegate: DirectDownload(), delegateQueue: nil)
+        defer { client.invalidateAndCancel() }
+        return try await client.data(for: req)
+    }
+
+    private func loadAll(path: String) async {
+        await loadVault()
+        await loadDirectories(path: path)
+    }
+
+    private func loadVault() async {
+        guard let url = endpoint("/api/vault"),
+              let req = await makeSessionRequest(url: url) else {
+            error = "当前未连接到电脑服务"
+            return
+        }
+        do {
+            let (data, _) = try await performRequest(req)
+            let decoded = try JSONDecoder().decode(RippleVaultInfo.self, from: data)
+            info = decoded
+        } catch {
+            self.error = "未能读取当前存放目录，请确认电脑服务已更新"
+        }
+    }
+
+    private func loadDirectories(path: String) async {
+        loading = true
+        defer { loading = false }
+        let items = path.isEmpty ? [] : [URLQueryItem(name: "path", value: path)]
+        guard let url = endpoint("/api/dsh/directories", query: items),
+              let req = await makeSessionRequest(url: url) else {
+            error = "当前未连接到电脑服务"
+            return
+        }
+        do {
+            let (data, response) = try await performRequest(req)
+            let decoded = try JSONDecoder().decode(RippleDirListing.self, from: data)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                error = decoded.message ?? "无权访问该目录"
+                return
+            }
+            error = ""
+            currentPath = decoded.path ?? path
+            crumbs = decoded.crumbs ?? []
+            entries = decoded.entries ?? []
+        } catch {
+            self.error = "读取电脑文件夹失败，请检查连接后重试"
+        }
+    }
+
+    private func saveVault(path: String) async {
+        saving = true
+        status = ""
+        error = ""
+        defer { saving = false }
+        guard let url = endpoint("/api/vault"),
+              let req = await makeSessionRequest(url: url, method: "PUT", body: ["path": path]) else {
+            error = "当前未连接到电脑服务"
+            return
+        }
+        do {
+            let (data, response) = try await performRequest(req)
+            let decoded = try JSONDecoder().decode(RippleVaultInfo.self, from: data)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                error = decoded.message ?? "保存失败，请确认该目录在工作区范围内"
+                return
+            }
+            info = decoded
+            status = path.isEmpty ? "已恢复为默认资料库目录" : "已更新存放目录"
+            RippleHaptic.success()
+        } catch {
+            self.error = "保存目录失败，请检查连接后重试"
+        }
     }
 }
 

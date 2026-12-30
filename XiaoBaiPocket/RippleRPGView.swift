@@ -50,6 +50,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                 adventureLobby
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             ZStack {
                 RippleInk.canvas

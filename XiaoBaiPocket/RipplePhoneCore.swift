@@ -481,7 +481,8 @@ struct PhoneChatCardFooter: View {
     }
 }
 
-/// Sleek tactile segmented pill matching dsh-Go's `SegmentedPill` & Apple HIG.
+/// Delegates directly to Apple's native segmented Picker (UISegmentedControl)
+/// instead of a custom matched-geometry pill clone.
 struct PhoneSegmentedBar<Selection: Hashable>: View {
     struct Segment: Identifiable {
         let value: Selection
@@ -498,49 +499,16 @@ struct PhoneSegmentedBar<Selection: Hashable>: View {
 
     let segments: [Segment]
     @Binding var selection: Selection
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var pillNS
 
     var body: some View {
-        HStack(spacing: 3) {
+        Picker("", selection: $selection) {
             ForEach(segments) { seg in
-                let active = selection == seg.value
-                Button {
-                    guard selection != seg.value else { return }
-                    RippleHaptic.selection()
-                    withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.86)) {
-                        selection = seg.value
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        if let icon = seg.icon {
-                            Image(systemName: icon)
-                                .font(.system(size: 13, weight: active ? .semibold : .regular))
-                        }
-                        Text(seg.title)
-                            .font(.subheadline.weight(active ? .semibold : .medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(active ? Color.primary : Color.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 34)
-                    .padding(.horizontal, 10)
-                    .background {
-                        if active {
-                            Capsule()
-                                .fill(scheme == .dark ? Color.white.opacity(0.14) : Color.white)
-                                .shadow(color: .black.opacity(scheme == .dark ? 0.25 : 0.08), radius: 3, y: 1)
-                                .matchedGeometryEffect(id: "phone.seg", in: pillNS)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(active ? [.isSelected] : [])
+                Text(seg.title).tag(seg.value)
             }
         }
-        .padding(3)
-        .background(Color.primary.opacity(scheme == .dark ? 0.08 : 0.06), in: Capsule())
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .onValueChange(of: selection) { _ in RippleHaptic.selection() }
     }
 }
 
