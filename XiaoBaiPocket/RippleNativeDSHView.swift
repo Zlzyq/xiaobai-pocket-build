@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 1:1 Native SwiftUI Port of ccch1mneyyy/dsh-Go over Sakura Tunnel
+// MARK: - Native DSH views for Ripple's remote session bridge
 
 private enum DSHSheet: String, Identifiable {
     case workspaces, directory, models, sessionInfo, filePreview
@@ -14,16 +14,15 @@ private struct DSHSlashCommand: Identifiable {
     let command: String
     let hint: String
     let icon: String
-    let insertsOnly: Bool
 }
 
 private let dshSlashCatalog: [DSHSlashCommand] = [
-    .init(id: "compact", name: "压缩", command: "/compact", hint: "压缩以上对话内容，腾出上下文空间", icon: "arrow.down.right.and.arrow.up.left", insertsOnly: false),
-    .init(id: "status", name: "状态", command: "/status", hint: "查看当前会话、模型与上下文用量", icon: "gauge.medium", insertsOnly: false),
-    .init(id: "diff", name: "改动", command: "/diff", hint: "列出当前工作区的未提交代码改动", icon: "doc.text.magnifyingglass", insertsOnly: false),
-    .init(id: "model", name: "模型", command: "/model", hint: "打开模型与思考深度选择器", icon: "sparkles", insertsOnly: false),
-    .init(id: "clear", name: "清屏", command: "/clear", hint: "清理当前对话上下文重新开始", icon: "eraser", insertsOnly: false),
-    .init(id: "help", name: "帮助", command: "/help", hint: "查看电脑 DSH 可用的内置指令", icon: "questionmark.circle", insertsOnly: false)
+    .init(id: "compact", name: "压缩", command: "/compact", hint: "确认后由电脑压缩本对话的上下文", icon: "arrow.down.right.and.arrow.up.left"),
+    .init(id: "status", name: "状态", command: "/status", hint: "查看当前对话、工作区和模型", icon: "gauge.medium"),
+    .init(id: "diff", name: "改动", command: "/diff", hint: "把检查 Git 改动的请求填入草稿", icon: "doc.text.magnifyingglass"),
+    .init(id: "model", name: "模型", command: "/model", hint: "打开模型与思考深度选择器", icon: "sparkles"),
+    .init(id: "new", name: "新对话", command: "/new", hint: "选择工作区，保留原对话", icon: "square.and.pencil"),
+    .init(id: "help", name: "帮助", command: "/help", hint: "查看当前入口支持的操作", icon: "questionmark.circle")
 ]
 
 @MainActor struct RippleNativeDSHView: View {
@@ -41,6 +40,8 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
     @State private var showArchiveConfirm = false
     @State private var pendingArchiveId: String?
     @State private var previewPayload: PhoneItem?
+    @State private var commandsVisible = false
+    @State private var showHelp = false
     @FocusState private var composing: Bool
 
     private var d: PhonePage { model.data }
@@ -67,6 +68,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
     }
 
     private var matchingSlashCommands: [DSHSlashCommand] {
+        if commandsVisible { return dshSlashCatalog }
         let raw = model.draft.trimmingCharacters(in: .whitespaces)
         guard raw.hasPrefix("/"), !raw.contains("\n"), !raw.contains(" ") else { return [] }
         let query = String(raw.dropFirst()).lowercased()
@@ -77,22 +79,27 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
     }
 
     var body: some View {
-        ZStack {
-            RippleInk.canvas.ignoresSafeArea()
-            Group {
-                if d.page == nil && model.failure.isEmpty {
-                    connectingView
-                } else if isChat {
-                    chatTranscript
-                } else {
-                    workspaceHome
-                }
+        Group {
+            if d.page == nil && model.failure.isEmpty {
+                connectingView
+            } else if isChat {
+                chatTranscript
+            } else {
+                workspaceHome
             }
         }
+        .background {
+            RippleInk.canvas.ignoresSafeArea()
+        }
         .rippleSafeAreaBar(edge: .top) { floatingHeader }
-        .rippleSafeAreaBar(edge: .bottom) { bottomDock }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
         .sheet(item: $sheet) { activeSheet in
             sheetContent(activeSheet)
+        }
+        .alert("可用操作", isPresented: $showHelp) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(dshSlashCatalog.map { $0.command + "  " + $0.hint }.joined(separator: "\n"))
         }
         .alert("重命名对话", isPresented: $showRenameAlert) {
             TextField("输入新标题", text: $renameDraft)
@@ -110,9 +117,10 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             }
             Button("取消", role: .cancel) { pendingArchiveId = nil }
         } message: {
-            Text("归档后工作区文件会保留在电脑上，不会删除任何代码或文档。")
+            Text("归档后这条对话会从列表隐藏，当前入口暂时不能恢复。电脑上的工作区文件会保留。")
         }
         .onValueChange(of: d.scope) { _ in
+            commandsVisible = false
             composing = false
             followsEnd = true
             searchText = ""
@@ -131,7 +139,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         VStack(spacing: 14) {
             ProgressView()
                 .controlSize(.regular)
-            Text("正在通过樱花隧道连接电脑 DSH")
+            Text("正在连接电脑 DSH")
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
         }
@@ -150,20 +158,28 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
     private var headerStatusText: String {
         if let first = d.approvals?.first { return "待审批 · \(first.name)" }
         if isChat {
-            if d.ready == false { return "正在重连樱花隧道" }
+            if d.ready == false { return d.notice?.isEmpty == false ? (d.notice ?? "") : "正在连接电脑" }
             if d.running { return d.messages.last?.detail ?? "生成中" }
-            return [d.subtitle, "樱花隧道"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+            return [d.subtitle, "已连接"].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         }
-        let host = d.subtitle?.isEmpty == false ? (d.subtitle ?? "") : "樱花 HTTPS"
-        return "樱花隧道 · \(host)"
+        return d.subtitle?.isEmpty == false ? (d.subtitle ?? "") : "电脑连接"
+    }
+
+    private func dismissKeyboard() {
+        composing = false
+        PhoneKeyboard.dismiss()
     }
 
     private var floatingHeader: some View {
-        PhoneFloatingHeader {
-            PhoneGlassIconButton(
+        PhoneFloatingHeader(onTapBackground: dismissKeyboard) {
+            RippleBackGuardButton(
                 systemImage: isHome || d.page == nil ? "xmark" : "chevron.backward",
-                label: isHome || d.page == nil ? "关闭" : "返回工作区列表"
+                label: isHome || d.page == nil ? "关闭" : "返回工作区列表",
+                confirmTitle: isHome || d.page == nil ? "关闭原生 DSH？" : "返回工作区列表？",
+                confirmActionTitle: isHome || d.page == nil ? "关闭" : "返回",
+                armedHint: isHome || d.page == nil ? "再点关闭" : "再点返回"
             ) {
+                dismissKeyboard()
                 if isHome || d.page == nil { scene.phone = nil }
                 else { model.action("home") }
             }
@@ -197,7 +213,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 }
                 .padding(.horizontal, 13)
                 .frame(minHeight: 44)
-                .rippleGlassCapsule(interactive: true)
+                .rippleHeaderGlassCapsule(interactive: true, titleContainer: true)
             }
             .buttonStyle(RipplePress())
         } trailing: {
@@ -219,7 +235,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                         }
                         .padding(.horizontal, 11)
                         .frame(height: 44)
-                        .rippleGlassCapsule(interactive: true)
+                        .rippleHeaderGlassCapsule(interactive: true)
                     }
                     .buttonStyle(RipplePress())
                     .accessibilityLabel("切换模型与思考深度")
@@ -266,7 +282,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                         .font(.system(size: 17, weight: .medium))
                         .foregroundStyle(.primary)
                         .frame(width: 44, height: 44)
-                        .rippleGlassCircle(interactive: true)
+                        .rippleHeaderGlassCircle(interactive: true)
                 }
                 .accessibilityLabel(isHome ? "切换模式" : "更多操作")
             }
@@ -317,7 +333,9 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
 
                     Button {
                         RippleHaptic.light()
-                        if let wid = selectedWorkspaceId ?? workspaces.first?.id {
+                        // Never guess the target directory when multiple roots are available.
+                        if let wid = selectedWorkspaceId ?? (workspaces.count == 1 ? workspaces.first?.id : nil),
+                           workspaces.contains(where: { $0.id == wid }) {
                             model.action("create", key: wid)
                         } else {
                             sheet = .workspaces
@@ -366,6 +384,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         }
         .rippleScrollEdge()
         .scrollDismissesKeyboard(.interactively)
+        .onTapGesture(perform: dismissKeyboard)
         .refreshable { model.action("home") }
     }
 
@@ -385,7 +404,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                     Text("电脑原生 DSH")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("樱花隧道")
+                    Text("HTTPS")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(RippleInk.done)
                         .padding(.horizontal, 7)
@@ -564,7 +583,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 .foregroundStyle(.secondary)
             Text(searchText.isEmpty ? "还没有原生 DSH 对话" : "没有找到匹配的对话")
                 .font(.headline)
-            Text(searchText.isEmpty ? "选择一个电脑工作区发起新对话，通过樱花隧道直接控制本机 DSH。" : "换个关键词试试，或切换到「全部工作区」。")
+            Text(searchText.isEmpty ? "选择电脑上的工作区，开始一段独立对话。" : "换个关键词试试，或切换到「全部工作区」。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -632,8 +651,11 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             }
             .rippleScrollEdge()
             .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { val in
-                if abs(val.translation.height) > abs(val.translation.width) { followsEnd = false }
+            .onTapGesture(perform: dismissKeyboard)
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onChanged { val in
+                if val.translation.height > 18 && abs(val.translation.height) > abs(val.translation.width) {
+                    followsEnd = false
+                }
             })
             .overlay(alignment: .bottomTrailing) {
                 if !followsEnd {
@@ -689,7 +711,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                         .foregroundStyle(.tertiary)
                         .lineLimit(2)
                 }
-                Text("通过樱花隧道直连电脑上的 DeepSeek Harness，命令执行前均由你逐条审批。")
+                Text("电脑按当前权限执行任务。需要你确认时，审批请求会显示在对话里。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -699,7 +721,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 ForEach(["帮我梳理这个工作区的目录结构与最近改动", "检查当前 Git 状态和未提交的修改", "帮我运行测试并分析可能的报错"], id: \.self) { prompt in
                     Button {
                         RippleHaptic.selection()
-                        model.draft = prompt
+                        model.appendSuggestion(prompt)
                         composing = true
                     } label: {
                         HStack(spacing: 10) {
@@ -765,7 +787,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                         ForEach(tools, id: \.stableId) { t in
                             DSHToolRow(tool: t)
                         }
-                    } else if tools.count >= 2 || (!reasoning.isEmpty && !tools.isEmpty) {
+                    } else if !notes.isEmpty || tools.count >= 2 || (!reasoning.isEmpty && !tools.isEmpty) {
                         // dsh-Go TurnProcess whole-turn fold for settled multi-step turns
                         DSHTurnProcessFold(reasoning: reasoning, notes: notes, tools: tools)
                     } else {
@@ -849,6 +871,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        .phoneComposerDragDismiss(active: composing, onDismiss: dismissKeyboard)
         .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88), value: matchingSlashCommands.count)
     }
 
@@ -865,12 +888,12 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 .padding(.horizontal, 11)
                 .frame(height: 30)
                 .rippleGlassCapsule()
-            } else {
+            } else if !composing {
                 HStack(spacing: 5) {
                     Image(systemName: "checkmark.shield")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(RippleInk.done)
-                    Text("审批保护 · 工作区内修改")
+                    Text("权限由电脑端控制")
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
@@ -891,6 +914,9 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                 .frame(height: 28)
                 .background(RippleInk.warning.opacity(0.14), in: Capsule())
             }
+            if composing {
+                PhoneDismissKeyboardPill(action: dismissKeyboard)
+            }
         }
         .padding(.horizontal, 4)
     }
@@ -900,17 +926,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             ForEach(Array(commands.enumerated()), id: \.element.id) { idx, cmd in
                 Button {
                     RippleHaptic.selection()
-                    if cmd.id == "model" {
-                        model.draft = ""
-                        if d.models == nil { model.performImmediate("models") }
-                        sheet = .models
-                    } else if cmd.insertsOnly {
-                        model.draft = cmd.command + " "
-                        composing = true
-                    } else {
-                        model.draft = cmd.command
-                        sendPrompt(mode: d.running ? "steer" : "queue")
-                    }
+                    chooseCommand(cmd, replacingToken: !commandsVisible)
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: cmd.icon)
@@ -954,12 +970,12 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         return HStack(alignment: .bottom, spacing: 6) {
             Button {
                 RippleHaptic.selection()
-                if model.draft.hasPrefix("/") { model.draft = "" }
-                else { model.draft = "/"; composing = true }
+                if model.draft == "/" { model.draft = ""; commandsVisible = false }
+                else { commandsVisible.toggle() }
             } label: {
                 Image(systemName: "command")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(model.draft.hasPrefix("/") ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(commandsVisible || model.draft.hasPrefix("/") ? Color.accentColor : Color.secondary)
                     .frame(width: 40, height: 42)
                     .contentShape(Rectangle())
             }
@@ -1026,9 +1042,34 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         .rippleSurface(27)
     }
 
+    private func chooseCommand(_ cmd: DSHSlashCommand, replacingToken: Bool) {
+        guard !model.waiting else { return }
+        commandsVisible = false
+        // Opening the palette with a draft must not replace it or submit it.
+        if replacingToken { model.draft = "" }
+        switch cmd.id {
+        case "model":
+            if d.models == nil { model.action("models") }
+            sheet = .models
+        case "status": sheet = .sessionInfo
+        case "new": sheet = .workspaces
+        case "diff":
+            model.appendSuggestion("请只查看当前工作区的 Git 改动并列出差异，不要修改文件。")
+            composing = true
+        case "compact": model.action("compact")
+        default: showHelp = true
+        }
+    }
+
     private func sendPrompt(mode: String) {
         let trimmed = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let command = dshSlashCatalog.first(where: { $0.command == trimmed }) {
+            chooseCommand(command, replacingToken: true)
+            return
+        }
+        commandsVisible = false
+        dismissKeyboard()
         RippleHaptic.light()
         model.action("send", option: mode, text: model.draft)
     }
@@ -1064,34 +1105,38 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                                 .foregroundStyle(.secondary)
                         }
                         ForEach(workspaces, id: \.stableId) { ws in
-                            Button {
-                                sheet = nil
-                                model.action("create", key: ws.id ?? "")
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "folder.fill")
-                                        .foregroundStyle(.secondary)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(ws.name)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(.primary)
-                                        if let path = ws.detail, !path.isEmpty {
-                                            Text(path)
-                                                .font(.system(size: 11.5, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
+                            HStack(spacing: 12) {
+                                Button {
+                                    sheet = nil
+                                    model.action("create", key: ws.id ?? "")
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "folder.fill")
+                                            .foregroundStyle(.secondary)
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(ws.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if let path = ws.detail, !path.isEmpty {
+                                                Text(path)
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
                                         }
+                                        Spacer()
                                     }
-                                    Spacer()
-                                    if isHome {
-                                        Button("筛选") {
-                                            selectedWorkspaceId = ws.id
-                                            sheet = nil
-                                        }
-                                        .font(.caption.weight(.semibold))
-                                        .buttonStyle(.bordered)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                if isHome {
+                                    Button("筛选") {
+                                        selectedWorkspaceId = ws.id
+                                        sheet = nil
                                     }
+                                    .font(.caption.weight(.semibold))
+                                    .buttonStyle(.bordered)
                                 }
                             }
                         }
@@ -1175,10 +1220,14 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             case .models:
                 List {
                     let catalog = d.models ?? []
-                    if catalog.isEmpty {
+                    if catalog.isEmpty && model.waiting {
                         ProgressView("正在读取电脑模型目录…")
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 24)
+                    } else if catalog.isEmpty {
+                        Text(model.failure.isEmpty ? "电脑没有返回可用模型，请检查模型配置。" : model.failure)
+                            .foregroundStyle(.secondary)
+                        Button("重新读取") { model.action("models") }
                     } else {
                         let groups = Dictionary(grouping: catalog, by: { $0.group ?? "可用模型" })
                         ForEach(groups.keys.sorted(), id: \.self) { groupName in
@@ -1195,7 +1244,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                                                     .font(.subheadline.weight(.semibold))
                                                     .foregroundStyle(.primary)
                                                 Spacer()
-                                                if (d.detail ?? "").localizedCaseInsensitiveContains(m.name) {
+                                            if let id = m.id, id == d.selectedModelID {
                                                     Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
                                                 }
                                             }
@@ -1215,6 +1264,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                                             }
                                         }
                                     }
+                                    .buttonStyle(.borderless)
                                     .padding(.vertical, 2)
                                 }
                             }
@@ -1230,7 +1280,7 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             case .sessionInfo:
                 List {
                     Section("连接与工作区") {
-                        LabeledContent("隧道通道", value: d.host ?? "樱花 HTTPS")
+                        LabeledContent("连接地址", value: d.host ?? "HTTPS")
                         LabeledContent("工作区", value: d.subtitle ?? "默认工作区")
                         if let cwd = d.cwd, !cwd.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
@@ -1705,7 +1755,7 @@ private struct DSHDeliverablesCard: View {
     var body: some View {
         PhoneChatCard(icon: "doc.on.doc", title: "关联文件（\(files.count)）", tone: .neutral) {
             VStack(spacing: 0) {
-                ForEach(files.prefix(4), id: \.stableId) { file in
+                ForEach(files, id: \.stableId) { file in
                     Button {
                         RippleHaptic.light()
                         onTap(file)

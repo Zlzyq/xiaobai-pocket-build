@@ -414,6 +414,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         collectionView.keyboardDismissMode = .interactive
         collectionView.contentInsetAdjustmentBehavior = .always
         collectionView.automaticallyAdjustsScrollIndicatorInsets = true
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            // Soft variable blur behind the floating top header and status bar.
+            collectionView.topEdgeEffect.style = .soft
+        }
+        #endif
         collectionView.isPrefetchingEnabled = false
         if #available(iOS 16.0, *) {
             // Reconfigurations are explicitly routed through ChatLayoutDiffableDataSource

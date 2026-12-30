@@ -128,10 +128,21 @@ private struct TavernEditTarget: Identifiable {
     }
 
     var body: some View {
-        ZStack {
-            RippleInk.canvas.ignoresSafeArea()
-            if isChat && showBackdrop && !reduceTransparency, let art = d.art, !art.isEmpty {
-                ZStack {
+        Group {
+            if d.page == nil && model.failure.isEmpty {
+                ProgressView("正在打开角色酒馆")
+            } else if isChat {
+                chatCanvas
+            } else if isCard {
+                characterDetailPage
+            } else {
+                shelfHomePage
+            }
+        }
+        .background {
+            ZStack {
+                RippleInk.canvas
+                if isChat && showBackdrop && !reduceTransparency, let art = d.art, !art.isEmpty {
                     RipplePhoneArtwork(path: art, origin: origin, name: d.title ?? "", maxPixel: 520)
                         .blur(radius: 34)
                         .opacity(scheme == .dark ? 0.20 : 0.10)
@@ -145,24 +156,12 @@ private struct TavernEditTarget: Identifiable {
                         endPoint: .bottom
                     )
                 }
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
             }
-
-            Group {
-                if d.page == nil && model.failure.isEmpty {
-                    ProgressView("正在打开角色酒馆")
-                } else if isChat {
-                    chatCanvas
-                } else if isCard {
-                    characterDetailPage
-                } else {
-                    shelfHomePage
-                }
-            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
         }
         .rippleSafeAreaBar(edge: .top) { headerBar }
-        .rippleSafeAreaBar(edge: .bottom) { bottomDock }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
         .sheet(isPresented: $stageOpen) { stageSheet }
         .sheet(item: $editTarget) { target in
             editMessageSheet(target)
@@ -206,12 +205,21 @@ private struct TavernEditTarget: Identifiable {
 
     // MARK: - Floating Chrome Header
 
+    private func dismissKeyboard() {
+        composing = false
+        PhoneKeyboard.dismiss()
+    }
+
     private var headerBar: some View {
-        PhoneFloatingHeader {
-            PhoneGlassIconButton(
+        PhoneFloatingHeader(onTapBackground: dismissKeyboard) {
+            RippleBackGuardButton(
                 systemImage: isHome || d.page == nil ? "xmark" : "chevron.backward",
-                label: isHome || d.page == nil ? "关闭" : (isChat ? "返回人物卡" : "返回酒馆书架")
+                label: isHome || d.page == nil ? "关闭" : (isChat ? "返回人物卡" : "返回酒馆书架"),
+                confirmTitle: isHome || d.page == nil ? "关闭角色酒馆？" : (isChat ? "返回人物卡？" : "返回酒馆书架？"),
+                confirmActionTitle: isHome || d.page == nil ? "关闭" : "返回",
+                armedHint: isHome || d.page == nil ? "再点关闭" : "再点返回"
             ) {
+                dismissKeyboard()
                 if isHome || d.page == nil { scene.phone = nil }
                 else if isChat { model.action("card") }
                 else { model.action("home") }
@@ -245,7 +253,7 @@ private struct TavernEditTarget: Identifiable {
                     .padding(.leading, 7)
                     .padding(.trailing, 13)
                     .frame(minHeight: 44)
-                    .rippleGlassCapsule(interactive: true)
+                    .rippleHeaderGlassCapsule(interactive: true, titleContainer: true)
                 }
                 .buttonStyle(RipplePress())
             } else {
@@ -259,7 +267,7 @@ private struct TavernEditTarget: Identifiable {
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 44)
-                .rippleGlassCapsule()
+                .rippleHeaderGlassCapsule(titleContainer: true)
             }
         } trailing: {
             if isHome {
@@ -465,6 +473,7 @@ private struct TavernEditTarget: Identifiable {
         }
         .rippleScrollEdge()
         .scrollDismissesKeyboard(.interactively)
+        .onTapGesture(perform: dismissKeyboard)
         .refreshable { model.action("home") }
     }
 
@@ -532,7 +541,7 @@ private struct TavernEditTarget: Identifiable {
             if card.id != "demo-baili" {
                 Button(role: .destructive) {
                     model.action("deleteCard", key: card.id ?? "")
-                } label: { Label("删除人物卡", systemImage: "trash") }
+                } label: { Label("删除人物卡及全部故事", systemImage: "trash") }
             }
         }
     }
@@ -764,6 +773,8 @@ private struct TavernEditTarget: Identifiable {
             .padding(.bottom, 26)
         }
         .rippleScrollEdge()
+        .scrollDismissesKeyboard(.interactively)
+        .onTapGesture(perform: dismissKeyboard)
     }
 
     private func infoBlock(_ title: String, _ text: String) -> some View {
@@ -810,8 +821,11 @@ private struct TavernEditTarget: Identifiable {
             }
             .rippleScrollEdge()
             .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { val in
-                if abs(val.translation.height) > abs(val.translation.width) { followsEnd = false }
+            .onTapGesture(perform: dismissKeyboard)
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onChanged { val in
+                if val.translation.height > 18 && abs(val.translation.height) > abs(val.translation.width) {
+                    followsEnd = false
+                }
             })
             .overlay(alignment: .bottomTrailing) {
                 if !followsEnd {
@@ -859,7 +873,7 @@ private struct TavernEditTarget: Identifiable {
                                 Label("编辑这条消息", systemImage: "pencil")
                             }
                             Button(role: .destructive) { model.action("deleteMsg", key: line.id) } label: {
-                                Label("删除至此消息", systemImage: "trash")
+                                Label("删除此条及之后的消息", systemImage: "trash")
                             }
                         }
                     }
@@ -954,7 +968,7 @@ private struct TavernEditTarget: Identifiable {
                     }
                     if line.id != "0" {
                         Button(role: .destructive) { model.action("deleteMsg", key: line.id) } label: {
-                            Label("删除至此消息", systemImage: "trash")
+                            Label("删除此条及之后的消息", systemImage: "trash")
                         }
                     }
                 }
@@ -1061,11 +1075,20 @@ private struct TavernEditTarget: Identifiable {
                 .buttonStyle(RipplePress())
                 .disabled(model.waiting)
             } else if isChat {
+                if composing {
+                    HStack {
+                        Spacer()
+                        PhoneDismissKeyboardPill(action: dismissKeyboard)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
                 tavernComposer
             }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        .phoneComposerDragDismiss(active: composing, onDismiss: dismissKeyboard)
     }
 
     private var tavernComposer: some View {
@@ -1111,6 +1134,7 @@ private struct TavernEditTarget: Identifiable {
                 Button {
                     let trimmed = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
+                    dismissKeyboard()
                     RippleHaptic.light()
                     model.action("send", text: model.draft)
                 } label: {
@@ -1216,6 +1240,7 @@ private struct TavernEditTarget: Identifiable {
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity, alignment: .center)
                             }
+                            .disabled(d.running || model.waiting)
                         }
                     }
                 }

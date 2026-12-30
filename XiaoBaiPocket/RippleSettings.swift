@@ -20,6 +20,8 @@ struct RippleSettings: View {
     @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
     @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
     @AppStorage("ripple.progress.expand") private var expandProgress = true
+    @AppStorage(RippleTopBarStyle.storageKey) private var topBarStyleRaw = RippleTopBarStyle.immersive.rawValue
+    @AppStorage(RippleBackGuardMode.storageKey) private var backGuardRaw = RippleBackGuardMode.confirm.rawValue
     @Environment(\.colorScheme) private var scheme
     @ScaledMetric(relativeTo: .body) private var badgeSize: CGFloat = 30
     @ScaledMetric(relativeTo: .body) private var badgeGlyph: CGFloat = 16
@@ -150,7 +152,7 @@ struct RippleSettings: View {
         case "circle.lefthalf.filled", "info.circle.fill", "speedometer": return .gray
         case "desktopcomputer", "person.crop.square", "sparkles", "wand.and.stars": return .purple
         case "iphone", "photo", "location", "books.vertical": return .cyan
-        case "hand.raised": return .indigo
+        case "hand.raised", "rectangle.topthird.inset.filled": return .indigo
         case "chart.line.uptrend.xyaxis", "bell.fill": return .orange
         case "link", "terminal", "phone": return .green
         case "mic.fill": return .blue
@@ -267,6 +269,17 @@ struct RippleSettings: View {
         } label: {
             rowLabel("开屏动画", "wand.and.stars", launchStyleName)
         }
+        NavigationLink {
+            RippleTopBarSettings()
+        } label: {
+            rowLabel("顶栏与返回", "rectangle.topthird.inset.filled", topBarSummary)
+        }
+    }
+
+    private var topBarSummary: String {
+        let style = RippleTopBarStyle(rawValue: topBarStyleRaw) ?? .immersive
+        let guardMode = RippleBackGuardMode(rawValue: backGuardRaw) ?? .confirm
+        return "\(style.shortTitle) · \(guardMode.shortTitle)"
     }
 
     private var launchStyleName: String {
@@ -774,6 +787,153 @@ private struct RippleMemory: View {
                     }
             }
         }
+    }
+}
+
+private struct RippleTopBarSettings: View {
+    @AppStorage(RippleTopBarStyle.storageKey) private var styleRaw = RippleTopBarStyle.immersive.rawValue
+    @AppStorage(RippleBackGuardMode.storageKey) private var guardRaw = RippleBackGuardMode.confirm.rawValue
+    @Environment(\.colorScheme) private var scheme
+
+    private var selectedStyle: RippleTopBarStyle { RippleTopBarStyle(rawValue: styleRaw) ?? .immersive }
+    private var selectedGuard: RippleBackGuardMode { RippleBackGuardMode(rawValue: guardRaw) ?? .confirm }
+
+    var body: some View {
+        Form {
+            Section("预览") {
+                topBarPreview
+                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+            }
+
+            Section {
+                ForEach(RippleTopBarStyle.allCases) { option in
+                    Button {
+                        RippleHaptic.selection()
+                        styleRaw = option.rawValue
+                    } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(option.title)
+                                    .font(.body)
+                                    .foregroundStyle(Color(uiColor: .label))
+                                Text(option.summary)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
+                            }
+                            Spacer(minLength: 8)
+                            if selectedStyle == option {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedStyle == option ? [.isSelected] : [])
+                }
+            } header: {
+                Text("顶栏外观")
+            }
+
+            Section {
+                ForEach(RippleBackGuardMode.allCases) { option in
+                    Button {
+                        RippleHaptic.selection()
+                        guardRaw = option.rawValue
+                    } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(option.title)
+                                    .font(.body)
+                                    .foregroundStyle(Color(uiColor: .label))
+                                Text(option.summary)
+                                    .font(.footnote)
+                                    .foregroundStyle(Color(uiColor: .secondaryLabel))
+                            }
+                            Spacer(minLength: 8)
+                            if selectedGuard == option {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedGuard == option ? [.isSelected] : [])
+                }
+            } header: {
+                Text("左上角返回防误触")
+            } footer: {
+                Text("主聊天页左上角「≡」菜单按钮保持单击直接展开。开启系统「减弱透明度」时，顶栏会自动切换为高对比底色。")
+            }
+        }
+        .navigationTitle("顶栏与返回")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var topBarPreview: some View {
+        ZStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("这是一段向上滚动到顶栏后面的正文示例，用来直观对比透明和虚化效果。")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary.opacity(0.88))
+                    .lineLimit(2)
+                Text("继续往下看，正文会自然铺满整个阅读区，不再被生硬色块截断。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                HStack(spacing: 8) {
+                    Spacer()
+                    Text("我的消息气泡")
+                        .font(.caption)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(RippleInk.summaryFill, in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 14)
+
+            HStack(spacing: 8) {
+                Image(systemName: "chevron.backward")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .rippleHeaderGlassCircle()
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("示例对话")
+                        .font(.caption.weight(.semibold))
+                    Text(selectedGuard.title)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .rippleHeaderGlassCapsule(titleContainer: true)
+                Spacer()
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .rippleHeaderGlassCircle()
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 10)
+            .background {
+                RippleTopFadeBackdrop()
+                    .allowsHitTesting(false)
+            }
+        }
+        .background(scheme == .dark ? Color(white: 0.08) : Color(white: 0.96))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
+        )
     }
 }
 

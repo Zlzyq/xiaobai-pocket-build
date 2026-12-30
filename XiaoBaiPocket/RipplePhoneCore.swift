@@ -80,7 +80,7 @@ struct PhoneLine: Decodable, Identifiable, Equatable {
 
 struct PhonePage: Decodable {
     var page, title, id, subtitle, detail, notice, draft, memory, art, error: String?
-    var host, cwd: String?
+    var host, cwd, selectedModelID: String?
     var ready, busy, canStop, hasMore: Bool?
     var die: Int?
     var stats, choices: [String]?
@@ -120,6 +120,11 @@ struct PhonePage: Decodable {
     init(_ scene: RippleScene, _ route: RipplePhoneRoute) {
         self.scene = scene
         self.route = route
+    }
+
+    func appendSuggestion(_ text: String) {
+        if !draft.isEmpty, draft.last?.isWhitespace != true { draft.append("\n") }
+        draft.append(contentsOf: text)
     }
 
     func action(_ op: String, key: String = "", option: String = "", text: String = "") {
@@ -265,30 +270,35 @@ struct RipplePhoneArtwork: View {
     }
 
     var body: some View {
-        ZStack {
-            LinearGradient(colors: seedPalette, startPoint: .topLeading, endPoint: .bottomTrailing)
-            Text(String(name.prefix(1)).uppercased())
-                .font(.system(size: 28, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.82))
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .transition(.opacity.animation(.easeOut(duration: 0.2)))
-            } else if let path,
-                      (path.hasPrefix("/materials/") || path.hasPrefix("/tavern/")),
-                      let origin,
-                      let url = URL(string: origin + path),
-                      url.scheme == "https" {
-                AsyncImage(url: url) { phase in
-                    if let loaded = phase.image {
-                        loaded.resizable().scaledToFill()
+        // Anchor to Color.clear inside .overlay so scaledToFill artwork can never
+        // propose an oversized width/height and stretch parent ZStacks or cards.
+        Color.clear
+            .overlay {
+                ZStack {
+                    LinearGradient(colors: seedPalette, startPoint: .topLeading, endPoint: .bottomTrailing)
+                    Text(String(name.prefix(1)).uppercased())
+                        .font(.system(size: 28, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.82))
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .transition(.opacity.animation(.easeOut(duration: 0.2)))
+                    } else if let path,
+                              (path.hasPrefix("/materials/") || path.hasPrefix("/tavern/")),
+                              let origin,
+                              let url = URL(string: origin + path),
+                              url.scheme == "https" {
+                        AsyncImage(url: url) { phase in
+                            if let loaded = phase.image {
+                                loaded.resizable().scaledToFill()
+                            }
+                        }
                     }
                 }
             }
-        }
-        .clipped()
-        .task(id: path) {
+            .clipped()
+            .task(id: path) {
             guard let path, path.hasPrefix("data:image/"), let comma = path.firstIndex(of: ",") else {
                 image = nil
                 return
@@ -593,22 +603,91 @@ struct PhoneNoticeStrip: View {
     }
 }
 
+enum PhoneKeyboard {
+    /// Reliable global UIKit resignation fallback when SwiftUI @FocusState
+    /// or fullScreenCover toolbars keep the software keyboard alive.
+    static func dismiss() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+struct PhoneDismissKeyboardPill: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            RippleHaptic.light()
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "keyboard.chevron.compact.down")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("收起")
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 11)
+            .frame(minWidth: 44, minHeight: 34)
+            .rippleHeaderGlassCapsule(interactive: true)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(RipplePress())
+        .accessibilityLabel("收起键盘")
+    }
+}
+
+extension View {
+    /// Dismisses the keyboard on a deliberate downward swipe over the composer bar,
+    /// mirroring iOS Messages and proven SwiftUI chat libraries (e.g. exyte/Chat).
+    func phoneComposerDragDismiss(active: Bool, onDismiss: @escaping () -> Void) -> some View {
+        simultaneousGesture(
+            DragGesture(minimumDistance: 14, coordinateSpace: .local)
+                .onEnded { value in
+                    guard active,
+                          value.translation.height > 36,
+                          abs(value.translation.height) > abs(value.translation.width) else { return }
+                    onDismiss()
+                }
+        )
+    }
+}
+
 struct PhoneFloatingHeader<Leading: View, Center: View, Trailing: View>: View {
+    let onTapBackground: (() -> Void)?
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let center: () -> Center
     @ViewBuilder let trailing: () -> Trailing
 
+    init(
+        onTapBackground: (() -> Void)? = nil,
+        @ViewBuilder leading: @escaping () -> Leading,
+        @ViewBuilder center: @escaping () -> Center,
+        @ViewBuilder trailing: @escaping () -> Trailing
+    ) {
+        self.onTapBackground = onTapBackground
+        self.leading = leading
+        self.center = center
+        self.trailing = trailing
+    }
+
     var body: some View {
         RippleGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
-                leading()
-                center()
+                leading().layoutPriority(1)
+                center().layoutPriority(0)
                 Spacer(minLength: 0)
-                trailing()
+                trailing().layoutPriority(1)
             }
             .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
+            .padding(.top, 4)
+            .padding(.bottom, 6)
+            .background {
+                if let onTapBackground {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: onTapBackground)
+                }
+            }
         }
     }
 }
@@ -628,7 +707,7 @@ struct PhoneGlassIconButton: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(prominent ? Color.accentColor : Color.primary)
                 .frame(width: 44, height: 44)
-                .rippleGlassCircle(interactive: true)
+                .rippleHeaderGlassCircle(interactive: true)
                 .contentShape(Circle())
         }
         .buttonStyle(RipplePress())

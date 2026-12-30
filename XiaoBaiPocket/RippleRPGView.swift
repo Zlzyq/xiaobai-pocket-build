@@ -41,28 +41,29 @@ private enum RPGCharacterTab: String, CaseIterable {
     }
 
     var body: some View {
-        ZStack {
-            RippleInk.canvas.ignoresSafeArea()
-            if isChat && !reduceTransparency, let art = d.art, !art.isEmpty {
-                RipplePhoneArtwork(path: art, origin: origin, name: d.title ?? "跑团", maxPixel: 420)
-                    .ignoresSafeArea()
-                    .blur(radius: 36)
-                    .opacity(scheme == .dark ? 0.14 : 0.07)
-                    .allowsHitTesting(false)
-            }
-
-            Group {
-                if d.page == nil && model.failure.isEmpty {
-                    ProgressView("正在进入跑团世界")
-                } else if isChat {
-                    playStage
-                } else {
-                    adventureLobby
-                }
+        Group {
+            if d.page == nil && model.failure.isEmpty {
+                ProgressView("正在进入跑团世界")
+            } else if isChat {
+                playStage
+            } else {
+                adventureLobby
             }
         }
+        .background {
+            ZStack {
+                RippleInk.canvas
+                if isChat && !reduceTransparency, let art = d.art, !art.isEmpty {
+                    RipplePhoneArtwork(path: art, origin: origin, name: d.title ?? "跑团", maxPixel: 420)
+                        .blur(radius: 36)
+                        .opacity(scheme == .dark ? 0.14 : 0.07)
+                }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
         .rippleSafeAreaBar(edge: .top) { topChrome }
-        .rippleSafeAreaBar(edge: .bottom) { bottomDock }
+        .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
         .sheet(item: $sheet) { active in
             sheetContent(active)
         }
@@ -74,13 +75,22 @@ private enum RPGCharacterTab: String, CaseIterable {
 
     // MARK: - Floating Chrome + Compact D&D Beyond HUD Ribbon
 
+    private func dismissKeyboard() {
+        composing = false
+        PhoneKeyboard.dismiss()
+    }
+
     private var topChrome: some View {
-        VStack(spacing: 6) {
-            PhoneFloatingHeader {
-                PhoneGlassIconButton(
+        VStack(spacing: 4) {
+            PhoneFloatingHeader(onTapBackground: dismissKeyboard) {
+                RippleBackGuardButton(
                     systemImage: isHome || d.page == nil ? "xmark" : "chevron.backward",
-                    label: isHome || d.page == nil ? "关闭" : "返回跑团大厅"
+                    label: isHome || d.page == nil ? "关闭" : "返回跑团大厅",
+                    confirmTitle: isHome || d.page == nil ? "关闭互动跑团？" : "返回跑团大厅？",
+                    confirmActionTitle: isHome || d.page == nil ? "关闭" : "返回",
+                    armedHint: isHome || d.page == nil ? "再点关闭" : "再点返回"
                 ) {
+                    dismissKeyboard()
                     if isHome || d.page == nil { scene.phone = nil }
                     else { model.action("home") }
                 }
@@ -116,7 +126,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                     }
                     .padding(.horizontal, 13)
                     .frame(minHeight: 44)
-                    .rippleGlassCapsule(interactive: isChat)
+                    .rippleHeaderGlassCapsule(interactive: isChat, titleContainer: true)
                 }
                 .buttonStyle(RipplePress())
             } trailing: {
@@ -148,7 +158,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                                 .font(.system(size: 17, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .frame(width: 44, height: 44)
-                                .rippleGlassCircle(interactive: true)
+                                .rippleHeaderGlassCircle(interactive: true)
                         }
                         .accessibilityLabel("更多跑团选项")
                     }
@@ -205,8 +215,8 @@ private enum RPGCharacterTab: String, CaseIterable {
                     .background(amberGold.opacity(0.14), in: Capsule())
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .rippleSurface(16)
+                .padding(.vertical, 6)
+                .rippleHeaderGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: true)
             }
             .buttonStyle(RipplePress())
             .accessibilityLabel("查看角色状态")
@@ -230,8 +240,8 @@ private enum RPGCharacterTab: String, CaseIterable {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .rippleSurface(16)
+                .padding(.vertical, 6)
+                .rippleHeaderGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous), interactive: true)
             }
             .buttonStyle(RipplePress())
             .accessibilityLabel("角色状态，" + stats.joined(separator: "，"))
@@ -487,6 +497,8 @@ private enum RPGCharacterTab: String, CaseIterable {
             .padding(.bottom, 26)
         }
         .rippleScrollEdge()
+        .scrollDismissesKeyboard(.interactively)
+        .onTapGesture(perform: dismissKeyboard)
         .refreshable { model.action("home") }
     }
 
@@ -526,7 +538,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                             ForEach(Array(choices.enumerated()), id: \.offset) { idx, choice in
                                 Button {
                                     RippleHaptic.selection()
-                                    model.draft = choice
+                                    model.appendSuggestion(choice)
                                     composing = true
                                 } label: {
                                     HStack(alignment: .top, spacing: 10) {
@@ -568,8 +580,11 @@ private enum RPGCharacterTab: String, CaseIterable {
             }
             .rippleScrollEdge()
             .scrollDismissesKeyboard(.interactively)
-            .simultaneousGesture(DragGesture(minimumDistance: 12).onChanged { v in
-                if abs(v.translation.height) > abs(v.translation.width) { followsEnd = false }
+            .onTapGesture(perform: dismissKeyboard)
+            .simultaneousGesture(DragGesture(minimumDistance: 18).onChanged { v in
+                if v.translation.height > 18 && abs(v.translation.height) > abs(v.translation.width) {
+                    followsEnd = false
+                }
             })
             .overlay(alignment: .bottomTrailing) {
                 if !followsEnd {
@@ -771,11 +786,20 @@ private enum RPGCharacterTab: String, CaseIterable {
                     .rippleSurface(20)
                 }
 
+                if composing {
+                    HStack {
+                        Spacer()
+                        PhoneDismissKeyboardPill(action: dismissKeyboard)
+                    }
+                    .padding(.horizontal, 4)
+                }
+
                 rpgComposerBar
             }
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        .phoneComposerDragDismiss(active: composing, onDismiss: dismissKeyboard)
     }
 
     private var rpgComposerBar: some View {
@@ -839,6 +863,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                 Button {
                     let trimmed = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
+                    dismissKeyboard()
                     RippleHaptic.light()
                     model.action("send", option: style, text: model.draft)
                 } label: {

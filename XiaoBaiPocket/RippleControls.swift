@@ -269,6 +269,289 @@ private struct RippleGlassModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
+// MARK: - Top Bar Appearance & Accidental-Back Guard
+
+enum RippleTopBarStyle: String, CaseIterable, Identifiable {
+    case immersive
+    case minimal
+    case frosted
+
+    static let storageKey = "ripple.topBar.style"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .immersive: return "半透明沉浸"
+        case .minimal: return "极简通透"
+        case .frosted: return "经典磨砂"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .immersive: return "沉浸"
+        case .minimal: return "极简"
+        case .frosted: return "磨砂"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .immersive: return "正文滑入状态栏与顶栏下方柔和虚化，控件轻透自然"
+        case .minimal: return "去掉标题胶囊底色，仅留淡雾渐隐，阅读视野最开阔"
+        case .frosted: return "使用较厚磨砂玻璃，顶栏文字与按钮对比最清晰"
+        }
+    }
+}
+
+enum RippleBackGuardMode: String, CaseIterable, Identifiable {
+    case confirm
+    case doubleTap
+    case direct
+
+    static let storageKey = "ripple.topBar.backGuard"
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .confirm: return "点按确认"
+        case .doubleTap: return "双击返回"
+        case .direct: return "直接返回"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .confirm: return "确认"
+        case .doubleTap: return "双击"
+        case .direct: return "直接"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .confirm: return "点按左上角返回或关闭时先弹窗确认，防止误触退出"
+        case .doubleTap: return "点一次先提示，1.4 秒内再点一次才返回或关闭"
+        case .direct: return "点按左上角立即返回或关闭（兼容旧版习惯）"
+        }
+    }
+}
+
+private struct RippleHeaderGlassModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+    @AppStorage(RippleTopBarStyle.storageKey) private var styleRaw = RippleTopBarStyle.immersive.rawValue
+    let shape: S
+    let interactive: Bool
+    let clear: Bool
+    let titleContainer: Bool
+
+    private var style: RippleTopBarStyle { RippleTopBarStyle(rawValue: styleRaw) ?? .immersive }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        // Minimal mode removes heavy capsule fills behind floating titles while keeping
+        // readable contrast via the progressive scroll-edge blur behind the top bar.
+        if titleContainer && style == .minimal && !reduceTransparency {
+            content
+        } else if reduceTransparency {
+            content
+                .background(RippleInk.summaryFill, in: shape)
+                .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.7).allowsHitTesting(false))
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                switch style {
+                case .frosted:
+                    content
+                        .glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+                case .minimal:
+                    content
+                        .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
+                case .immersive:
+                    content
+                        .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
+                        .background(
+                            (scheme == .dark ? Color.black.opacity(0.16) : Color.white.opacity(0.28)),
+                            in: shape
+                        )
+                }
+            } else {
+                legacyHeaderMaterial(content)
+            }
+            #else
+            legacyHeaderMaterial(content)
+            #endif
+        }
+    }
+
+    @ViewBuilder private func legacyHeaderMaterial(_ content: Content) -> some View {
+        let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
+        let rimOpacity: Double = style == .minimal ? 0.08 : 0.14
+        content
+            .background {
+                if style == .minimal {
+                    shape.fill(material).opacity(0.68)
+                } else {
+                    shape.fill(material)
+                }
+            }
+            .overlay(
+                shape.strokeBorder(Color.primary.opacity(rimOpacity), lineWidth: 0.6)
+                    .allowsHitTesting(false)
+            )
+    }
+}
+
+// Public-API progressive translucent blur backdrop for iOS 16-25 top bars.
+// iOS 26+ delegates this natively to safeAreaBar + scrollEdgeEffectStyle(.soft).
+struct RippleTopFadeBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @AppStorage(RippleTopBarStyle.storageKey) private var styleRaw = RippleTopBarStyle.immersive.rawValue
+
+    private var style: RippleTopBarStyle { RippleTopBarStyle(rawValue: styleRaw) ?? .immersive }
+
+    var body: some View {
+        if reduceTransparency {
+            LinearGradient(
+                stops: [
+                    .init(color: RippleInk.canvas, location: 0),
+                    .init(color: RippleInk.canvas.opacity(0.92), location: 0.72),
+                    .init(color: RippleInk.canvas.opacity(0), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .padding(.bottom, -18)
+        } else {
+            let tintTop: Double = style == .frosted ? 0.68 : (style == .minimal ? 0.24 : 0.44)
+            let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
+            let tail: CGFloat = style == .minimal ? -22 : -18
+            ZStack {
+                Rectangle().fill(material)
+                    .opacity(style == .minimal ? 0.72 : 1.0)
+                LinearGradient(
+                    stops: [
+                        .init(color: RippleInk.canvas.opacity(tintTop), location: 0),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.35), location: 0.62),
+                        .init(color: RippleInk.canvas.opacity(0), location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .mask(
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(0.90), location: 0.56),
+                        .init(color: .black.opacity(0.32), location: 0.84),
+                        .init(color: .clear, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .padding(.bottom, tail)
+        }
+    }
+}
+
+struct RippleBackGuardButton: View {
+    let systemImage: String
+    let label: String
+    let confirmTitle: String
+    let confirmActionTitle: String
+    let armedHint: String
+    var clear: Bool = false
+    let action: () -> Void
+
+    @AppStorage(RippleBackGuardMode.storageKey) private var modeRaw = RippleBackGuardMode.confirm.rawValue
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var confirming = false
+    @State private var armed = false
+    @State private var resetTask: Task<Void, Never>?
+
+    private var mode: RippleBackGuardMode { RippleBackGuardMode(rawValue: modeRaw) ?? .confirm }
+
+    var body: some View {
+        Button {
+            switch mode {
+            case .direct:
+                RippleHaptic.light()
+                action()
+            case .confirm:
+                RippleHaptic.warning()
+                confirming = true
+            case .doubleTap:
+                if armed {
+                    resetTask?.cancel()
+                    armed = false
+                    RippleHaptic.light()
+                    action()
+                } else {
+                    RippleHaptic.warning()
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82)) {
+                        armed = true
+                    }
+                    UIAccessibility.post(notification: .announcement, argument: "\(armedHint)，请再点一次确认")
+                    resetTask?.cancel()
+                    resetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_400_000_000)
+                        guard !Task.isCancelled else { return }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                            armed = false
+                        }
+                    }
+                }
+            }
+        } label: {
+            Group {
+                if armed {
+                    HStack(spacing: 4) {
+                        Image(systemName: systemImage)
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(armedHint)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(RippleInk.warning)
+                    .padding(.horizontal, 12)
+                    .frame(height: 44)
+                    .rippleHeaderGlassCapsule(interactive: true, clear: clear)
+                } else {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .rippleHeaderGlassCircle(interactive: true, clear: clear)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(RipplePress())
+        .accessibilityLabel(armed ? armedHint : label)
+        .accessibilityHint(mode == .confirm ? "轻点后会弹窗确认" : (mode == .doubleTap ? "1.4 秒内连点两次执行" : ""))
+        .confirmationDialog(confirmTitle, isPresented: $confirming, titleVisibility: .visible) {
+            Button(confirmActionTitle) {
+                RippleHaptic.light()
+                action()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("可在「设置 → 外观与个性 → 顶栏与返回」调整防误触方式。")
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            armed = false
+        }
+        .onValueChange(of: modeRaw) { _ in
+            resetTask?.cancel()
+            armed = false
+        }
+    }
+}
+
 struct RippleGlassGroup<Content: View>: View {
     var spacing: CGFloat = 10
     @ViewBuilder let content: () -> Content
@@ -370,8 +653,25 @@ extension View {
         rippleGlass(in: Circle(), interactive: interactive, clear: clear, dim: dim)
     }
 
+    @ViewBuilder func rippleHeaderGlass<S: InsettableShape>(
+        in shape: S,
+        interactive: Bool = false,
+        clear: Bool = false,
+        titleContainer: Bool = false
+    ) -> some View {
+        modifier(RippleHeaderGlassModifier(shape: shape, interactive: interactive, clear: clear, titleContainer: titleContainer))
+    }
+
+    @ViewBuilder func rippleHeaderGlassCapsule(interactive: Bool = false, clear: Bool = false, titleContainer: Bool = false) -> some View {
+        rippleHeaderGlass(in: Capsule(), interactive: interactive, clear: clear, titleContainer: titleContainer)
+    }
+
+    @ViewBuilder func rippleHeaderGlassCircle(interactive: Bool = false, clear: Bool = false) -> some View {
+        rippleHeaderGlass(in: Circle(), interactive: interactive, clear: clear, titleContainer: false)
+    }
+
     // Use iOS 26/27 safeAreaBar so scrolled content blends under floating chrome,
-    // falling back to safeAreaInset on iOS 16-25.
+    // falling back to safeAreaInset with a public-API progressive blur fade on iOS 16-25.
     @ViewBuilder func rippleSafeAreaBar<Bar: View>(
         edge: VerticalEdge,
         spacing: CGFloat = 0,
@@ -381,10 +681,32 @@ extension View {
         if #available(iOS 26.0, *) {
             safeAreaBar(edge: edge, spacing: spacing, content: content)
         } else {
-            safeAreaInset(edge: edge, spacing: spacing, content: content)
+            safeAreaInset(edge: edge, spacing: spacing) {
+                if edge == .top {
+                    content()
+                        .background(alignment: .top) {
+                            RippleTopFadeBackdrop()
+                                .ignoresSafeArea(edges: .top)
+                                .allowsHitTesting(false)
+                        }
+                } else {
+                    content()
+                }
+            }
         }
         #else
-        safeAreaInset(edge: edge, spacing: spacing, content: content)
+        safeAreaInset(edge: edge, spacing: spacing) {
+            if edge == .top {
+                content()
+                    .background(alignment: .top) {
+                        RippleTopFadeBackdrop()
+                            .ignoresSafeArea(edges: .top)
+                            .allowsHitTesting(false)
+                    }
+            } else {
+                content()
+            }
+        }
         #endif
     }
 

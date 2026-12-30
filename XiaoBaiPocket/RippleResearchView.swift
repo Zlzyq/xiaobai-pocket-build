@@ -49,20 +49,20 @@ import UIKit
     }
 
     var body: some View {
-        ZStack {
-            RippleInk.canvas.ignoresSafeArea()
-            Group {
-                if d.page == nil && model.failure.isEmpty {
-                    ProgressView("正在载入深度研究")
-                } else if isChat {
-                    reportThread
-                } else {
-                    discoverHome
-                }
+        Group {
+            if d.page == nil && model.failure.isEmpty {
+                ProgressView("正在载入深度研究")
+            } else if isChat {
+                reportThread
+            } else {
+                discoverHome
             }
         }
+        .background {
+            RippleInk.canvas.ignoresSafeArea()
+        }
         .rippleSafeAreaBar(edge: .top) { headerBar }
-        .rippleSafeAreaBar(edge: .bottom) { composerDock }
+        .safeAreaInset(edge: .bottom, spacing: 0) { composerDock }
         .sheet(isPresented: Binding(get: { activeSources != nil }, set: { if !$0 { activeSources = nil } })) {
             sourcesSheet(activeSources ?? [])
         }
@@ -75,12 +75,21 @@ import UIKit
 
     // MARK: - Floating Header
 
+    private func dismissKeyboard() {
+        composing = false
+        PhoneKeyboard.dismiss()
+    }
+
     private var headerBar: some View {
-        PhoneFloatingHeader {
-            PhoneGlassIconButton(
+        PhoneFloatingHeader(onTapBackground: dismissKeyboard) {
+            RippleBackGuardButton(
                 systemImage: isHome || d.page == nil ? "xmark" : "chevron.backward",
-                label: isHome || d.page == nil ? "关闭" : "返回研究列表"
+                label: isHome || d.page == nil ? "关闭" : "返回研究列表",
+                confirmTitle: isHome || d.page == nil ? "关闭深度研究？" : "返回研究列表？",
+                confirmActionTitle: isHome || d.page == nil ? "关闭" : "返回",
+                armedHint: isHome || d.page == nil ? "再点关闭" : "再点返回"
             ) {
+                dismissKeyboard()
                 if isHome || d.page == nil { scene.phone = nil }
                 else { model.action("home") }
             }
@@ -101,7 +110,7 @@ import UIKit
                 }
                 .padding(.horizontal, 13)
                 .frame(minHeight: 44)
-                .rippleGlassCapsule()
+                .rippleHeaderGlassCapsule(titleContainer: true)
             } else {
                 HStack(spacing: 7) {
                     Image(systemName: "doc.text.magnifyingglass")
@@ -112,19 +121,27 @@ import UIKit
                 }
                 .padding(.horizontal, 14)
                 .frame(height: 44)
-                .rippleGlassCapsule()
+                .rippleHeaderGlassCapsule(titleContainer: true)
             }
         } trailing: {
             if isChat {
                 HStack(spacing: 6) {
-                    ShareLink(item: exportMarkdown) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .frame(width: 44, height: 44)
-                            .rippleGlassCircle(interactive: true)
+                    if d.hasMore == true {
+                        // ShareLink only sees the sections currently loaded on the phone.
+                        Menu {
+                            Button("加载更早的追问章节") {
+                                followsEnd = false
+                                model.action("more")
+                            }
+                            ShareLink(item: exportMarkdown) {
+                                Text("仅分享已加载的 \(d.messages.count) 节")
+                            }
+                        } label: { reportShareIcon }
+                        .accessibilityLabel("还有更早的追问未加载，选择分享范围")
+                    } else {
+                        ShareLink(item: exportMarkdown) { reportShareIcon }
+                            .accessibilityLabel(d.running ? "分享当前研究进度" : "分享研究报告")
                     }
-                    .accessibilityLabel("导出完整研究报告")
 
                     PhoneGlassIconButton(systemImage: "square.and.pencil", label: "新建研究") {
                         model.action("home")
@@ -132,6 +149,14 @@ import UIKit
                 }
             }
         }
+    }
+
+    private var reportShareIcon: some View {
+        Image(systemName: "square.and.arrow.up")
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(.primary)
+            .frame(width: 44, height: 44)
+            .rippleHeaderGlassCircle(interactive: true)
     }
 
     // MARK: - Perplexity iOS Home
@@ -185,6 +210,11 @@ import UIKit
                             ForEach(starters, id: \.self) { topic in
                                 Button {
                                     RippleHaptic.selection()
+                                    if !model.draft.isEmpty {
+                                        model.appendSuggestion(topic)
+                                        composing = true
+                                        return
+                                    }
                                     model.draft = topic
                                     composing = false
                                     model.action("create", option: depth, text: topic)
@@ -307,6 +337,7 @@ import UIKit
         }
         .rippleScrollEdge()
         .scrollDismissesKeyboard(.interactively)
+        .onTapGesture(perform: dismissKeyboard)
         .refreshable { model.action("home") }
     }
 
@@ -346,6 +377,7 @@ import UIKit
             }
             .rippleScrollEdge()
             .scrollDismissesKeyboard(.interactively)
+            .onTapGesture(perform: dismissKeyboard)
             .onAppear {
                 DispatchQueue.main.async {
                     if let tail = d.messages.last { proxy.scrollTo(tail.id, anchor: .top) }
@@ -696,7 +728,8 @@ import UIKit
                 ForEach(Array(related.enumerated()), id: \.offset) { idx, question in
                     Button {
                         RippleHaptic.light()
-                        model.action("send", option: depth, text: question)
+                        model.appendSuggestion(question)
+                        composing = true
                     } label: {
                         HStack(spacing: 10) {
                             Text(question)
@@ -714,7 +747,7 @@ import UIKit
                     .buttonStyle(RipplePress())
                     .contextMenu {
                         Button {
-                            model.draft = question
+                            model.appendSuggestion(question)
                             composing = true
                         } label: { Label("填入输入框编辑", systemImage: "pencil") }
                     }
@@ -739,6 +772,14 @@ import UIKit
                 ) {
                     model.action(d.page == nil ? "begin" : (isChat ? "resume" : "home"))
                 }
+            }
+
+            if composing {
+                HStack {
+                    Spacer()
+                    PhoneDismissKeyboardPill(action: dismissKeyboard)
+                }
+                .padding(.horizontal, 4)
             }
 
             HStack(alignment: .bottom, spacing: 6) {
@@ -787,7 +828,7 @@ import UIKit
                     Button {
                         let q = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !q.isEmpty else { return }
-                        if isHome { composing = false }
+                        dismissKeyboard()
                         RippleHaptic.light()
                         model.action(isHome ? "create" : "send", option: depth, text: model.draft)
                     } label: {
@@ -806,6 +847,7 @@ import UIKit
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
+        .phoneComposerDragDismiss(active: composing, onDismiss: dismissKeyboard)
     }
 
     // MARK: - Sources Bottom Sheet

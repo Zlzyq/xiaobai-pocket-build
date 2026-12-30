@@ -50,9 +50,11 @@ private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerReprese
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        private func embed<V: View>(_ host: UIHostingController<V>) {
+        private func embed<V: View>(_ host: UIHostingController<V>, preserveContainerSafeArea: Bool = false) {
             addChild(host)
-            if #available(iOS 16.4, *) { host.safeAreaRegions = [] }
+            if #available(iOS 16.4, *) {
+                host.safeAreaRegions = preserveContainerSafeArea ? .container : []
+            }
             host.view.backgroundColor = .clear
             host.view.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(host.view)
@@ -67,8 +69,10 @@ private struct KeyboardStack<Content: View, Dock: View>: UIViewControllerReprese
             super.viewDidLoad()
             view.backgroundColor = .clear
             bar.sizingOptions = .intrinsicContentSize
-            embed(transcript)
-            embed(bar)
+            // Preserve container top safe area on the transcript so the floating
+            // header clears the Dynamic Island while messages scroll behind both.
+            embed(transcript, preserveContainerSafeArea: true)
+            embed(bar, preserveContainerSafeArea: false)
             bar.view.setContentHuggingPriority(.required, for: .vertical)
             bar.view.setContentCompressionResistancePriority(.defaultHigh, for: .vertical)
             transcript.view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
@@ -234,8 +238,9 @@ struct RippleChat: View {
                             )
                         )
                     }
-                    // Full-bleed drawer container behind status bar & home indicator (ChatGPT iOS standard)
-                    // while mainHost stays pinned to safeAreaLayoutGuide inside NativeDrawerBridge.
+                    // Full-bleed drawer container behind status bar & home indicator (ChatGPT iOS standard).
+                    // mainHost also spans behind the status bar so chat messages scroll softly under it,
+                    // while its bottom stays pinned to safeAreaLayoutGuide inside NativeDrawerBridge.
                     // Keep .ignoresSafeArea(.container) scoped strictly to the drawer layer so
                     // overlays (toasts) and presented sheets always obey safeAreaInsets.
                     .ignoresSafeArea(.container)
@@ -502,6 +507,7 @@ struct RippleChat: View {
                 if abs(height - dockHeight) > 0.5 { dockHeight = height }
             }
         )
+        .ignoresSafeArea(.container, edges: .top)
     }
 
     private func transcript(_ meta: RippleMeta) -> some View {
@@ -531,7 +537,7 @@ struct RippleChat: View {
                     Button { scene.send("tap", "task-done-banner") } label: {
                         RippleLabel(meta.banner, .checked).font(.subheadline)
                             .lineLimit(1).padding(.horizontal, 14).padding(.vertical, 9)
-                            .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                            .rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                     }
                     .buttonStyle(RipplePress())
                     .padding(.bottom, 6)
@@ -577,7 +583,7 @@ struct RippleChat: View {
         return RippleGlassGroup(spacing: 10) {
             HStack(spacing: 8) {
                 Button { showDrawer(true) } label: {
-                    RippleIcon(.menu, 24).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    RippleIcon(.menu, 24).target.rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                 }.accessibilityLabel("对话列表").accessibilityIdentifier("ripple.drawer")
                 Spacer(minLength: 2)
                 if home && scene.local && !meta.subtitle.isEmpty {
@@ -684,7 +690,7 @@ struct RippleChat: View {
                     .accessibilityLabel("更多选项")
                     .accessibilityIdentifier("ripple.more")
                 }
-                .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                .rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
             }
         }
         .background(Color.clear.contentShape(Rectangle()).onTapGesture { dismissInput() })
@@ -703,34 +709,39 @@ private struct MuseHeader: View {
         RippleGlassGroup(spacing: 10) {
             HStack(spacing: 8) {
                 if let target = modes.first(where: { $0 != "muse" }) {
-                    Button {
+                    RippleBackGuardButton(
+                        systemImage: "chevron.backward",
+                        label: "返回主界面",
+                        confirmTitle: "返回主界面？",
+                        confirmActionTitle: "返回",
+                        armedHint: "再点返回",
+                        clear: clearGlass
+                    ) {
                         scene.input.field.endEditing(true)
                         scene.send("switch", target)
-                    } label: {
-                        RippleIcon(.back).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
-                    }.accessibilityLabel("返回主界面")
+                    }
                 } else {
                     Button(action: settings) {
                         Image(systemName: "gearshape").frame(width: 44, height: 44)
-                            .rippleGlassCapsule(interactive: true, clear: clearGlass)
+                            .rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                             .contentShape(Capsule())
                     }.accessibilityLabel("设置")
                 }
                 Spacer(minLength: 4)
                 if scene.meta?.phoneModes.contains("remote") == true {
                     Button { scene.openPhone("remote") } label: {
-                        RippleIcon(.remote).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                        RippleIcon(.remote).target.rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                     }.accessibilityLabel("原生 DSH")
                 }
                 Text("Muse")
                     .font(.headline)
                     .padding(.horizontal, 16)
                     .frame(minHeight: 40)
-                    .rippleGlassCapsule(clear: clearGlass)
+                    .rippleHeaderGlassCapsule(clear: clearGlass, titleContainer: true)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Button { history = true } label: {
-                    RippleIcon(.history, 23).target.rippleGlassCapsule(interactive: true, clear: clearGlass)
+                    RippleIcon(.history, 23).target.rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                 }.accessibilityLabel("Muse 历史")
             }
         }
@@ -1912,7 +1923,7 @@ private struct NativeDrawerBridge<Main: View, Sidebar: View>: UIViewControllerRe
 
             embed(mainHost, background: .clear)
             NSLayoutConstraint.activate([
-                mainHost.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+                mainHost.view.topAnchor.constraint(equalTo: view.topAnchor),
                 mainHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 mainHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
                 mainHost.view.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor)
