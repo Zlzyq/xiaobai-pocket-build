@@ -10,6 +10,10 @@ on:
         description: "Only exercise the DSH home and keyboard"
         type: boolean
         default: false
+      markdown_only:
+        description: "Check iPhone Markdown typography and horizontal scrolling"
+        type: boolean
+        default: false
 
 jobs:
   preview:
@@ -24,6 +28,7 @@ jobs:
       - name: Render local fixtures on iPhone Simulator
         env:
           DSH_ONLY: ${{ inputs.dsh_only }}
+          MARKDOWN_ONLY: ${{ inputs.markdown_only }}
         run: bash Smoke/run.sh
       - uses: actions/upload-artifact@v4
         if: always()

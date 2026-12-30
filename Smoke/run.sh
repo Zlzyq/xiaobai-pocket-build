@@ -23,6 +23,7 @@ fi
 
 # Compile the fixtures once before booting CoreSimulator to avoid competing for RAM.
 echo "Compiling native fixtures for $(uname -m)"
+xcodebuild -downloadComponent MetalToolchain || true
 xcodebuild \
   -project XiaoBaiPocket.xcodeproj \
   -scheme Preview \
@@ -52,7 +53,9 @@ export SIMCTL_CHILD_RIPPLE_PREVIEW_RUN="$(uuidgen)"
 RESULTS="$DATA/Documents/$SIMCTL_CHILD_RIPPLE_PREVIEW_RUN"
 mkdir -p "$RESULTS"
 launch_args=(-AppleLanguages '(zh-Hans)' -AppleLocale zh_CN)
-if [[ "${DSH_ONLY:-false}" == true ]]; then
+if [[ "${MARKDOWN_ONLY:-false}" == true ]]; then
+  launch_args+=(-markdownOnly)
+elif [[ "${DSH_ONLY:-false}" == true ]]; then
   # Verify the setting survives process termination with a fresh SwiftUI scene.
   xcrun simctl launch --stderr="$PWD/preview-stderr.log" "$UDID" com.ripple.preview "${launch_args[@]}" -disableRemote
   for i in {1..60}; do
@@ -93,6 +96,13 @@ cp "$RESULTS/"*.png previews/
 if test -s "$RESULTS/keyboard.csv"; then
   cp "$RESULTS/keyboard.csv" previews/keyboard.csv
   cat previews/keyboard.csv
+fi
+if [[ "${MARKDOWN_ONLY:-false}" == true ]]; then
+  for screen in markdown-dark markdown-light markdown-narrow markdown-live markdown-scrolled markdown-large; do
+    test -s "$RESULTS/$screen.png"
+  done
+  echo MARKDOWN_SMOKE_OK
+  exit 0
 fi
 if [[ "${DSH_ONLY:-false}" == true ]]; then
   for screen in b80-settings-on b80-settings-off b80-after-relaunch b79-modes b79-desktop b79-adventure b79-character b83-rpg-bag b83-materials dsh-home dsh-typing dsh-long dsh-busy dsh-files actions-dark actions-light select-text answer-skeleton answer-live share-retry; do test -s "$RESULTS/$screen.png"; done

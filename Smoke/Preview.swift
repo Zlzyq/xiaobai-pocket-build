@@ -1,4 +1,3 @@
-import LaTeXSwiftUI
 import SwiftUI
 import Combine
 import CryptoKit
@@ -18,6 +17,14 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        if ProcessInfo.processInfo.arguments.contains("-markdownOnly") {
+            let window = UIWindow(frame: UIScreen.main.bounds)
+            self.window = window
+            window.rootViewController = UIViewController()
+            window.makeKeyAndVisible()
+            Task { @MainActor in await previewMarkdown() }
+            return true
+        }
         // Exercise the bundled catalog and call state without requesting microphone access.
         guard let catalog = RippleVoiceCatalog.bundled else { fatalError("Missing voice catalog") }
         precondition(catalog.voice(id: catalog.defaultVoice) != nil)
@@ -40,9 +47,6 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(speech.push("let hidden = 1\n").isEmpty)
         precondition(speech.push(fence + "第二句。").first?.text == "第二句。")
         precondition(speech.finish().isEmpty)
-        let huge = String(repeating: "A|", count: 100) + "\n" + String(repeating: "---|", count: 100) + "\n|内容|"
-        let hugeSafe = RippleMarkdownPreprocessor.prepare(huge, streaming: false)
-        precondition(hugeSafe.contains("~~~表格原文") && hugeSafe.contains("|内容|"))
         let window = UIWindow(frame: UIScreen.main.bounds)
         self.window = window
         window.overrideUserInterfaceStyle = .dark
@@ -357,6 +361,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                                  "rect":[0.0,0.0,280.0,44.0]])
             let rich = """
             在海边散步，傍晚的光线最柔和。建议从**滨海公园**出发，沿步道一路向西。
+
             ---
             ## 二、路线与时间安排
             全程约 3 公里，留出一个半小时，途中有三个适合停留的地方。
@@ -365,8 +370,6 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             - **灯塔**，日落后从这里返回。
             """
             recordViewport("markdown")
-            let preparedRich = RippleMarkdownPreprocessor.prepare(rich, streaming: false)
-            precondition(preparedRich.contains("\n\n---\n"), "Standalone dash rule must be separated from preceding paragraph")
             // Text changes twice while the scene metadata is unchanged.
             // Two successive frames with identical pixels indicate stale UI.
             var live = line("r", "沿着海岸线慢慢走。", false)
@@ -420,17 +423,10 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 try? Data(contentsOf: directory.appendingPathComponent(name + ".png"))
             }
             guard Set(images).count == 4 else { fatalError("Stream snapshots did not change") }
-            let splitter = RippleMarkdownSplitter()
-            let prefix = String(repeating: rich + "\n\n", count: 10)
-            for tail in ["一", "一段话", "一段话\n\n- [x] 完成", code, "```swift\nlet unclosed = 1", "\r\n新段落", "改写"] {
-                let text = prefix + tail
-                let segs = splitter.split(text, streaming: true)
-                precondition(!segs.isEmpty && segs.last?.isTail == true)
-            }
-            let unclosedPrepared = RippleMarkdownPreprocessor.prepare("```python\ndef hi():\n    return 1", streaming: true)
-            precondition(unclosedPrepared.hasSuffix("\n```"), "Streaming open code fence must be balanced")
-            let settledSegs = splitter.split(code, streaming: false)
-            precondition(settledSegs.count >= 4 && settledSegs.allSatisfy { !$0.isTail })
+            // Verify an open fence on the actual streaming view, not an obsolete splitter.
+            live["text"] = "```swift\nlet minutes = 45"
+            update(["order":["r"], "lines":[live]])
+            await capture("markdown-open-fence")
             await checkStreamReading(in: host.view)
             let drawer = RippleSidebar(scene: scene, meta: scene.meta!, close: {}, settings: {})
                 .frame(width: 348).background(.regularMaterial).frame(maxWidth: .infinity, alignment: .leading)
@@ -1531,31 +1527,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         else { speechDefaults.removeObject(forKey: RippleSpeechMode.storageKey) }
         precondition(RippleVADConfig().speechThreshold <= 0.16, "Voice call VAD threshold too insensitive")
 
-        // 4. B73 MarkdownUI + HighlightSwift + LaTeXSwiftUI (MathJax 3) rendering & currency safety.
-        let nested = """
-        - 外层 **加粗**
-          - 嵌套子项 `code`
-          - [x] 子任务 ~~旧方案~~
-        1. 第一步
-        2. 第二步
-
-        | 列名 | 说明 |
-        |---|---|
-        | **核心** | `MarkdownUI` + [文档](https://example.invalid) |
-        """
-        let preparedNested = RippleMarkdownPreprocessor.prepare(nested, streaming: false)
-        precondition(preparedNested.contains("MarkdownUI"))
-        precondition(RippleMarkdownPreprocessor.containsMath("公式 $x^2 + y^2 = z^2$ 成立"))
-        precondition(RippleMarkdownPreprocessor.containsMath("$$\\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}$$"))
-        precondition(RippleMarkdownPreprocessor.containsMath("满足 \\(a^2+b^2=c^2\\)"))
-        precondition(!RippleMarkdownPreprocessor.containsMath("价格是 $100 到 $200 之间"), "Currency must not trigger math")
-        let mathImgs = LaTeX.renderToImages("$$x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$")
-        precondition(mathImgs.count == 1 && mathImgs[0].size.width > 10 && mathImgs[0].size.height > 10, "LaTeXSwiftUI MathJax render failed")
-        let hlSwift = await RippleHighlightStore.shared.highlight(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)
-        precondition(hlSwift != nil && String(hlSwift!.characters).contains("hello"), "HighlightSwift failed to highlight Swift")
-        let hlCacheHit = RippleHighlightStore.shared.cached(code: "func hello() -> Int { return 42 }", language: "swift", isDark: true)
-        precondition(hlCacheHit != nil, "HighlightSwift cache miss after highlight")
-
+        // MarkdownView rendering is exercised in previewMarkdown and the rich chat fixtures.
         // 5. B70 Native UIScreenEdgePanGestureRecognizer on drawer & UIScrollView photo zoomer.
         @MainActor func hasEdgePan(_ view: UIView) -> Bool {
             if view.gestureRecognizers?.contains(where: { $0 is UIScreenEdgePanGestureRecognizer }) == true { return true }
@@ -1593,6 +1565,68 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             if let scroll = timeline(in: subview) { return scroll }
         }
         return nil
+    }
+
+    // Exercise the production view with synthetic content, without a server or login.
+    private func previewMarkdown() async {
+        guard let window else { fatalError("No preview window") }
+        let article = """
+        # 沿着海岸散步
+
+        傍晚出发，沿步道走到灯塔。**日落前半小时**的光线最柔和。
+
+        ## 按路线比较
+
+        | 路线 | 往返时间 | 地点标识 | 沿途风景 |
+        | --- | ---: | --- | --- |
+        | 滨海步道 | 45 分钟 | `SeasideObservationPoint` | 木栈道和海湾 |
+        | 山间小径 | 80 分钟 | `NorthHillTrail` | 松林和灯塔 |
+
+        ### 计算步行时间（示例）
+
+        ```swift
+        let minutes = 45
+        let destination = "SeasideObservationPoint"
+        print(destination, minutes)
+        ```
+
+        预计 18:30 返回。记得带一件薄外套。
+        """
+        func scrollViews(in view: UIView) -> [UIScrollView] {
+            let children = view.subviews.flatMap { scrollViews(in: $0) }
+            guard let scroll = view as? UIScrollView else { return children }
+            return [scroll] + children
+        }
+        let cases: [(String, CGFloat, UIUserInterfaceStyle, DynamicTypeSize, Bool)] = [
+            ("dark", 390, .dark, .large, false),
+            ("light", 390, .light, .large, false),
+            ("narrow", 320, .dark, .large, false),
+            ("live", 390, .dark, .large, true),
+            ("large", 390, .light, .xxLarge, false)
+        ]
+        for (name, width, style, size, live) in cases {
+            window.overrideUserInterfaceStyle = style
+            let host = UIHostingController(rootView:
+                ScrollView {
+                    RippleMarkdown(source: article, streaming: live)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                }
+                .frame(width: min(width, window.bounds.width))
+                .environment(\.dynamicTypeSize, size)
+                .frame(maxWidth: .infinity)
+                .background(RippleInk.canvas)
+            )
+            window.rootViewController = host
+            await capture("markdown-" + name)
+            let panes = scrollViews(in: host.view).filter { $0.contentSize.width > $0.bounds.width + 4 }
+            precondition(panes.count == 2, "Only table and code should scroll horizontally: \(name), \(panes.count)")
+            for pane in panes {
+                precondition(pane.bounds.width <= width - 35 && pane.bounds.height > 40)
+                pane.contentOffset.x = pane.contentSize.width - pane.bounds.width
+            }
+            if name == "narrow" { await capture("markdown-scrolled") }
+        }
+        try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
 
     private func capture(_ name: String, size: CGSize? = nil) async {
