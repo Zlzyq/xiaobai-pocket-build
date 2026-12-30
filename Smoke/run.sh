@@ -31,6 +31,7 @@ xcodebuild \
   -sdk iphonesimulator \
   -destination "generic/platform=iOS Simulator" \
   -derivedDataPath build/PreviewDerivedData \
+  -skipMacroValidation \
   ARCHS="$(uname -m)" \
   ONLY_ACTIVE_ARCH=YES \
   CODE_SIGNING_ALLOWED=NO \
