@@ -146,6 +146,7 @@ struct RippleChat: View {
     @StateObject private var call = RippleCallCoordinator()
     @State private var sheet = ""
     @State private var dockHeight: CGFloat = 0
+    @State private var transcriptHeaderHeight: CGFloat = 55
     @State private var sharePayload: RippleShareText?
     @State private var handsFreeVoice = false
     @State private var voiceFinishingLocal = false
@@ -562,11 +563,14 @@ struct RippleChat: View {
                 RippleHome(scene: scene, meta: meta)
             } else {
                 RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
-                               revision: scene.revision, focus: scene.focus)
+                               revision: scene.revision, focus: scene.focus, headerHeight: transcriptHeaderHeight)
+                    .ignoresSafeArea(.container, edges: .top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .rippleSafeAreaBar(edge: .top, spacing: 0) {
+        // Same overlay as the Settings preview. Keep the buttons in the safe
+        // area while the transcript supplies real pixels behind the material.
+        .overlay(alignment: .top) {
             VStack(spacing: 6) {
                 if meta.mode == "muse" {
                     MuseHeader(scene: scene, modes: meta.modes, settings: configure, clearGlass: clearGlass)
@@ -587,6 +591,14 @@ struct RippleChat: View {
                         .padding(.bottom, 6)
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 0 { transcriptHeaderHeight = height }
+            }
+            .background {
+                RippleTopFadeBackdrop()
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -98,7 +98,7 @@ if test -s "$RESULTS/keyboard.csv"; then
   cat previews/keyboard.csv
 fi
 if [[ "${MARKDOWN_ONLY:-false}" == true ]]; then
-  for screen in markdown-dark markdown-light markdown-narrow markdown-live markdown-scrolled markdown-large; do
+  for screen in markdown-dark markdown-light markdown-narrow markdown-live markdown-scrolled markdown-large markdown-header-start markdown-header; do
     test -s "$RESULTS/$screen.png"
   done
   echo MARKDOWN_SMOKE_OK

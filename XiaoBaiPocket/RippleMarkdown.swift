@@ -1,4 +1,5 @@
 import MarkdownView
+@preconcurrency import Highlightr
 import SwiftUI
 import UIKit
 
@@ -69,14 +70,85 @@ struct RippleMarkdown: View, Equatable {
             .font(UIFont.systemFont(ofSize: tableSize), for: .tableBody)
             .markdownTableStyle(ScrollableMarkdownTable())
             .markdownBlockQuoteStyle(.github)
-            .font(UIFont.monospacedSystemFont(ofSize: codeSize, weight: .regular), for: .codeBlock)
-            .markdownCodeBlockStyle(.default(lightTheme: "xcode", darkTheme: "atom-one-dark"))
+            .markdownCodeBlockStyle(RippleCodeBlockStyle(size: codeSize))
             .tint(RippleInk.accent, for: .link)
             .tint(RippleInk.text, for: .inlineCodeBlock)
             .tint(Color.secondary, for: .blockQuote)
             .foregroundStyle(RippleInk.text)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MarkdownView's default toolbar hardcodes a second copy symbol. Reuse
+// Ripple's code card and the same copy control as the message action row.
+private struct RippleCodeBlockStyle: MarkdownCodeBlockStyle {
+    let size: CGFloat
+    func makeBody(configuration: Configuration) -> some View {
+        RippleCodeBlockView(block: configuration, size: size)
+    }
+}
+
+private struct RippleCodeBlockView: View {
+    let block: MarkdownCodeBlockStyleConfiguration
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+    @State private var highlighted: AttributedString?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(verbatim: block.language.flatMap { $0.isEmpty ? nil : $0 } ?? "代码")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                RippleCopyButton(text: block.code, compact: true)
+                    .accessibilityIdentifier("ripple.code.copy")
+            }
+            .padding(.leading, 14).padding(.trailing, 4)
+            Divider().opacity(0.6)
+            ScrollView(.horizontal) {
+                Group {
+                    if let highlighted { Text(highlighted) }
+                    else { Text(verbatim: block.code) }
+                }
+                .font(.system(size: size, design: .monospaced))
+                .lineSpacing(4)
+                .fixedSize(horizontal: true, vertical: true)
+                .padding(14)
+                .textSelection(.enabled)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .rippleScrollBounceBasedOnSize()
+        }
+        .background(RippleInk.summaryFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .task(id: HighlightRequest(block: block, scheme: scheme)) {
+            highlighted = nil
+            // Show plain text immediately while the stream is changing.
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard !Task.isCancelled else { return }
+            let value = await Self.highlight(block, dark: scheme == .dark)
+            if !Task.isCancelled { highlighted = value }
+        }
+    }
+
+    private struct HighlightRequest: Equatable {
+        let block: MarkdownCodeBlockStyleConfiguration
+        let scheme: ColorScheme
+    }
+
+    // MarkdownView's Highlightr supplies all syntax rules and colours. Leave
+    // font metrics to SwiftUI so highlighting never changes the row height.
+    nonisolated private static func highlight(_ block: MarkdownCodeBlockStyleConfiguration, dark: Bool) async -> AttributedString? {
+        guard !block.code.isEmpty, let engine = Highlightr(),
+              engine.setTheme(to: dark ? "atom-one-dark" : "xcode"),
+              !Task.isCancelled,
+              let result = engine.highlight(block.code, as: block.language?.lowercased()),
+              result.string == block.code else { return nil }
+        let styled = NSMutableAttributedString(attributedString: result)
+        styled.removeAttribute(.font, range: NSRange(location: 0, length: styled.length))
+        return AttributedString(styled)
     }
 }
 

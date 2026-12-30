@@ -1626,6 +1626,25 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             }
             if name == "narrow" { await capture("markdown-scrolled") }
         }
+        // A real ChatLayout row must move under the glass, not end at the bar.
+        window.overrideUserInterfaceStyle = .dark
+        let chat = UIHostingController(rootView: RippleChat(scene: scene))
+        window.rootViewController = chat
+        load(true)
+        let paragraphs = (1...22).map { "第\($0)段  海风从灯塔那边吹来，石阶上还留着午后的暖意。" }
+        update(["order":["walk"], "lines":[line("walk", paragraphs.joined(separator: "\n\n"), false)]])
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        guard let list = timeline(in: chat.view) else { fatalError("Missing chat timeline") }
+        let top = list.convert(list.bounds, to: window).minY
+        list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
+        await capture("markdown-header-start")
+        list.setContentOffset(CGPoint(x: 0, y: 182), animated: false)
+        await capture("markdown-header")
+        let restingTop = top + list.adjustedContentInset.top
+        let safe = window.safeAreaInsets.top
+        print("CHAT_HEADER list=\(top) resting=\(restingTop) safe=\(safe)")
+        precondition(top <= safe + 1 && restingTop >= safe + 44 && restingTop <= safe + 78,
+                     "Header or transcript is clipped: \(top) \(restingTop) \(safe)")
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
 

@@ -335,8 +335,6 @@ private final class RippleTimelineCell: UICollectionViewCell {
 @MainActor
 private final class TimelineCollectionViewController: UIViewController, UICollectionViewDelegate, ChatLayoutDelegate, UIGestureRecognizerDelegate {
     private let chatLayout = CollectionViewChatLayout()
-    private let fadeContainer = UIView()
-    private let topFadeMask = CAGradientLayer()
     private(set) var collectionView: UICollectionView!
     private var dataSource: ChatLayoutDiffableDataSource<Int, TimelineItemID>!
 
@@ -426,8 +424,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         collectionView.automaticallyAdjustsScrollIndicatorInsets = true
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            // Soft variable blur behind the floating top header and status bar.
-            collectionView.topEdgeEffect.style = .soft
+            // The same material as the settings preview is already above this list.
+            collectionView.topEdgeEffect.isHidden = true
         }
         #endif
         collectionView.isPrefetchingEnabled = false
@@ -446,29 +444,14 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         blankTap.delegate = self
         collectionView.addGestureRecognizer(blankTap)
 
-        fadeContainer.translatesAutoresizingMaskIntoConstraints = false
-        fadeContainer.backgroundColor = .clear
-        topFadeMask.colors = [
-            UIColor.clear.cgColor,
-            UIColor.black.withAlphaComponent(0.28).cgColor,
-            UIColor.black.cgColor,
-            UIColor.black.cgColor
-        ]
-        fadeContainer.layer.mask = topFadeMask
-        view.addSubview(fadeContainer)
+        // Keep the full scrolling surface behind the header. Masking this view
+        // would remove the text before the material could sample it.
+        view.addSubview(collectionView)
         NSLayoutConstraint.activate([
-            fadeContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            fadeContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            fadeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            fadeContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-
-        fadeContainer.addSubview(collectionView)
-        NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: fadeContainer.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: fadeContainer.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: fadeContainer.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: fadeContainer.bottomAnchor)
+            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
+            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
         dataSource = ChatLayoutDiffableDataSource<Int, TimelineItemID>(collectionView: collectionView, cellProvider: { [weak self] cv, indexPath, itemID in
@@ -517,33 +500,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
     }
 
-    private func updateTopFadeMask() {
-        let bounds = fadeContainer.bounds
-        guard bounds.width > 1, bounds.height > 1 else { return }
-        let safeTop = view.safeAreaInsets.top
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        topFadeMask.frame = bounds
-        if safeTop > 12 {
-            // Smoothly dissolve scrolled message text before it passes under the
-            // floating top bar & status bar while keeping the wallpaper unmasked.
-            let clearStop = max(0, min(0.95, (safeTop - 30) / bounds.height))
-            let midStop = max(clearStop, min(0.97, (safeTop - 10) / bounds.height))
-            let fullStop = max(midStop, min(0.99, (safeTop + 12) / bounds.height))
-            topFadeMask.locations = [
-                NSNumber(value: Double(clearStop)),
-                NSNumber(value: Double(midStop)),
-                NSNumber(value: Double(fullStop)),
-                NSNumber(value: 1.0)
-            ]
-        } else {
-            topFadeMask.locations = [0, 0, 0, 1]
-        }
-        CATransaction.commit()
-    }
-
     private func layoutTimelineBounds(width: CGFloat, height: CGFloat) {
-        updateTopFadeMask()
         let horizontalInset = max(21, floor((width - 720) / 2))
         let desiredInsets = UIEdgeInsets(top: 18, left: horizontalInset, bottom: 28, right: horizontalInset)
         if chatLayout.settings.additionalInsets != desiredInsets {
@@ -607,7 +564,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         guard isViewLoaded, collectionView.bounds.height > 1 else { return }
-        updateTopFadeMask()
         follow.performViewUpdate {
             let prevInset = lastAdjustedInset
             if collectionView.adjustedContentInset != prevInset {
@@ -1528,6 +1484,7 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
     let missingCount: Int
     let focus: String?
     let dockInset: CGFloat
+    let headerHeight: CGFloat
     let follow: TimelineFollow
     let env: TimelineEnvironmentSnapshot
     let onSheet: (MessageSheet) -> Void
@@ -1550,6 +1507,10 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: TimelineCollectionViewController, context: Context) {
         onControllerReady(controller)
         follow.performViewUpdate {
+            // Reserve the resting position without clipping scrolled cells.
+            if abs(controller.additionalSafeAreaInsets.top - headerHeight) > 0.5 {
+                controller.additionalSafeAreaInsets.top = headerHeight
+            }
             controller.update(
                 scene: scene,
                 meta: meta,
@@ -1575,6 +1536,7 @@ struct RippleTimeline: View {
     let lines: [RippleLine]
     let revision: Int
     let focus: String?
+    var headerHeight: CGFloat = 0
     @StateObject private var follow = TimelineFollow()
     @State private var sheet: MessageSheet?
     @State private var controllerRef = TimelineControllerRef()
@@ -1607,6 +1569,7 @@ struct RippleTimeline: View {
             missingCount: scene.missingImages.count,
             focus: focus,
             dockInset: dockInset,
+            headerHeight: headerHeight,
             follow: follow,
             env: env,
             onSheet: { sheet = $0 },

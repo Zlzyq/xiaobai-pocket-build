@@ -10,6 +10,10 @@ packages:
   MarkdownView:
     url: https://github.com/LiYanan2004/MarkdownView.git
     exactVersion: 3.1.0
+  # Link the same highlighter MarkdownView already uses, for the shared copy toolbar.
+  Highlightr:
+    url: https://github.com/raspu/Highlightr.git
+    exactVersion: 2.3.0
   Glur:
     url: https://github.com/joogps/Glur.git
     exactVersion: 2.1.2
@@ -44,6 +48,8 @@ targets:
     dependencies:
       - package: MarkdownView
         product: MarkdownView
+      - package: Highlightr
+        product: Highlightr
       - package: Glur
         product: Glur
       - package: Defaults
@@ -85,6 +91,8 @@ targets:
     dependencies:
       - package: MarkdownView
         product: MarkdownView
+      - package: Highlightr
+        product: Highlightr
       - package: Glur
         product: Glur
       - package: Defaults
