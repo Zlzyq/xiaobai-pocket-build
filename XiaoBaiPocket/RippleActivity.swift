@@ -44,6 +44,8 @@ struct RippleActivityState: Equatable {
     var manualExpanded: Bool?
     var openTool: String = ""
     var userToggledTool: Bool = false
+    var userToggledExpanded: Bool = false
+    var autoCollapsed: Bool = false
 }
 
 struct RippleActivityDetailPayload: Identifiable, Equatable {
@@ -226,15 +228,29 @@ struct RippleActivityView: View {
 
     private var state: RippleActivityState { externalState ?? localState }
 
-    // Explicit user control only: once expanded, steps stay open until the user
-    // taps to collapse them (no 5-second auto-collapse timer).
-    private var expanded: Bool { state.manualExpanded ?? (line.live && autoExpand) }
+    // Auto-expand live thinking while no answer text exists yet, then automatically
+    // collapse once the answer starts arriving or the turn finishes (unless the user
+    // explicitly tapped to re-open it).
+    private var expanded: Bool {
+        if let manual = state.manualExpanded { return manual }
+        return line.live && line.text.isEmpty && autoExpand
+    }
     private var openTool: String { state.openTool }
     private var steps: [RippleActivity.Tool] { activity.tools }
 
     private var heading: String {
         let count = steps.filter { $0.kind == nil || $0.kind == "tool" }.count
+        let thinkStep = steps.last(where: { $0.kind == "thinking" })
+        let stillThinking = line.live && line.text.isEmpty && thinkStep?.status == "running"
+        if stillThinking {
+            return "思考中…"
+        }
         let suffix = count > 0 ? " · \(count) 次工具调用" : ""
+        if thinkStep != nil && (!line.text.isEmpty || !line.live) {
+            let elapsed = thinkStep?.elapsed ?? ""
+            let base = elapsed.isEmpty ? "已思考" : "已思考 \(elapsed)"
+            return count > 0 ? "\(base)\(suffix)" : "\(base) · \(steps.count) 个步骤"
+        }
         return "\(steps.count) 个步骤" + suffix
     }
 
@@ -250,6 +266,7 @@ struct RippleActivityView: View {
         let opening = !expanded
         var next = state
         next.manualExpanded = opening
+        next.userToggledExpanded = true
         if !opening && !next.openTool.isEmpty {
             next.openTool = ""
             scene.send("toolInfo", line.id, "")
@@ -262,7 +279,10 @@ struct RippleActivityView: View {
 
     private func selectTool(_ key: String) {
         var next = state
-        if !key.isEmpty { next.manualExpanded = true }
+        if !key.isEmpty {
+            next.manualExpanded = true
+            next.userToggledExpanded = true
+        }
         next.openTool = key
         next.userToggledTool = true
         commit(next)
@@ -295,16 +315,33 @@ struct RippleActivityView: View {
                 }
                 .foregroundStyle(RippleInk.thought)
                 .onAppear {
-                    if onStateChange == nil && line.live && autoExpand && state.manualExpanded == nil {
+                    if onStateChange == nil && state.manualExpanded == nil {
                         var next = state
-                        next.manualExpanded = true
+                        if line.live && line.text.isEmpty && autoExpand {
+                            next.manualExpanded = true
+                        } else if (!line.text.isEmpty || !line.live) && !next.userToggledExpanded {
+                            next.manualExpanded = false
+                            next.openTool = ""
+                            next.autoCollapsed = true
+                        }
                         commit(next)
                     }
                 }
                 .onValueChange(of: line.live) { live in
-                    if onStateChange == nil && live && autoExpand && state.manualExpanded == nil {
+                    if onStateChange == nil && !live && !state.userToggledExpanded {
                         var next = state
-                        next.manualExpanded = true
+                        next.manualExpanded = false
+                        next.openTool = ""
+                        next.autoCollapsed = true
+                        commit(next)
+                    }
+                }
+                .onValueChange(of: line.text.isEmpty) { isEmpty in
+                    if onStateChange == nil && !isEmpty && !state.userToggledExpanded {
+                        var next = state
+                        next.manualExpanded = false
+                        next.openTool = ""
+                        next.autoCollapsed = true
                         commit(next)
                     }
                 }

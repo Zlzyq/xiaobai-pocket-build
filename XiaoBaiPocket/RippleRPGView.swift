@@ -1,3 +1,4 @@
+import Defaults
 import SwiftUI
 import UIKit
 
@@ -33,6 +34,8 @@ private enum RPGCharacterTab: String, CaseIterable {
 
     @State private var sheet: RPGSheet?
     @State private var showMaterials = false
+    @State private var showAIConfig = false
+    @Default(.rpgAIConfig) private var aiConfig
     @State private var inspectedItem: RPGInspectTarget?
     @State private var customBackdrop: Data? = nil
     @State private var charTab: RPGCharacterTab = .stats
@@ -87,6 +90,11 @@ private enum RPGCharacterTab: String, CaseIterable {
         .sheet(item: $sheet) { active in
             sheetContent(active)
         }
+        .sheet(isPresented: $showAIConfig) {
+            RippleModuleAIConfigSheet(kind: .rpg, serverOrigin: scene.meta?.serverOrigin ?? "") { updated in
+                model.syncAIConfig(updated.jsonString())
+            }
+        }
         .sheet(isPresented: $showMaterials) {
             RippleMaterialStudioSheet(
                 isTavern: false,
@@ -111,6 +119,7 @@ private enum RPGCharacterTab: String, CaseIterable {
         .onValueChange(of: d.scope) { _ in
             composing = false
             followsEnd = true
+            model.syncAIConfig(aiConfig.jsonString())
         }
         .onValueChange(of: model.rollCount) { _ in
             localSpinToken += 1
@@ -176,6 +185,9 @@ private enum RPGCharacterTab: String, CaseIterable {
             } trailing: {
                 if isHome {
                     HStack(spacing: 6) {
+                        PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "跑团 AI 预设与思考") {
+                            showAIConfig = true
+                        }
                         PhoneGlassIconButton(systemImage: "paintpalette", label: "材质与氛围工坊") {
                             showMaterials = true
                         }
@@ -185,14 +197,17 @@ private enum RPGCharacterTab: String, CaseIterable {
                     }
                 } else if isChat {
                     HStack(spacing: 6) {
-                        PhoneGlassIconButton(systemImage: "paintpalette", label: "材质与骰子工坊") {
-                            showMaterials = true
+                        PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "跑团 AI 预设与思考") {
+                            showAIConfig = true
                         }
                         PhoneGlassIconButton(systemImage: "backpack", label: "角色卡与背包") {
                             charTab = .bag
                             sheet = .character
                         }
                         Menu {
+                            Button {
+                                showMaterials = true
+                            } label: { Label("材质与骰子工坊", systemImage: "paintpalette") }
                             Button {
                                 charTab = .stats
                                 sheet = .character

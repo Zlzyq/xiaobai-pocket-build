@@ -1,5 +1,7 @@
 import SwiftUI
 import UIKit
+import Glur
+import SwiftUIIntrospect
 
 // Use native SF Symbols everywhere so icons stay crisp, uniform, and Dynamic-Type scaled.
 enum RippleGlyph: String, CaseIterable {
@@ -313,7 +315,7 @@ private struct RippleHeaderGlassModifier<S: InsettableShape>: ViewModifier {
                     content
                         .glassEffect(interactive ? .clear.interactive() : .clear, in: shape)
                         .background(
-                            (scheme == .dark ? Color.black.opacity(0.16) : Color.white.opacity(0.28)),
+                            (scheme == .dark ? Color.black.opacity(0.36) : Color.white.opacity(0.56)),
                             in: shape
                         )
                 }
@@ -365,16 +367,17 @@ struct RippleTopFadeBackdrop: View {
             )
             .padding(.bottom, -18)
         } else {
-            let tintTop: Double = style == .frosted ? 0.72 : (style == .minimal ? 0.28 : 0.48)
+            let tintTop: Double = style == .frosted ? 0.92 : (style == .minimal ? 0.52 : 0.78)
             let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
-            let tail: CGFloat = style == .minimal ? -24 : -20
+            let tail: CGFloat = style == .minimal ? -28 : -32
             ZStack {
                 Rectangle().fill(material)
-                    .opacity(style == .minimal ? 0.62 : (style == .frosted ? 0.96 : 0.86))
+                    .opacity(style == .minimal ? 0.78 : (style == .frosted ? 0.98 : 0.94))
                 LinearGradient(
                     stops: [
                         .init(color: RippleInk.canvas.opacity(tintTop), location: 0),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.42), location: 0.58),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.62), location: 0.55),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.22), location: 0.80),
                         .init(color: RippleInk.canvas.opacity(0), location: 1)
                     ],
                     startPoint: .top,
@@ -385,8 +388,8 @@ struct RippleTopFadeBackdrop: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black.opacity(0.92), location: 0.54),
-                        .init(color: .black.opacity(0.36), location: 0.82),
+                        .init(color: .black.opacity(0.96), location: 0.60),
+                        .init(color: .black.opacity(0.42), location: 0.84),
                         .init(color: .clear, location: 1)
                     ],
                     startPoint: .top,
@@ -664,17 +667,32 @@ extension View {
         #endif
     }
 
-    // Opt into iOS 26/27 Liquid Glass soft scroll-edge transitions when available.
+    // Opt into iOS 26/27 Liquid Glass soft scroll-edge transitions when available,
+    // and wire SwiftUIIntrospect (siteline/swiftui-introspect) for reliable UIKit
+    // UIScrollView keyboardDismissMode & topEdgeEffect across iOS 16–27.
     @ViewBuilder func rippleScrollEdge() -> some View {
+        let base = self.introspect(.scrollView, on: .iOS(.v16...)) { scrollView in
+            scrollView.keyboardDismissMode = .interactive
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                scrollView.topEdgeEffect.style = .soft
+            }
+            #endif
+        }
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            scrollEdgeEffectStyle(.soft, for: .all)
+            base.scrollEdgeEffectStyle(.soft, for: .all)
         } else {
-            self
+            base
         }
         #else
-        self
+        base
         #endif
+    }
+
+    // Progressive Metal-shader blur powered by joogps/Glur (public API product only).
+    @ViewBuilder func rippleGlurBottom(radius: CGFloat = 10, offset: CGFloat = 0.45, interpolation: CGFloat = 0.45) -> some View {
+        self.glur(radius: radius, offset: offset, interpolation: interpolation, direction: .down, noise: 0.04, drawingGroup: true)
     }
 
     @ViewBuilder func rippleScrollBounceBasedOnSize() -> some View {

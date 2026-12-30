@@ -1360,6 +1360,7 @@ private struct DSHThinkingPill: View {
 
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
+    @State private var userToggled = false
 
     private var brandBlue: Color {
         scheme == .dark ? Color(red: 0.50, green: 0.60, blue: 1.0) : Color(red: 0.30, green: 0.42, blue: 1.0)
@@ -1380,6 +1381,7 @@ private struct DSHThinkingPill: View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 RippleHaptic.selection()
+                userToggled = true
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) {
                     expanded.toggle()
                 }
@@ -1441,8 +1443,19 @@ private struct DSHThinkingPill: View {
                 }
             }
         }
+        .onValueChange(of: active) { thinking in
+            if !thinking && !userToggled {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                    expanded = false
+                }
+            }
+        }
         .onValueChange(of: streaming) { live in
-            if !live { expanded = false }
+            if !live && !userToggled {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                    expanded = false
+                }
+            }
         }
     }
 
@@ -1463,6 +1476,7 @@ private struct DSHToolRow: View {
     let tool: PhoneItem
     @Environment(\.colorScheme) private var scheme
     @State private var expanded = false
+    @State private var userToggled = false
 
     private var iconAndTint: (String, Color) {
         let name = (tool.toolName ?? tool.name).lowercased()

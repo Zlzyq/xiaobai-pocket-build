@@ -1,3 +1,4 @@
+import Defaults
 import PhotosUI
 import CoreTransferable
 import UniformTypeIdentifiers
@@ -14,6 +15,8 @@ struct RippleSettings: View {
     @Environment(\.dismiss) private var dismiss
     @State private var locking = false
     @State private var about = false
+    @Default(.voiceTapToHandsFree) private var tapToHandsFree
+    @State private var activeAIModule: RippleAIModuleKind?
     @State private var notificationsDenied = false
     @Environment(\.scenePhase) private var phase
     @AppStorage("ripple.voice.release") private var releaseSends = true
@@ -90,6 +93,17 @@ struct RippleSettings: View {
                             rpgEntry
                             researchEntry
                         }
+                        Section("跑团与探索 AI 预设") {
+                            ForEach(RippleAIModuleKind.allCases) { kind in
+                                Button {
+                                    RippleHaptic.selection()
+                                    activeAIModule = kind
+                                } label: {
+                                    rowLabel(kind.shortTitle + " AI 参数", kind.icon, Defaults[kind.defaultsKey].effortLabel)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                     Section {
                         diagnosticsAndAbout
@@ -134,6 +148,9 @@ struct RippleSettings: View {
                     }
                     .accessibilityLabel("更多设置")
                 }
+            }
+            .sheet(item: $activeAIModule) { kind in
+                RippleModuleAIConfigSheet(kind: kind, serverOrigin: scene.meta?.serverOrigin ?? "")
             }
             .alert("Ripple", isPresented: $about) {
                 Button("完成", role: .cancel) {}
@@ -295,6 +312,10 @@ struct RippleSettings: View {
         .tint(Color(uiColor: .systemGreen))
         .accessibilityIdentifier("ripple.settings.voiceCall")
         speechRecognitionSettings
+        Toggle(isOn: $tapToHandsFree) {
+            rowLabel("轻点保持录音", "hand.tap")
+        }
+        .tint(Color(uiColor: .systemGreen))
         Toggle(isOn: $releaseSends) {
             rowLabel("语音松手发送", "waveform")
         }
@@ -434,6 +455,20 @@ struct RippleSettings: View {
                 }
             }.navigationTitle("数据控制")
         } label: { rowLabel("数据控制", "hand.raised") }
+        NavigationLink {
+            RippleDSHWorkspacePicker(
+                serverOrigin: meta.serverOrigin ?? "",
+                currentWorkspaceTitle: meta.title
+            ) { wsID, _, inNew in
+                if inNew {
+                    scene.send("selectWorkspace", wsID, "new")
+                } else {
+                    scene.send("selectWorkspace", wsID)
+                }
+            }
+        } label: {
+            rowLabel("DSH 工作目录", "folder.badge.gearshape")
+        }
         NavigationLink {
             RippleVaultPicker(serverOrigin: meta.serverOrigin ?? "")
         } label: {
@@ -1166,7 +1201,8 @@ private struct RippleVaultPicker: View {
     private func loadDirectories(path: String) async {
         loading = true
         defer { loading = false }
-        let items = path.isEmpty ? [] : [URLQueryItem(name: "path", value: path)]
+        var items = [URLQueryItem(name: "all", value: "1")]
+        if !path.isEmpty { items.append(URLQueryItem(name: "path", value: path)) }
         guard let url = endpoint("/api/dsh/directories", query: items),
               let req = await makeSessionRequest(url: url) else {
             error = "当前未连接到电脑服务"

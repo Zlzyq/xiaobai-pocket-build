@@ -165,6 +165,19 @@ struct PhonePage: Decodable {
         Task { await run(op, key: key, option: option, text: text) }
     }
 
+    /// Pushes module AI config to the JS bridge without disturbing active poll/turn serials.
+    func syncAIConfig(_ json: String) {
+        guard !ended, ["rpg", "tavern", "research"].contains(route.kind) else { return }
+        let payload: [String: Any] = [
+            "kind": route.kind,
+            "owner": route.id.uuidString,
+            "op": "aiConfig",
+            "text": json,
+            "ticket": UUID().uuidString
+        ]
+        Task { [scene] in _ = try? await scene.requestPhone(payload) }
+    }
+
     func observe() async {
         waiting = true
         await run("begin", key: route.target)

@@ -1,3 +1,4 @@
+import Defaults
 import SwiftUI
 import UIKit
 
@@ -10,6 +11,8 @@ import UIKit
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var depth = "deep"
+    @State private var showAIConfig = false
+    @Default(.researchAIConfig) private var aiConfig
     @State private var activeSources: [PhoneItem]?
     @State private var expandedSteps = Set<String>()
     @State private var searchQuery = ""
@@ -64,6 +67,11 @@ import UIKit
         }
         .rippleSafeAreaBar(edge: .top) { headerBar }
         .safeAreaInset(edge: .bottom, spacing: 0) { composerDock }
+        .sheet(isPresented: $showAIConfig) {
+            RippleModuleAIConfigSheet(kind: .research, serverOrigin: scene.meta?.serverOrigin ?? "") { updated in
+                model.syncAIConfig(updated.jsonString())
+            }
+        }
         .sheet(isPresented: Binding(get: { activeSources != nil }, set: { if !$0 { activeSources = nil } })) {
             sourcesSheet(activeSources ?? [])
         }
@@ -71,6 +79,7 @@ import UIKit
             composing = false
             followsEnd = true
             searchQuery = ""
+            model.syncAIConfig(aiConfig.jsonString())
         }
     }
 
@@ -127,6 +136,9 @@ import UIKit
         } trailing: {
             if isChat {
                 HStack(spacing: 6) {
+                    PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "研究 AI 预设与思考") {
+                        showAIConfig = true
+                    }
                     if d.hasMore == true {
                         // ShareLink only sees the sections currently loaded on the phone.
                         Menu {
@@ -147,6 +159,10 @@ import UIKit
                     PhoneGlassIconButton(systemImage: "square.and.pencil", label: "新建研究") {
                         model.action("home")
                     }
+                }
+            } else {
+                PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "研究 AI 预设与思考") {
+                    showAIConfig = true
                 }
             }
         }

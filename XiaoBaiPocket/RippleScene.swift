@@ -542,6 +542,8 @@ struct RippleCropPayload: Identifiable {
     }
 
     var phoneTransport: (([String: Any]) async throws -> String)?
+    /// Direct hardware mic cutoff called on finger lift before any JS round-trip.
+    var stopVoiceNow: ((Bool) -> Void)?
     func openPhone(_ kind: String, target: String = "") {
         guard !local, let meta, meta.phoneViews == true,
               meta.recording == false, meta.finishing != true,

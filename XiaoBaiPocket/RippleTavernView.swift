@@ -1,3 +1,4 @@
+import Defaults
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -79,6 +80,8 @@ private struct TavernEditTarget: Identifiable {
     @AppStorage(RippleMaterialPack.tavernHintsKey) private var showReplyHints = true
     @State private var useSerif = true
     @State private var showMaterials = false
+    @State private var showAIConfig = false
+    @Default(.tavernAIConfig) private var aiConfig
     @State private var customBackdrop: Data? = nil
 
     @State private var homeSection: TavernHomeSection = .shelf
@@ -164,6 +167,11 @@ private struct TavernEditTarget: Identifiable {
         }
         .rippleSafeAreaBar(edge: .top) { headerBar }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
+        .sheet(isPresented: $showAIConfig) {
+            RippleModuleAIConfigSheet(kind: .tavern, serverOrigin: scene.meta?.serverOrigin ?? "") { updated in
+                model.syncAIConfig(updated.jsonString())
+            }
+        }
         .sheet(isPresented: $stageOpen) { stageSheet }
         .sheet(isPresented: $showMaterials) {
             RippleMaterialStudioSheet(
@@ -204,6 +212,7 @@ private struct TavernEditTarget: Identifiable {
             followsEnd = true
             greetingIndex = 0
             searchText = ""
+            model.syncAIConfig(aiConfig.jsonString())
             if let p = d.persona {
                 personaName = p.name?.isEmpty == false ? (p.name ?? "旅人") : "旅人"
                 personaBio = p.bio ?? ""
@@ -286,6 +295,9 @@ private struct TavernEditTarget: Identifiable {
         } trailing: {
             if isHome {
                 HStack(spacing: 6) {
+                    PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "酒馆 AI 预设与思考") {
+                        showAIConfig = true
+                    }
                     PhoneGlassIconButton(systemImage: "paintpalette", label: "酒馆材质工坊") {
                         showMaterials = true
                     }
@@ -295,8 +307,8 @@ private struct TavernEditTarget: Identifiable {
                 }
             } else if isChat {
                 HStack(spacing: 6) {
-                    PhoneGlassIconButton(systemImage: "paintpalette", label: "酒馆材质工坊") {
-                        showMaterials = true
+                    PhoneGlassIconButton(systemImage: "sparkles", label: "酒馆 AI 预设与思考") {
+                        showAIConfig = true
                     }
                     PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "舞台与备忘") {
                         memoryDraft = d.memory ?? ""
@@ -1273,6 +1285,18 @@ private struct TavernEditTarget: Identifiable {
                             .pickerStyle(.segmented)
                             Toggle("立绘氛围底图", isOn: $showBackdrop)
                             Toggle("中文小说首行缩进", isOn: $indentParagraphs)
+                            Button {
+                                stageOpen = false
+                                showMaterials = true
+                            } label: {
+                                Label("材质与氛围工坊", systemImage: "paintpalette")
+                            }
+                            Button {
+                                stageOpen = false
+                                showAIConfig = true
+                            } label: {
+                                Label("AI 模型、预设与思考参数", systemImage: "sparkles")
+                            }
                         }
 
                     case .memory:

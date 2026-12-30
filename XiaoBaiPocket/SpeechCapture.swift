@@ -49,10 +49,18 @@ final class SpeechCapture {
     private let serverOrigin: () -> URL?
     private let output: Output
     private var current: Turn?
+    // Guard against stop/cancel arriving on the queue before start/authorize finishes.
+    private var stoppedIDs: [String] = []
     private var resetObserver: NSObjectProtocol?
 
-    private static let cloudTimeoutSeconds: Double = 8.0
-    private static let localTimeoutSeconds: Double = 6.0
+    private static let cloudTimeoutSeconds: Double = 6.0
+    private static let localTimeoutSeconds: Double = 5.0
+
+    private func markStopped(_ id: String) {
+        guard !id.isEmpty, !stoppedIDs.contains(id) else { return }
+        stoppedIDs.append(id)
+        if stoppedIDs.count > 32 { stoppedIDs.removeFirst(stoppedIDs.count - 32) }
+    }
 
     init(serverOrigin: @escaping () -> URL? = { nil }, output: @escaping Output) {
         self.serverOrigin = serverOrigin
@@ -78,6 +86,10 @@ final class SpeechCapture {
         let origin = serverOrigin()
         queue.async { [weak self] in
             guard let self else { return }
+            if self.stoppedIDs.contains(id) {
+                self.output("__onNativeSpeechEnd", true, id)
+                return
+            }
             if let old = self.current { self.dispose(old) }
             let turn = Turn(id: id, locale: locale, mode: mode, serverOrigin: origin)
             self.current = turn
@@ -86,7 +98,7 @@ final class SpeechCapture {
     }
 
     private func authorize(_ turn: Turn) {
-        guard current === turn, !turn.ending else { return }
+        guard current === turn, !turn.ending, !stoppedIDs.contains(turn.id) else { return }
         let cloudCapable = turn.mode == .cloud && turn.serverOrigin != nil
 
         // Request Speech permission only when local Apple recognition is required;
@@ -132,7 +144,7 @@ final class SpeechCapture {
     }
 
     private func beginRecording(_ turn: Turn) {
-        guard current === turn, !turn.ending else { return }
+        guard current === turn, !turn.ending, !stoppedIDs.contains(turn.id) else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             #if compiler(>=6.2)
@@ -186,45 +198,67 @@ final class SpeechCapture {
         }
     }
 
+    /// Stops whichever recording is currently active right away (zero JS round-trip).
+    func stopCurrentImmediately(cancel: Bool) {
+        queue.async { [weak self] in
+            guard let self, let turn = self.current else { return }
+            self.markStopped(turn.id)
+            if cancel {
+                self.output("__onNativeSpeechEnd", true, turn.id)
+                self.dispose(turn)
+                return
+            }
+            self.finishRecording(turn)
+        }
+    }
+
     func stop(id: String, cancel: Bool) {
         queue.async { [weak self] in
-            guard let self, let turn = self.current, turn.id == id else { return }
+            guard let self else { return }
+            self.markStopped(id)
+            guard let turn = self.current, turn.id == id else { return }
             if cancel {
+                self.output("__onNativeSpeechEnd", true, turn.id)
                 self.dispose(turn)
                 return
             }
-            guard !turn.ending else { return }
-            turn.ending = true
-            turn.stopMeter()
+            self.finishRecording(turn)
+        }
+    }
 
-            let duration = turn.recorder?.currentTime ?? 0
-            turn.recorder?.stop()
-            turn.recorder = nil
-            self.releaseSession(turn)
+    private func finishRecording(_ turn: Turn) {
+        guard !turn.ending else { return }
+        turn.ending = true
+        turn.stopMeter()
 
-            guard let fileURL = turn.audioURL, duration >= 0.22 else {
-                self.output("__onNativeSpeechError", "", turn.id)
-                self.dispose(turn)
-                return
-            }
-            turn.audioURL = nil // Ownership transferred to transcribeTask.
+        let duration = turn.recorder?.currentTime ?? 0
+        turn.recorder?.stop()
+        turn.recorder = nil
+        releaseSession(turn)
+        output("__onNativeSpeechEnd", true, turn.id)
 
-            let mode = turn.mode
-            let origin = turn.serverOrigin
-            let localeID = turn.locale
-            turn.transcribeTask = Task.detached(priority: .userInitiated) { [weak self] in
-                defer { try? FileManager.default.removeItem(at: fileURL) }
-                let text = await Self.transcribe(fileURL: fileURL, localeID: localeID, mode: mode, origin: origin)
-                guard !Task.isCancelled, let self else { return }
-                self.queue.async {
-                    guard self.current === turn else { return }
-                    if let text, !text.isEmpty {
-                        self.output("__onNativeSpeechFinal", text, turn.id)
-                    } else {
-                        self.output("__onNativeSpeechError", "", turn.id)
-                    }
-                    self.dispose(turn)
+        guard let fileURL = turn.audioURL, duration >= 0.22 else {
+            output("__onNativeSpeechError", "", turn.id)
+            dispose(turn)
+            return
+        }
+        turn.audioURL = nil // Ownership transferred to transcribeTask.
+
+        let mode = turn.mode
+        let origin = turn.serverOrigin
+        let localeID = turn.locale
+        turn.transcribeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let text = await Self.transcribe(fileURL: fileURL, localeID: localeID, mode: mode, origin: origin)
+            guard !Task.isCancelled, let self else { return }
+            self.queue.async {
+                guard self.current === turn else { return }
+                if let text, !text.isEmpty {
+                    self.output("__onNativeSpeechFinal", text, turn.id)
+                } else {
+                    self.output("__onNativeSpeechError", "", turn.id)
                 }
+                self.dispose(turn)
             }
         }
     }

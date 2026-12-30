@@ -1,4 +1,7 @@
 import AVFoundation
+import Defaults
+import DSWaveformImage
+import DSWaveformImageViews
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -145,6 +148,8 @@ struct RippleChat: View {
     @State private var dockHeight: CGFloat = 0
     @State private var sharePayload: RippleShareText?
     @State private var handsFreeVoice = false
+    @State private var voiceFinishingLocal = false
+    @State private var workspaceSheet = false
     @State private var handsFreeGuard: Task<Void, Never>?
     @State private var camera = false
     @State private var importer = false
@@ -261,12 +266,17 @@ struct RippleChat: View {
                             meta: meta,
                             meter: scene.meter,
                             handsFree: handsFreeVoice,
+                            finishingOverride: voiceFinishingLocal,
                             onCancel: {
                                 handsFreeVoice = false
+                                voiceFinishingLocal = false
+                                scene.stopVoiceNow?(true)
                                 scene.send("voice", "cancel")
                             },
                             onFinish: {
                                 handsFreeVoice = false
+                                voiceFinishingLocal = true
+                                scene.stopVoiceNow?(false)
                                 scene.send("voice", "end")
                             }
                         )
@@ -295,8 +305,9 @@ struct RippleChat: View {
                     if active {
                         handsFreeGuard?.cancel()
                         handsFreeGuard = nil
-                    } else if handsFreeVoice {
-                        handsFreeVoice = false
+                    } else {
+                        voiceFinishingLocal = false
+                        if handsFreeVoice { handsFreeVoice = false }
                     }
                 }
                 .onValueChange(of: handsFreeVoice) { enabled in
@@ -318,10 +329,12 @@ struct RippleChat: View {
                     importer = false
                     camera = false
                     importError = ""
+                    voiceFinishingLocal = false
                     handsFreeGuard?.cancel()
                     handsFreeGuard = nil
                     if handsFreeVoice {
                         handsFreeVoice = false
+                        scene.stopVoiceNow?(true)
                         scene.send("voice", "cancel")
                     }
                 }
@@ -359,6 +372,28 @@ struct RippleChat: View {
                         openRpg: { pendingFeature = "rpg" },
                         openResearch: { pendingFeature = "research" }
                     )
+                }
+                .sheet(isPresented: $workspaceSheet) {
+                    NavigationStack {
+                        RippleDSHWorkspacePicker(
+                            serverOrigin: meta.serverOrigin ?? "",
+                            currentWorkspaceTitle: meta.title
+                        ) { wsID, _, inNew in
+                            if inNew {
+                                scene.send("selectWorkspace", wsID, "new")
+                                workspaceSheet = false
+                            } else {
+                                scene.send("selectWorkspace", wsID)
+                            }
+                        }
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { workspaceSheet = false }
+                            }
+                        }
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
                 }
                 .fullScreenCover(item: $scene.phone) { route in
                     RipplePhoneView(scene: scene, route: route).id(route.id)
@@ -422,8 +457,12 @@ struct RippleChat: View {
                     )
                 }
                 .onValueChange(of: scenePhase) { phase in
-                    if phase != .active && handsFreeVoice {
-                        handsFreeVoice = false
+                    if phase != .active {
+                        voiceFinishingLocal = false
+                        if handsFreeVoice {
+                            handsFreeVoice = false
+                        }
+                        scene.stopVoiceNow?(true)
                         scene.send("voice", "cancel")
                     }
                     if phase == .background && call.isActive {
@@ -489,6 +528,7 @@ struct RippleChat: View {
                 input: scene.input,
                 meta: meta,
                 handsFreeVoice: $handsFreeVoice,
+                voiceFinishingLocal: $voiceFinishingLocal,
                 reading: readingImport || importer,
                 importError: $importError,
                 onPick: pickAttachment,
@@ -681,7 +721,7 @@ struct RippleChat: View {
                             }
                         }
                         Divider()
-                        RippleModeMenu(scene: scene, meta: meta)
+                        RippleModeMenu(scene: scene, meta: meta, onOpenWorkspace: { workspaceSheet = true })
                     } label: {
                         RippleIcon(.more, 22)
                             .frame(width: 44, height: 44)
@@ -896,6 +936,7 @@ private struct RippleModeMenu: View {
     let scene: RippleScene
     let meta: RippleMeta
     var showModes = true
+    var onOpenWorkspace: (() -> Void)? = nil
     var body: some View {
         if showModes && meta.phoneModes.count > 1 {
             Picker("模式", selection: Binding(get: { meta.mode }, set: { scene.send("switch", $0) })) {
@@ -906,6 +947,11 @@ private struct RippleModeMenu: View {
             }.pickerStyle(.inline)
         }
         if meta.desktop {
+            if let onOpenWorkspace {
+                Button(action: onOpenWorkspace) {
+                    Label("工作目录", systemImage: "folder")
+                }
+            }
             Button { scene.send("tap", "empty-dsh-preset-chip") } label: {
                 RippleLabel("预设 · " + (meta.preset ?? "选择预设"), .layers)
             }.disabled(meta.saving == true)
@@ -983,11 +1029,13 @@ private struct RippleDock: View {
     @ObservedObject var input: RippleInput
     let meta: RippleMeta
     @Binding var handsFreeVoice: Bool
+    @Binding var voiceFinishingLocal: Bool
     let reading: Bool
     @Binding var importError: String
     let onPick: (String) -> Void
     let onPreviewAttachment: (RippleOption) -> Void
     let onRetryImport: () -> Void
+    @Default(.voiceTapToHandsFree) private var tapToHandsFree
     @State private var tray = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var touching = false
@@ -1204,23 +1252,29 @@ private struct RippleDock: View {
         touching = false
         cancel = false
         pressStartedAt = nil
+        voiceFinishingLocal = !abort
+        // Cut microphone hardware immediately before any WKWebView JS round-trip.
+        scene.stopVoiceNow?(abort)
         scene.send("voice", abort ? "cancel" : "end")
     }
 
     private var microphone: some View {
         let activeColor = cancel ? Color.red : (meta.isChromaticAccent ? meta.tint : RippleInk.accent)
-        return RippleIcon(meta.recording ? .micFilled : .mic, 22).target
-            .foregroundStyle(meta.recording ? activeColor : RippleInk.subdued)
-            .background(meta.recording ? activeColor.opacity(0.16) : .clear, in: Circle())
+        return RippleIcon(meta.recording && !voiceFinishingLocal ? .micFilled : .mic, 22).target
+            .foregroundStyle(meta.recording && !voiceFinishingLocal ? activeColor : RippleInk.subdued)
+            .background(meta.recording && !voiceFinishingLocal ? activeColor.opacity(0.16) : .clear, in: Circle())
             .accessibilityIdentifier("ripple.mic")
-            .accessibilityLabel(handsFreeVoice ? "结束自主语音输入" : "轻点自主语音，或按住说话")
+            .accessibilityLabel(handsFreeVoice ? "结束自主语音输入" : (tapToHandsFree ? "轻点保持录音，或按住说话" : "按住说话，松手立即停止"))
             .accessibilityAddTraits(.isButton)
             .accessibilityAction(named: meta.recording ? "结束并转写" : "开始说话") {
                 if meta.recording {
                     handsFreeVoice = false
+                    voiceFinishingLocal = true
+                    scene.stopVoiceNow?(false)
                     scene.send("voice", "end")
                 } else {
                     handsFreeVoice = true
+                    voiceFinishingLocal = false
                     scene.send("voice", "start")
                 }
             }
@@ -1230,6 +1284,7 @@ private struct RippleDock: View {
                     if handsFreeVoice && meta.recording { return }
                     if !touching {
                         touching = true
+                        voiceFinishingLocal = false
                         pressStartedAt = Date()
                         input.field.closeTray()
                         input.field.endEditing(true)
@@ -1244,14 +1299,16 @@ private struct RippleDock: View {
                 .onEnded { gesture in
                     if handsFreeVoice && meta.recording {
                         handsFreeVoice = false
+                        voiceFinishingLocal = true
+                        scene.stopVoiceNow?(false)
                         scene.send("voice", "end")
                         return
                     }
                     let elapsed = pressStartedAt.map { Date().timeIntervalSince($0) } ?? 0
                     let moved = hypot(gesture.translation.width, gesture.translation.height)
                     pressStartedAt = nil
-                    if elapsed < 0.28 && moved < 14 && !cancel {
-                        // Quick tap switches seamlessly into hands-free autonomous voice input.
+                    if tapToHandsFree && elapsed < 0.28 && moved < 14 && !cancel {
+                        // Only enter hands-free mode when explicitly enabled in Settings.
                         touching = false
                         cancel = false
                         handsFreeVoice = true
@@ -1631,13 +1688,17 @@ private struct RippleRecording: View {
     let meta: RippleMeta
     @ObservedObject var meter: RippleMeter
     var handsFree = false
+    var finishingOverride = false
     var onCancel: (() -> Void)? = nil
     var onFinish: (() -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var waveSamples: [Float] = Array(repeating: 0.08, count: 36)
+
+    private var isFinishing: Bool { finishingOverride || meta.finishing == true }
 
     private var caption: String {
         if meta.cancel { return "松手取消" }
-        if meta.finishing == true { return "正在转写…" }
+        if isFinishing { return "已松手，正在转写…" }
         if handsFree {
             if meta.voiceReady == false { return "正在连接麦克风…" }
             return meta.voiceSend == true ? "正在聆听，点完成发送" : "正在聆听，点完成填入草稿"
@@ -1673,7 +1734,13 @@ private struct RippleRecording: View {
                                 .lineLimit(h < 300 ? 2 : 3).truncationMode(.head)
                                 .padding(.horizontal, 24).privacySensitive()
                         }
-                        wave.frame(width: min(360, geo.size.width * 0.72), height: h < 280 ? 24 : 48)
+                        if isFinishing && !meta.cancel {
+                            ProgressView()
+                                .tint(.white)
+                                .frame(height: h < 280 ? 24 : 48)
+                        } else {
+                            wave.frame(width: min(360, geo.size.width * 0.72), height: h < 280 ? 24 : 48)
+                        }
                         Text(caption).font(.subheadline.weight(.medium)).lineLimit(2).minimumScaleFactor(0.75)
                         if handsFree {
                             HStack(spacing: 48) {
@@ -1718,26 +1785,19 @@ private struct RippleRecording: View {
     }
 
     private var wave: some View {
-        let volume = reduceMotion ? 0.24 : sqrt(meter.level)
-        let color = meta.cancel ? RippleInk.voiceCancelWave : Color.white
-        let interval: TimeInterval? = ProcessInfo.processInfo.isLowPowerModeEnabled ? (1.0 / 30) : nil
-        return TimelineView(.animation(minimumInterval: interval, paused: reduceMotion)) { tick in
-            let phase = reduceMotion ? 0 : tick.date.timeIntervalSinceReferenceDate * 6
-            Canvas { context, size in
-                let step = size.width / 45
-                for n in 0..<45 {
-                    let t = Double(n) / 44
-                    let edge = sin(t * .pi)
-                    let shape = 0.35 + 0.65 * abs(sin(Double(n) * 1.71 + volume * 3 + phase))
-                    let amplitude = 0.08 + (0.2 + volume * 0.70) * shape * (0.35 + edge * 0.65)
-                    let height = size.height * CGFloat(amplitude)
-                    let rect = CGRect(x: step * (CGFloat(n) + 0.3), y: (size.height - height) / 2,
-                                      width: min(3, step * 0.42), height: height)
-                    context.fill(Path(roundedRect: rect, cornerRadius: 2),
-                                 with: .color(color.opacity(0.12 + 0.86 * edge)))
-                }
+        let color: UIColor = meta.cancel ? UIColor(RippleInk.voiceCancelWave) : .white
+        let config = Waveform.Configuration(
+            style: .striped(.init(color: color, width: 3, spacing: 3, lineCap: .round)),
+            damping: .init(percentage: 0.16, sides: .both)
+        )
+        return WaveformLiveCanvas(samples: waveSamples, configuration: config)
+            .onValueChange(of: meter.level) { next in
+                guard !isFinishing, !reduceMotion else { return }
+                let amp = Float(min(1.0, max(0.08, sqrt(next))))
+                if waveSamples.count >= 36 { waveSamples.removeFirst() }
+                waveSamples.append(amp)
             }
-        }.accessibilityHidden(true)
+            .accessibilityHidden(true)
     }
 }
 

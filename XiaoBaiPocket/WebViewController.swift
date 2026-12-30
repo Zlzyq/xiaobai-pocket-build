@@ -161,6 +161,11 @@ final class WebViewController: UIViewController {
             }
             return result
         }
+        ripple.stopVoiceNow = { [weak self] cancel in
+            guard let self else { return }
+            self.ripple.meter.captureID = ""
+            self.speech.stopCurrentImmediately(cancel: cancel)
+        }
         ripple.transfer = { [weak self] packet in
             guard let self, let url = self.webView.url,
                   RippleOrigin.matches(url, self.resolvedServerURL()) else { return false }
@@ -1453,9 +1458,9 @@ extension WebViewController: WKScriptMessageHandler {
             speech.start(id: captureId, locale: body["locale"] as? String ?? "zh-CN")
         case "stopSpeech", "cancelSpeech":
             guard let captureId = body["captureId"] as? String, !captureId.isEmpty else { return }
-            if type == "cancelSpeech", ripple.meter.captureID == captureId {
+            if ripple.meter.captureID == captureId {
                 ripple.meter.captureID = ""
-                ripple.meter.transcript = ""
+                if type == "cancelSpeech" { ripple.meter.transcript = "" }
             }
             speech.stop(id: captureId, cancel: type == "cancelSpeech")
 

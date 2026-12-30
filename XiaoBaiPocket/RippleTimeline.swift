@@ -335,6 +335,8 @@ private final class RippleTimelineCell: UICollectionViewCell {
 @MainActor
 private final class TimelineCollectionViewController: UIViewController, UICollectionViewDelegate, ChatLayoutDelegate, UIGestureRecognizerDelegate {
     private let chatLayout = CollectionViewChatLayout()
+    private let fadeContainer = UIView()
+    private let topFadeMask = CAGradientLayer()
     private(set) var collectionView: UICollectionView!
     private var dataSource: ChatLayoutDiffableDataSource<Int, TimelineItemID>!
 
@@ -368,6 +370,14 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var isProgrammaticScroll = false
     private var pendingReconfigureIDs = Set<TimelineItemID>()
     private var reconfigureScheduled = false
+    private var lastStreamCommitAt: CFTimeInterval = 0
+    private var pendingStreamFlush: DispatchWorkItem?
+    private var latestPendingStreamArgs: (
+        scene: RippleScene, meta: RippleMeta, lines: [RippleLine],
+        generation: Int, focus: String?, dockInset: CGFloat,
+        env: TimelineEnvironmentSnapshot,
+        onSheet: (MessageSheet) -> Void, onBlankTap: () -> Void
+    )?
     private var keyboardObserver: NSObjectProtocol?
 
     private var latestMeta: RippleMeta
@@ -400,7 +410,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
 
         chatLayout.settings.interItemSpacing = 12
         chatLayout.settings.interSectionSpacing = 0
-        chatLayout.settings.additionalInsets = UIEdgeInsets(top: 14, left: 21, bottom: 28, right: 21)
+        chatLayout.settings.additionalInsets = UIEdgeInsets(top: 18, left: 21, bottom: 28, right: 21)
         chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
         chatLayout.keepContentAtBottomOfVisibleArea = false
         chatLayout.processOnlyVisibleItemsOnAnimatedBatchUpdates = false
@@ -436,12 +446,29 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         blankTap.delegate = self
         collectionView.addGestureRecognizer(blankTap)
 
-        view.addSubview(collectionView)
+        fadeContainer.translatesAutoresizingMaskIntoConstraints = false
+        fadeContainer.backgroundColor = .clear
+        topFadeMask.colors = [
+            UIColor.clear.cgColor,
+            UIColor.black.withAlphaComponent(0.28).cgColor,
+            UIColor.black.cgColor,
+            UIColor.black.cgColor
+        ]
+        fadeContainer.layer.mask = topFadeMask
+        view.addSubview(fadeContainer)
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            fadeContainer.topAnchor.constraint(equalTo: view.topAnchor),
+            fadeContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            fadeContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            fadeContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        fadeContainer.addSubview(collectionView)
+        NSLayoutConstraint.activate([
+            collectionView.topAnchor.constraint(equalTo: fadeContainer.topAnchor),
+            collectionView.leadingAnchor.constraint(equalTo: fadeContainer.leadingAnchor),
+            collectionView.trailingAnchor.constraint(equalTo: fadeContainer.trailingAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: fadeContainer.bottomAnchor)
         ])
 
         dataSource = ChatLayoutDiffableDataSource<Int, TimelineItemID>(collectionView: collectionView, cellProvider: { [weak self] cv, indexPath, itemID in
@@ -474,6 +501,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     }
 
     deinit {
+        pendingStreamFlush?.cancel()
         if let keyboardObserver {
             NotificationCenter.default.removeObserver(keyboardObserver)
         }
@@ -489,10 +517,35 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
     }
 
-    private func layoutTimelineBounds(width: CGFloat, height: CGFloat) {
+    private func updateTopFadeMask() {
+        let bounds = fadeContainer.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let safeTop = view.safeAreaInsets.top
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topFadeMask.frame = bounds
+        if safeTop > 12 {
+            // Smoothly dissolve scrolled message text before it passes under the
+            // floating top bar & status bar while keeping the wallpaper unmasked.
+            let clearStop = max(0, min(0.95, (safeTop - 30) / bounds.height))
+            let midStop = max(clearStop, min(0.97, (safeTop - 10) / bounds.height))
+            let fullStop = max(midStop, min(0.99, (safeTop + 12) / bounds.height))
+            topFadeMask.locations = [
+                NSNumber(value: Double(clearStop)),
+                NSNumber(value: Double(midStop)),
+                NSNumber(value: Double(fullStop)),
+                NSNumber(value: 1.0)
+            ]
+        } else {
+            topFadeMask.locations = [0, 0, 0, 1]
+        }
+        CATransaction.commit()
+    }
 
+    private func layoutTimelineBounds(width: CGFloat, height: CGFloat) {
+        updateTopFadeMask()
         let horizontalInset = max(21, floor((width - 720) / 2))
-        let desiredInsets = UIEdgeInsets(top: 14, left: horizontalInset, bottom: 28, right: horizontalInset)
+        let desiredInsets = UIEdgeInsets(top: 18, left: horizontalInset, bottom: 28, right: horizontalInset)
         if chatLayout.settings.additionalInsets != desiredInsets {
             chatLayout.settings.additionalInsets = desiredInsets
         }
@@ -554,6 +607,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         guard isViewLoaded, collectionView.bounds.height > 1 else { return }
+        updateTopFadeMask()
         follow.performViewUpdate {
             let prevInset = lastAdjustedInset
             if collectionView.adjustedContentInset != prevInset {
@@ -638,6 +692,10 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
 
         if conversationChanged {
             appliedGeneration = generation
+            pendingStreamFlush?.cancel()
+            pendingStreamFlush = nil
+            latestPendingStreamArgs = nil
+            lastStreamCommitAt = 0
             activityStates.removeAll()
             fileNotices.removeAll()
             pagingAnchorLineID = nil
@@ -652,26 +710,34 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
         hadLines = !lines.isEmpty
 
-        // Auto-expand live steps and stream live thinking directly into view
-        // until the user explicitly toggles or the final answer begins arriving.
+        // Auto-expand live thinking while no answer text has arrived yet.
+        // The instant answer text starts streaming OR the turn finishes, auto-collapse
+        // BOTH the expanded thinking detail and the steps container (unless the user
+        // manually toggled it open).
         let autoExpand = UserDefaults.standard.object(forKey: "ripple.progress.expand") as? Bool ?? true
-        if autoExpand {
-            for line in lines where line.live {
-                guard let activity = line.activity else { continue }
-                var st = activityStates[line.id] ?? RippleActivityState()
-                if st.manualExpanded == nil {
+        for line in lines where line.activity != nil {
+            guard let activity = line.activity else { continue }
+            var st = activityStates[line.id] ?? RippleActivityState()
+            let hasAnswer = !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let shouldCollapse = !line.live || hasAnswer
+
+            if shouldCollapse {
+                if !st.autoCollapsed && !st.userToggledExpanded && !st.userToggledTool {
+                    st.manualExpanded = false
+                    st.openTool = ""
+                    st.autoCollapsed = true
+                }
+            } else if autoExpand {
+                if st.manualExpanded == nil && !st.userToggledExpanded {
                     st.manualExpanded = true
                 }
                 if !st.userToggledTool {
                     if let liveThink = activity.tools.last(where: { $0.kind == "thinking" && $0.status == "running" && !($0.input ?? "").isEmpty }) {
                         st.openTool = liveThink.id
-                    } else if !line.text.isEmpty && !st.openTool.isEmpty {
-                        // Answer text started arriving: auto-collapse thinking detail cleanly while keeping it 1 tap away.
-                        st.openTool = ""
                     }
                 }
-                activityStates[line.id] = st
             }
+            activityStates[line.id] = st
         }
         // Prune state for removed lines.
         let activeLineIDs = Set(lines.map(\.id))
@@ -757,6 +823,45 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
         let hasChanges = nextOrder != itemOrder || envChanged || nextOrder.contains { itemMap[$0] != nextMap[$0] }
 
+        // Coalesce pure streaming-token growth at ~85ms (~12Hz) so UICollectionView never
+        // runs 4x synchronous layoutIfNeeded() passes per token while still flushing the
+        // very first answer token and every structural transition immediately at 0ms.
+        if hasChanges, !envChanged, !insetChanged, focusTarget == nil, prependedAnchorID == nil,
+           nextOrder == itemOrder, let liveID,
+           let oldSig = itemMap[.message(liveID)], let newSig = nextMap[.message(liveID)],
+           !(oldSig.line?.text ?? "").isEmpty, !(newSig.line?.text ?? "").isEmpty,
+           oldSig.line?.live == true, newSig.line?.live == true,
+           oldSig.activityState == newSig.activityState,
+           oldSig.line?.text != newSig.line?.text {
+            let now = CACurrentMediaTime()
+            let remaining = 0.085 - (now - lastStreamCommitAt)
+            if remaining > 0.005 {
+                latestPendingStreamArgs = (scene, meta, lines, generation, focus, dockInset, env, onSheet, onBlankTap)
+                if pendingStreamFlush == nil {
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.pendingStreamFlush = nil
+                        guard let args = self.latestPendingStreamArgs else { return }
+                        self.latestPendingStreamArgs = nil
+                        self.follow.performViewUpdate {
+                            self.update(
+                                scene: args.scene, meta: args.meta, lines: args.lines,
+                                generation: args.generation, focus: args.focus, dockInset: args.dockInset,
+                                env: args.env, onSheet: args.onSheet, onBlankTap: args.onBlankTap
+                            )
+                        }
+                    }
+                    pendingStreamFlush = item
+                    DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: item)
+                }
+                return
+            }
+            lastStreamCommitAt = now
+        }
+        pendingStreamFlush?.cancel()
+        pendingStreamFlush = nil
+        latestPendingStreamArgs = nil
+
         if hasChanges {
             let checkFirstPage = follow.pinned && !follow.explicitFollow && !isUserInteracting &&
                 reply != nil && (reply?.id == follow.liveID || reply?.id == follow.finishingID)
@@ -775,9 +880,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                     self.itemMap = nextMap
                 })
                 self.collectionView.layoutIfNeeded()
-                for cell in self.collectionView.visibleCells {
-                    cell.layoutIfNeeded()
-                }
             }
             if guardProgrammatic { isProgrammaticScroll = false }
 
