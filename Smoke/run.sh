@@ -95,7 +95,7 @@ if test -s "$RESULTS/keyboard.csv"; then
   cat previews/keyboard.csv
 fi
 if [[ "${DSH_ONLY:-false}" == true ]]; then
-  for screen in b80-settings-on b80-settings-off b80-after-relaunch b79-modes b79-desktop dsh-home dsh-typing dsh-long dsh-busy dsh-files actions-dark actions-light select-text answer-skeleton answer-live share-retry; do test -s "$RESULTS/$screen.png"; done
+  for screen in b80-settings-on b80-settings-off b80-after-relaunch b79-modes b79-desktop b79-adventure b79-character b83-rpg-bag b83-materials dsh-home dsh-typing dsh-long dsh-busy dsh-files actions-dark actions-light select-text answer-skeleton answer-live share-retry; do test -s "$RESULTS/$screen.png"; done
   echo DSH_SMOKE_OK
   exit 0
 fi

@@ -73,6 +73,13 @@ private struct TavernEditTarget: Identifiable {
     @AppStorage("ripple.tavern.ink") private var inkRaw = TavernInkPalette.ember.rawValue
     @AppStorage("ripple.tavern.backdrop") private var showBackdrop = true
     @AppStorage("ripple.tavern.indent") private var indentParagraphs = false
+    @AppStorage(RippleMaterialPack.tavernStorageKey) private var packRaw = RippleMaterialPack.oakTavern.rawValue
+    @AppStorage(RippleMaterialPack.tavernTexIntensityKey) private var texIntensity = 0.44
+    @AppStorage(RippleMaterialPack.tavernSceneOpacityKey) private var sceneOpacity = 0.34
+    @AppStorage(RippleMaterialPack.tavernHintsKey) private var showReplyHints = true
+    @State private var useSerif = true
+    @State private var showMaterials = false
+    @State private var customBackdrop: Data? = nil
 
     @State private var homeSection: TavernHomeSection = .shelf
     @State private var cardTab: TavernCardTab = .greetings
@@ -95,9 +102,12 @@ private struct TavernEditTarget: Identifiable {
     private var isChat: Bool { d.page == "chat" }
     private var origin: String? { scene.meta?.serverOrigin }
     private var palette: TavernInkPalette { TavernInkPalette(rawValue: inkRaw) ?? .ember }
+    private var activePack: RippleMaterialPack {
+        (RippleMaterialPack(rawValue: packRaw) ?? .oakTavern).resolved(forSceneHint: d.title, isTavern: true)
+    }
 
     private var roseTint: Color {
-        scheme == .dark ? Color(red: 0.94, green: 0.62, blue: 0.74) : Color(red: 0.68, green: 0.22, blue: 0.42)
+        activePack.accentColor
     }
 
     private var characters: [PhoneItem] { d.items.filter { $0.group != "story" } }
@@ -141,29 +151,32 @@ private struct TavernEditTarget: Identifiable {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            ZStack {
-                RippleInk.canvas
-                if isChat && showBackdrop && !reduceTransparency, let art = d.art, !art.isEmpty {
-                    RipplePhoneArtwork(path: art, origin: origin, name: d.title ?? "", maxPixel: 520)
-                        .blur(radius: 34)
-                        .opacity(scheme == .dark ? 0.20 : 0.10)
-                    LinearGradient(
-                        colors: [
-                            RippleInk.canvas.opacity(scheme == .dark ? 0.52 : 0.72),
-                            RippleInk.canvas.opacity(scheme == .dark ? 0.80 : 0.88),
-                            RippleInk.canvas
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            RippleMaterialStageBackdrop(
+                pack: activePack,
+                sceneHint: d.title,
+                remoteArtPath: (isChat && showBackdrop) ? d.art : nil,
+                origin: origin,
+                isTavern: true,
+                texIntensity: texIntensity,
+                sceneOpacity: showBackdrop ? sceneOpacity : 0,
+                customBackdropData: customBackdrop
+            )
         }
         .rippleSafeAreaBar(edge: .top) { headerBar }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
         .sheet(isPresented: $stageOpen) { stageSheet }
+        .sheet(isPresented: $showMaterials) {
+            RippleMaterialStudioSheet(
+                isTavern: true,
+                sceneHint: d.title,
+                packRaw: $packRaw,
+                texIntensity: $texIntensity,
+                sceneOpacity: $sceneOpacity,
+                useSerif: $useSerif,
+                customBackdrop: $customBackdrop,
+                showTavernHints: $showReplyHints
+            )
+        }
         .sheet(item: $editTarget) { target in
             editMessageSheet(target)
         }
@@ -272,14 +285,24 @@ private struct TavernEditTarget: Identifiable {
             }
         } trailing: {
             if isHome {
-                PhoneGlassIconButton(systemImage: "plus", label: "导入 SillyTavern 人物卡", prominent: true) {
-                    importCard = true
+                HStack(spacing: 6) {
+                    PhoneGlassIconButton(systemImage: "paintpalette", label: "酒馆材质工坊") {
+                        showMaterials = true
+                    }
+                    PhoneGlassIconButton(systemImage: "plus", label: "导入 SillyTavern 人物卡", prominent: true) {
+                        importCard = true
+                    }
                 }
             } else if isChat {
-                PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "舞台与备忘") {
-                    memoryDraft = d.memory ?? ""
-                    stageTab = .session
-                    stageOpen = true
+                HStack(spacing: 6) {
+                    PhoneGlassIconButton(systemImage: "paintpalette", label: "酒馆材质工坊") {
+                        showMaterials = true
+                    }
+                    PhoneGlassIconButton(systemImage: "slider.horizontal.3", label: "舞台与备忘") {
+                        memoryDraft = d.memory ?? ""
+                        stageTab = .session
+                        stageOpen = true
+                    }
                 }
             }
         }
@@ -900,11 +923,14 @@ private struct TavernEditTarget: Identifiable {
                     .padding(.vertical, 6)
                 } else {
                     Text(formatTavernText(line.text))
-                        .font(.body)
+                        .font(.system(.body, design: useSerif ? .serif : .default))
                         .lineSpacing(7)
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .rippleTactileRounded(pack: activePack, radius: 18, texOpacity: texIntensity * 0.42)
                 }
 
                 // Character.ai / SillyTavern Swipe & Action Bar on last message
@@ -1082,6 +1108,33 @@ private struct TavernEditTarget: Identifiable {
                         PhoneDismissKeyboardPill(action: dismissKeyboard)
                     }
                     .padding(.horizontal, 4)
+                } else if showReplyHints && !d.running {
+                    let hints = tavernReplyHints()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(hints.enumerated()), id: \.offset) { _, hint in
+                                Button {
+                                    RippleHaptic.selection()
+                                    model.appendSuggestion(hint.text)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(hint.badge)
+                                            .font(.caption2.bold())
+                                            .foregroundStyle(roseTint)
+                                        Text(hint.label)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 32)
+                                    .rippleTactileCard(pack: activePack, in: Capsule(), texOpacity: texIntensity * 0.45)
+                                }
+                                .buttonStyle(RipplePress())
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                    }
                 }
 
                 tavernComposer
@@ -1090,6 +1143,21 @@ private struct TavernEditTarget: Identifiable {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .phoneComposerDragDismiss(active: composing, onDismiss: dismissKeyboard)
+    }
+
+    private func tavernReplyHints() -> [(badge: String, label: String, text: String)] {
+        let last = d.messages.last(where: { $0.role == "assistant" })?.text ?? ""
+        let charName = d.title ?? "她"
+        let hasQuestion = last.contains("？") || last.contains("?")
+        let hasAction = last.contains("*")
+        let first: (String, String, String) = hasQuestion
+            ? ("接话", "正面回应刚才的话", "我迎上\(charName)的目光，轻声把心里的想法说了出来。")
+            : ("追问", "顺着线索多问一句", "“刚才你提到的那件事，方便再多说一点吗？”")
+        let second: (String, String, String) = hasAction
+            ? ("动作", "靠近并细察神情", "*我轻轻走近半步，留意着\(charName)细微的神情变化。*")
+            : ("动作", "用小动作拉近距离", "*我放轻声音坐到对面，安静听着她把话说完。*")
+        let third: (String, String, String) = ("转折", "主动推动新场景", "*就在这时，我忽然想起方才忽略的一处细节，抬眼看向\(charName)。*")
+        return [first, second, third]
     }
 
     private var tavernComposer: some View {

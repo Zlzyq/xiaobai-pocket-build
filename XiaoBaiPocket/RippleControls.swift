@@ -365,16 +365,16 @@ struct RippleTopFadeBackdrop: View {
             )
             .padding(.bottom, -18)
         } else {
-            let tintTop: Double = style == .frosted ? 0.68 : (style == .minimal ? 0.24 : 0.44)
+            let tintTop: Double = style == .frosted ? 0.72 : (style == .minimal ? 0.28 : 0.48)
             let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
-            let tail: CGFloat = style == .minimal ? -22 : -18
+            let tail: CGFloat = style == .minimal ? -24 : -20
             ZStack {
                 Rectangle().fill(material)
-                    .opacity(style == .minimal ? 0.72 : 1.0)
+                    .opacity(style == .minimal ? 0.62 : (style == .frosted ? 0.96 : 0.86))
                 LinearGradient(
                     stops: [
                         .init(color: RippleInk.canvas.opacity(tintTop), location: 0),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.35), location: 0.62),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.42), location: 0.58),
                         .init(color: RippleInk.canvas.opacity(0), location: 1)
                     ],
                     startPoint: .top,
@@ -385,8 +385,8 @@ struct RippleTopFadeBackdrop: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black.opacity(0.90), location: 0.56),
-                        .init(color: .black.opacity(0.32), location: 0.84),
+                        .init(color: .black.opacity(0.92), location: 0.54),
+                        .init(color: .black.opacity(0.36), location: 0.82),
                         .init(color: .clear, location: 1)
                     ],
                     startPoint: .top,
@@ -613,7 +613,8 @@ extension View {
     }
 
     // Use iOS 26/27 safeAreaBar so scrolled content blends under floating chrome,
-    // falling back to safeAreaInset with a public-API progressive blur fade on iOS 16-25.
+    // and layer a soft progressive translucent fade behind top bars so even
+    // non-scrolling home views, wallpapers, and textured RPG/Tavern stages stay translucent.
     @ViewBuilder func rippleSafeAreaBar<Bar: View>(
         edge: VerticalEdge,
         spacing: CGFloat = 0,
@@ -621,7 +622,18 @@ extension View {
     ) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            safeAreaBar(edge: edge, spacing: spacing, content: content)
+            safeAreaBar(edge: edge, spacing: spacing) {
+                if edge == .top {
+                    content()
+                        .background(alignment: .top) {
+                            RippleTopFadeBackdrop()
+                                .ignoresSafeArea(edges: .top)
+                                .allowsHitTesting(false)
+                        }
+                } else {
+                    content()
+                }
+            }
         } else {
             safeAreaInset(edge: edge, spacing: spacing) {
                 if edge == .top {

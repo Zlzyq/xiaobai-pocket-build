@@ -10,13 +10,24 @@ struct RipplePhoneRoute: Identifiable {
 // MARK: - Backward-Compatible Wire Models
 
 struct PhoneItem: Decodable, Equatable, Identifiable {
-    var id: String?
-    var title, detail, art, url, group: String?
-    var badge, meta, snippet: String?
-    var toolName, args, description, result, elapsed: String?
-    var command, reason: String?
-    var busy: Bool?
-    var tags: [String]?
+    var id: String? = nil
+    var title: String? = nil
+    var detail: String? = nil
+    var art: String? = nil
+    var url: String? = nil
+    var group: String? = nil
+    var badge: String? = nil
+    var meta: String? = nil
+    var snippet: String? = nil
+    var toolName: String? = nil
+    var args: String? = nil
+    var description: String? = nil
+    var result: String? = nil
+    var elapsed: String? = nil
+    var command: String? = nil
+    var reason: String? = nil
+    var busy: Bool? = nil
+    var tags: [String]? = nil
 
     var stableId: String {
         if let id, !id.isEmpty { return id }
@@ -41,6 +52,17 @@ struct PhoneItem: Decodable, Equatable, Identifiable {
 struct PhoneRollData: Decodable, Equatable {
     var stat, label, tier: String?
     var raw, modifier, total, dc: Int?
+    var dropped: Int?
+    var dice: [Int]?
+    var adv: String?
+}
+
+struct PhoneChoice: Decodable, Equatable, Identifiable {
+    let text: String
+    var stat: String?
+    var dc: Int?
+    var style: String?
+    var id: String { "\(style ?? ""):\(stat ?? ""):\(dc ?? 0):\(text)" }
 }
 
 struct PhoneRPGState: Decodable, Equatable {
@@ -74,6 +96,7 @@ struct PhoneLine: Decodable, Identifiable, Equatable {
     var notes, queries, learnings, deltas: [String]?
     var sources, tools, files: [PhoneItem]?
     var roll: PhoneRollData?
+    var oracle: String?
     var busy: Bool?
     var version, versions: Int?
 }
@@ -84,10 +107,13 @@ struct PhonePage: Decodable {
     var ready, busy, canStop, hasMore: Bool?
     var die: Int?
     var stats, choices: [String]?
+    var choiceItems: [PhoneChoice]?
     var lines: [PhoneLine]?
     var rows, approvals, skills, models: [PhoneItem]?
     var rpg: PhoneRPGState?
     var armedRoll: PhoneRollData?
+    var rollHistory: [PhoneRollData]?
+    var oracleEvent: String?
     var persona: PhonePersona?
     var cardMeta: PhoneCardMeta?
     var dir: PhoneDirectory?
@@ -284,6 +310,10 @@ struct RipplePhoneArtwork: View {
                             .resizable()
                             .scaledToFill()
                             .transition(.opacity.animation(.easeOut(duration: 0.2)))
+                    } else if path == "/tavern/baili.jpg" {
+                        Image("TavernBaili")
+                            .resizable()
+                            .scaledToFill()
                     } else if let path,
                               (path.hasPrefix("/materials/") || path.hasPrefix("/tavern/")),
                               let origin,

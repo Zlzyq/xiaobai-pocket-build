@@ -8,6 +8,11 @@ private enum RPGSheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+private struct RPGInspectTarget: Identifiable {
+    let item: PhoneItem
+    var id: String { item.stableId }
+}
+
 private enum RPGCharacterTab: String, CaseIterable {
     case stats, bag, people, saves
 }
@@ -21,11 +26,21 @@ private enum RPGCharacterTab: String, CaseIterable {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    @AppStorage(RippleMaterialPack.rpgStorageKey) private var packRaw = RippleMaterialPack.auto.rawValue
+    @AppStorage(RippleMaterialPack.rpgTexIntensityKey) private var texIntensity = 0.44
+    @AppStorage(RippleMaterialPack.rpgSceneOpacityKey) private var sceneOpacity = 0.34
+    @AppStorage(RippleMaterialPack.rpgSerifKey) private var useSerif = true
+
     @State private var sheet: RPGSheet?
+    @State private var showMaterials = false
+    @State private var inspectedItem: RPGInspectTarget?
+    @State private var customBackdrop: Data? = nil
     @State private var charTab: RPGCharacterTab = .stats
     @State private var style = "do"
     @State private var checkStat = "insight"
     @State private var checkDc = 12
+    @State private var rollAdv = "normal"
+    @State private var localSpinToken = 0
     @State private var idea = ""
     @State private var heroName = ""
     @State private var followsEnd = true
@@ -35,9 +50,13 @@ private enum RPGCharacterTab: String, CaseIterable {
     private var isHome: Bool { d.page == "home" }
     private var isChat: Bool { d.page == "chat" }
     private var origin: String? { scene.meta?.serverOrigin }
+    private var sceneHint: String { [d.title, d.art, d.subtitle].compactMap { $0 }.joined(separator: " ") }
+    private var activePack: RippleMaterialPack {
+        (RippleMaterialPack(rawValue: packRaw) ?? .auto).resolved(forSceneHint: sceneHint, isTavern: false)
+    }
 
     private var amberGold: Color {
-        scheme == .dark ? Color(red: 0.94, green: 0.72, blue: 0.34) : Color(red: 0.68, green: 0.44, blue: 0.08)
+        activePack.accentColor
     }
 
     var body: some View {
@@ -52,25 +71,49 @@ private enum RPGCharacterTab: String, CaseIterable {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            ZStack {
-                RippleInk.canvas
-                if isChat && !reduceTransparency, let art = d.art, !art.isEmpty {
-                    RipplePhoneArtwork(path: art, origin: origin, name: d.title ?? "跑团", maxPixel: 420)
-                        .blur(radius: 36)
-                        .opacity(scheme == .dark ? 0.14 : 0.07)
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            RippleMaterialStageBackdrop(
+                pack: activePack,
+                sceneHint: sceneHint,
+                remoteArtPath: isChat ? d.art : nil,
+                origin: origin,
+                isTavern: false,
+                texIntensity: texIntensity,
+                sceneOpacity: isChat ? sceneOpacity : min(0.28, sceneOpacity),
+                customBackdropData: customBackdrop
+            )
         }
         .rippleSafeAreaBar(edge: .top) { topChrome }
         .safeAreaInset(edge: .bottom, spacing: 0) { bottomDock }
         .sheet(item: $sheet) { active in
             sheetContent(active)
         }
+        .sheet(isPresented: $showMaterials) {
+            RippleMaterialStudioSheet(
+                isTavern: false,
+                sceneHint: sceneHint,
+                packRaw: $packRaw,
+                texIntensity: $texIntensity,
+                sceneOpacity: $sceneOpacity,
+                useSerif: $useSerif,
+                customBackdrop: $customBackdrop
+            )
+        }
+        .sheet(item: $inspectedItem) { target in
+            RippleItemInspectSheet(
+                item: target.item,
+                pack: activePack,
+                canUse: isChat && !d.running
+            ) { cleanName in
+                sheet = nil
+                model.action("send", option: "do", text: "我取出并使用【\(cleanName)】应对眼前局势")
+            }
+        }
         .onValueChange(of: d.scope) { _ in
             composing = false
             followsEnd = true
+        }
+        .onValueChange(of: model.rollCount) { _ in
+            localSpinToken += 1
         }
     }
 
@@ -132,16 +175,28 @@ private enum RPGCharacterTab: String, CaseIterable {
                 .buttonStyle(RipplePress())
             } trailing: {
                 if isHome {
-                    PhoneGlassIconButton(systemImage: "plus", label: "自建世界", prominent: true) {
-                        sheet = .world
+                    HStack(spacing: 6) {
+                        PhoneGlassIconButton(systemImage: "paintpalette", label: "材质与氛围工坊") {
+                            showMaterials = true
+                        }
+                        PhoneGlassIconButton(systemImage: "plus", label: "自建世界", prominent: true) {
+                            sheet = .world
+                        }
                     }
                 } else if isChat {
                     HStack(spacing: 6) {
-                        PhoneGlassIconButton(systemImage: "person.text.rectangle", label: "角色卡与背包") {
-                            charTab = .stats
+                        PhoneGlassIconButton(systemImage: "paintpalette", label: "材质与骰子工坊") {
+                            showMaterials = true
+                        }
+                        PhoneGlassIconButton(systemImage: "backpack", label: "角色卡与背包") {
+                            charTab = .bag
                             sheet = .character
                         }
                         Menu {
+                            Button {
+                                charTab = .stats
+                                sheet = .character
+                            } label: { Label("角色属性面板", systemImage: "person.text.rectangle") }
                             Button {
                                 charTab = .saves
                                 sheet = .character
@@ -149,6 +204,10 @@ private enum RPGCharacterTab: String, CaseIterable {
                             Button {
                                 model.action("save")
                             } label: { Label("快速保存检查点", systemImage: "square.and.arrow.down") }
+                            .disabled(d.running)
+                            Button {
+                                model.action("oracle")
+                            } label: { Label("触发命运奇遇变数", systemImage: "sparkles") }
                             .disabled(d.running)
                             Button {
                                 model.action("undo")
@@ -523,53 +582,114 @@ private enum RPGCharacterTab: String, CaseIterable {
                         turnRow(turn)
                     }
 
-                    // Interactive Friends & Fables Action Choice Cards
-                    if !d.running, let choices = d.choices, !choices.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
+                    // Interactive Disco Elysium-style Tactical Choice Cards with Skill Tag & Success %
+                    let resolvedChoices: [PhoneChoice] = {
+                        if let structured = d.choiceItems, !structured.isEmpty { return structured }
+                        return (d.choices ?? []).enumerated().map { idx, txt in
+                            PhoneChoice(text: txt, stat: ["talk", "body", "insight"][idx % 3], dc: 12, style: ["交涉", "行动", "探查"][idx % 3])
+                        }
+                    }()
+                    if !d.running, !resolvedChoices.isEmpty {
+                        VStack(alignment: .leading, spacing: 9) {
                             HStack(spacing: 6) {
                                 Image(systemName: "sparkles")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(amberGold)
-                                Text("行动建议")
+                                Text("行动抉择")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    RippleHaptic.medium()
+                                    model.action("oracle")
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "wand.and.stars")
+                                            .font(.caption2.weight(.semibold))
+                                        Text("命运变数")
+                                            .font(.caption2.weight(.semibold))
+                                    }
+                                    .foregroundStyle(amberGold)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(amberGold.opacity(0.14), in: Capsule())
+                                }
+                                .buttonStyle(RipplePress())
+                                .disabled(model.waiting)
                             }
                             .padding(.top, 4)
 
-                            ForEach(Array(choices.enumerated()), id: \.offset) { idx, choice in
-                                Button {
-                                    RippleHaptic.selection()
-                                    model.appendSuggestion(choice)
-                                    composing = true
-                                } label: {
-                                    HStack(alignment: .top, spacing: 10) {
-                                        Text("\(idx + 1)")
-                                            .font(.caption.bold().monospacedDigit())
-                                            .foregroundStyle(amberGold)
-                                            .frame(width: 22, height: 22)
-                                            .background(amberGold.opacity(0.15), in: Circle())
-                                        Text(choice)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.primary)
-                                            .multilineTextAlignment(.leading)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        Image(systemName: "arrow.up.left")
-                                            .font(.caption)
-                                            .foregroundStyle(.tertiary)
-                                            .padding(.top, 3)
+                            ForEach(Array(resolvedChoices.enumerated()), id: \.offset) { idx, item in
+                                let statId = item.stat ?? "insight"
+                                let dcVal = item.dc ?? 12
+                                let prob = checkProbability(statId: statId, dc: dcVal)
+                                let tagTitle = item.style?.isEmpty == false ? (item.style ?? "行动") : ["交涉", "行动", "探查"][idx % 3]
+                                let probColor: Color = prob >= 70 ? RippleInk.done : (prob >= 45 ? amberGold : Color.orange)
+
+                                HStack(alignment: .center, spacing: 8) {
+                                    Button {
+                                        RippleHaptic.selection()
+                                        model.appendSuggestion(item.text)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 5) {
+                                            HStack(spacing: 6) {
+                                                Text(tagTitle)
+                                                    .font(.caption2.bold())
+                                                    .foregroundStyle(amberGold)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(amberGold.opacity(0.16), in: Capsule())
+                                                Text("\(statShortLabel(statId)) · \(prob)%")
+                                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(probColor)
+                                                Spacer(minLength: 0)
+                                            }
+                                            Text(item.text)
+                                                .font(.subheadline)
+                                                .foregroundStyle(.primary)
+                                                .multilineTextAlignment(.leading)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .contentShape(Rectangle())
                                     }
-                                    .padding(.horizontal, 13)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        scheme == .dark ? Color(white: 0.115) : Color(white: 0.96),
-                                        in: RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                                            .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.6)
-                                    )
+                                    .buttonStyle(RipplePress())
+
+                                    VStack(spacing: 6) {
+                                        Button {
+                                            RippleHaptic.selection()
+                                            checkStat = statId
+                                            checkDc = [10, 12, 15, 18].min(by: { abs($0 - dcVal) < abs($1 - dcVal) }) ?? 12
+                                            model.appendSuggestion(item.text)
+                                            sheet = .roll
+                                        } label: {
+                                            Image(systemName: "dice.fill")
+                                                .font(.system(size: 13))
+                                                .foregroundStyle(amberGold)
+                                                .frame(width: 34, height: 32)
+                                                .background(amberGold.opacity(0.14), in: Circle())
+                                        }
+                                        .buttonStyle(RipplePress())
+                                        .accessibilityLabel("按此选项掷骰检定")
+
+                                        Button {
+                                            RippleHaptic.light()
+                                            dismissKeyboard()
+                                            model.action("send", option: statId == "talk" ? "say" : "do", text: item.text)
+                                        } label: {
+                                            Image(systemName: "arrow.up")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .foregroundStyle(.black)
+                                                .frame(width: 34, height: 32)
+                                                .background(amberGold, in: Circle())
+                                        }
+                                        .buttonStyle(RipplePress())
+                                        .disabled(model.waiting)
+                                        .accessibilityLabel("直接执行此选项")
+                                    }
                                 }
-                                .buttonStyle(RipplePress())
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .rippleTactileRounded(pack: activePack, radius: 16, texOpacity: texIntensity * 0.55)
                             }
                         }
                     }
@@ -639,6 +759,20 @@ private enum RPGCharacterTab: String, CaseIterable {
                 }
                 .padding(.vertical, 4)
 
+                if let oracle = turn.oracle, !oracle.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.purple)
+                        Text("命运变数 · \(oracle)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.purple)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Color.purple.opacity(0.14), in: Capsule())
+                }
+
                 if let roll = turn.roll {
                     diceResultPill(roll)
                 } else if let detail = turn.detail, !detail.isEmpty {
@@ -662,11 +796,14 @@ private enum RPGCharacterTab: String, CaseIterable {
                     .padding(.vertical, 6)
                 } else {
                     Text(styledNarration(turn.text))
-                        .font(.system(.body, design: .serif))
+                        .font(.system(.body, design: useSerif ? .serif : .default))
                         .lineSpacing(7.5)
                         .foregroundStyle(.primary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .rippleTactileRounded(pack: activePack, radius: 18, texOpacity: texIntensity * 0.42)
                 }
 
                 // MVU Deterministic Delta Pills
@@ -701,17 +838,22 @@ private enum RPGCharacterTab: String, CaseIterable {
 
     private func diceResultPill(_ roll: PhoneRollData) -> some View {
         let tier = roll.tier ?? ""
-        let tint: Color = tier.contains("大成功") ? amberGold
+        let tint: Color = tier.contains("大成功") || tier.contains("大胜") ? amberGold
             : tier.contains("大失败") || tier.contains("失败") ? Color(uiColor: .systemRed)
             : RippleInk.done
         let mod = roll.modifier ?? 0
         let modStr = mod == 0 ? "" : (mod > 0 ? " + \(mod)" : " − \(abs(mod))")
         let dcPart = (roll.dc ?? 0) > 0 ? " · DC \(roll.dc ?? 0)" : ""
+        let advTag: String = {
+            if roll.adv == "adv", let drop = roll.dropped { return " [优·舍\(drop)]" }
+            if roll.adv == "dis", let drop = roll.dropped { return " [劣·舍\(drop)]" }
+            return ""
+        }()
         return HStack(spacing: 8) {
             Image(systemName: "hexagon.fill")
                 .font(.caption)
                 .foregroundStyle(tint)
-            Text("\(roll.label ?? "D20")  \(roll.raw ?? 0)\(modStr) = \(roll.total ?? 0)\(dcPart)")
+            Text("\(roll.label ?? "D20")  \(roll.raw ?? 0)\(advTag)\(modStr) = \(roll.total ?? 0)\(dcPart)")
                 .font(.caption.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
             if !tier.isEmpty {
@@ -725,7 +867,37 @@ private enum RPGCharacterTab: String, CaseIterable {
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 6)
-        .background(tint.opacity(0.12), in: Capsule())
+        .background(tint.opacity(0.14), in: Capsule())
+    }
+
+    private func statModifierValue(_ statId: String) -> Int {
+        guard let sk = d.skills?.first(where: { $0.id == statId }),
+              let raw = sk.badge?.replacingOccurrences(of: "+", with: ""),
+              let num = Int(raw) else { return 0 }
+        return num
+    }
+
+    private func statShortLabel(_ statId: String) -> String {
+        switch statId {
+        case "body": return "体魄"
+        case "talk": return "游说"
+        case "insight": return "洞察"
+        case "stealth": return "潜行"
+        case "arcane": return "秘术"
+        default: return "命运"
+        }
+    }
+
+    private func checkProbability(statId: String, dc: Int, adv: String = "normal") -> Int {
+        let mod = statModifierValue(statId)
+        let needed = max(1, min(20, dc - mod))
+        let single = Double(21 - needed) / 20.0
+        let finalP: Double = {
+            if adv == "adv" { return 1.0 - pow(1.0 - single, 2) }
+            if adv == "dis" { return pow(single, 2) }
+            return single
+        }()
+        return max(5, min(95, Int((finalP * 100.0).rounded())))
     }
 
     private func styledNarration(_ text: String) -> AttributedString {
@@ -756,11 +928,39 @@ private enum RPGCharacterTab: String, CaseIterable {
             }
 
             if isChat {
+                if let oracle = d.oracleEvent, !oracle.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.purple)
+                        Text("下回合命运变数：\(oracle)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button {
+                            RippleHaptic.light()
+                            model.performImmediate("clearOracle")
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.body)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityLabel("取消命运变数")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .rippleTactileRounded(pack: activePack, radius: 16, texOpacity: texIntensity * 0.45, border: Color.purple.opacity(0.45))
+                }
+
                 if let rollText = d.detail, !rollText.isEmpty {
                     HStack(spacing: 10) {
-                        RippleCheckDie(value: d.armedRoll?.raw ?? d.die ?? 1, tier: d.armedRoll?.tier)
-                            .id(model.rollCount)
-                            .frame(width: 56, height: 56)
+                        RippleCheckDie(
+                            value: d.armedRoll?.raw ?? d.die ?? 1,
+                            tier: d.armedRoll?.tier,
+                            rollToken: localSpinToken
+                        )
+                        .frame(width: 56, height: 56)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("已装填检定 · 下次行动生效")
                                 .font(.caption2.weight(.semibold))
@@ -784,7 +984,7 @@ private enum RPGCharacterTab: String, CaseIterable {
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .rippleSurface(20)
+                    .rippleTactileRounded(pack: activePack, radius: 20, texOpacity: texIntensity * 0.45)
                 }
 
                 if composing {
@@ -972,40 +1172,47 @@ private enum RPGCharacterTab: String, CaseIterable {
                 case .bag:
                     let bag = d.items.filter { $0.group == "背包" }
                     if bag.isEmpty {
-                        RippleEmptyState("行囊空空如也", systemImage: "backpack", description: "探索世界、完成任务或击败强敌可获得道具与装备。")
+                        RippleEmptyState("行囊空空如也", systemImage: "backpack", description: "探索世界、完成任务或击败强敌可获得武器、丹药与法器。")
                     } else {
-                        Section("随身物品（\(bag.count)）") {
-                            ForEach(bag, id: \.stableId) { item in
-                                let rarityTint = rarityColor(item.meta)
-                                HStack(alignment: .top, spacing: 12) {
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .fill(rarityTint.opacity(0.16))
-                                        .frame(width: 36, height: 36)
-                                        .overlay {
-                                            Image(systemName: "shippingbox.fill")
-                                                .font(.system(size: 15))
-                                                .foregroundStyle(rarityTint)
-                                        }
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Text(item.name)
-                                                .font(.subheadline.weight(.semibold))
-                                            if let badge = item.badge, !badge.isEmpty {
-                                                Text(badge)
-                                                    .font(.caption2.bold())
-                                                    .foregroundStyle(rarityTint)
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(rarityTint.opacity(0.14), in: Capsule())
+                        Section("随身行囊 · 轻点查看材质与使用（\(bag.count)）") {
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                                ForEach(bag, id: \.stableId) { item in
+                                    let cleanName = item.name.components(separatedBy: " × ").first ?? item.name
+                                    let spec = RippleItemArtSpec.resolve(name: cleanName, detail: item.detail ?? "", rarity: item.meta)
+                                    let rTint = rarityColor(item.meta)
+                                    Button {
+                                        RippleHaptic.selection()
+                                        inspectedItem = RPGInspectTarget(item: item)
+                                    } label: {
+                                        VStack(spacing: 8) {
+                                            RippleItemThumbnail(spec: spec, size: 70, rarity: item.meta)
+                                            VStack(spacing: 3) {
+                                                Text(item.name)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                HStack(spacing: 4) {
+                                                    Text(spec.materialTag)
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                    if let badge = item.badge, !badge.isEmpty {
+                                                        Text("· \(badge)")
+                                                            .font(.caption2.bold())
+                                                            .foregroundStyle(rTint)
+                                                    }
+                                                }
+                                                .lineLimit(1)
                                             }
                                         }
-                                        if let desc = item.detail, !desc.isEmpty {
-                                            Text(desc).font(.caption).foregroundStyle(.secondary)
-                                        }
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity)
+                                        .rippleTactileRounded(pack: activePack, radius: 16, texOpacity: 0.36, border: rTint.opacity(0.45))
                                     }
+                                    .buttonStyle(RipplePress())
                                 }
-                                .padding(.vertical, 2)
                             }
+                            .listRowInsets(EdgeInsets(top: 10, leading: 10, bottom: 10, trailing: 10))
+                            .listRowBackground(Color.clear)
                         }
                     }
 
@@ -1138,22 +1345,84 @@ private enum RPGCharacterTab: String, CaseIterable {
     }
 
     private var diceRollerSheetBody: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                // Live 3D Dice Preview / Result Stage
-                VStack(spacing: 8) {
-                    RippleCheckDie(value: d.armedRoll?.raw ?? d.die ?? 20, tier: d.armedRoll?.tier)
-                        .id(model.rollCount)
-                        .frame(width: 92, height: 92)
+        let hasRoll = d.armedRoll != nil
+        let prob = checkProbability(statId: checkStat, dc: checkDc, adv: rollAdv)
+        return ScrollView {
+            VStack(spacing: 16) {
+                // Live 3D Dice Tray lined with Velvet Felt / active pack texture
+                VStack(spacing: 10) {
+                    RippleCheckDie(
+                        value: d.armedRoll?.raw ?? 1,
+                        tier: d.armedRoll?.tier,
+                        isIdle: !hasRoll,
+                        rollToken: localSpinToken
+                    )
+                    .frame(width: 104, height: 104)
+
                     if let roll = d.armedRoll {
                         diceResultPill(roll)
-                    } else {
-                        Text("选择检定属性与难度，掷出 20 面命运骰")
+                    } else if checkStat == "free" {
+                        Text("纯命运 d20 检定 · 点击下方真随机投掷")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.white.opacity(0.84))
+                    } else {
+                        Text("当前预估成功率 \(prob)% · 点击掷出真随机 d20")
+                            .font(.footnote.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.88))
+                    }
+
+                    if let history = d.rollHistory, !history.isEmpty {
+                        HStack(spacing: 6) {
+                            Text("近期骰运")
+                                .font(.caption2)
+                                .foregroundStyle(.white.opacity(0.65))
+                            ForEach(Array(history.prefix(7).enumerated()), id: \.offset) { _, h in
+                                let raw = h.raw ?? 0
+                                let c: Color = raw == 20 ? amberGold : (raw == 1 ? .red : .white.opacity(0.88))
+                                Text("\(raw)")
+                                    .font(.caption2.bold().monospacedDigit())
+                                    .foregroundStyle(c)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.black.opacity(0.32), in: Capsule())
+                            }
+                        }
                     }
                 }
-                .padding(.top, 8)
+                .padding(.vertical, 16)
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity)
+                .background {
+                    ZStack {
+                        Image("TexVelvetFelt").resizable(resizingMode: .tile)
+                        RadialGradient(
+                            colors: [.clear, .black.opacity(0.48)],
+                            center: .center,
+                            startRadius: 30,
+                            endRadius: 210
+                        )
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                            .strokeBorder(amberGold.opacity(0.45), lineWidth: 1.4)
+                    )
+                }
+
+                // BG3 / D&D 5e Advantage / Normal / Disadvantage toggle
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("投掷模式（D&D 5e / 博德之门规则）")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    PhoneSegmentedBar(
+                        segments: [
+                            .init("dis", "劣势 (取低)"),
+                            .init("normal", "普通 1d20"),
+                            .init("adv", "优势 (取高)")
+                        ],
+                        selection: $rollAdv
+                    )
+                }
 
                 // DC Difficulty Selector
                 VStack(alignment: .leading, spacing: 8) {
@@ -1173,18 +1442,20 @@ private enum RPGCharacterTab: String, CaseIterable {
                     .opacity(checkStat == "free" ? 0.45 : 1)
                 }
 
-                // 2x3 Skill Check Cards with D&D Beyond Pre-Calculated Modifiers
+                // 2x3 Skill Check Cards with pre-calculated modifiers & probability %
                 VStack(alignment: .leading, spacing: 8) {
                     Text("检定属性与当前加值")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
                         ForEach(d.skills ?? [], id: \.stableId) { sk in
-                            let selected = (sk.id ?? "") == checkStat
+                            let sid = sk.id ?? "free"
+                            let selected = sid == checkStat
+                            let pct = checkProbability(statId: sid, dc: checkDc, adv: rollAdv)
                             let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
                             Button {
                                 RippleHaptic.selection()
-                                checkStat = sk.id ?? "free"
+                                checkStat = sid
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack {
@@ -1194,9 +1465,9 @@ private enum RPGCharacterTab: String, CaseIterable {
                                             .lineLimit(1)
                                         Spacer()
                                         if let mod = sk.badge, !mod.isEmpty {
-                                            Text(mod)
-                                                .font(.caption.bold().monospacedDigit())
-                                                .foregroundStyle(selected ? .white : amberGold)
+                                            Text(sid == "free" ? "随机" : "\(mod) · \(pct)%")
+                                                .font(.caption2.bold().monospacedDigit())
+                                                .foregroundStyle(selected ? .black : amberGold)
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 2)
                                                 .background(selected ? amberGold : amberGold.opacity(0.15), in: Capsule())
@@ -1223,17 +1494,34 @@ private enum RPGCharacterTab: String, CaseIterable {
                     }
                 }
 
-                Button {
-                    model.action("roll", key: checkStat, option: String(checkDc))
-                } label: {
-                    Label("掷出 d20 检定", systemImage: "dice.fill")
-                        .font(.headline)
-                        .foregroundStyle(.black)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                        .background(amberGold, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                HStack(spacing: 10) {
+                    Button {
+                        localSpinToken += 1
+                        model.action("roll", key: checkStat, option: "\(checkDc):\(rollAdv)")
+                    } label: {
+                        Label(hasRoll ? "再掷一次 d20" : "掷出 d20 检定", systemImage: "dice.fill")
+                            .font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                            .background(amberGold, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(RipplePress())
+                    .disabled(d.running || model.waiting)
+
+                    Button {
+                        RippleHaptic.medium()
+                        model.action("oracle")
+                    } label: {
+                        Image(systemName: "wand.and.stars")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color.purple)
+                            .frame(width: 54, height: 50)
+                            .background(Color.purple.opacity(0.16), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+                    .buttonStyle(RipplePress())
+                    .disabled(d.running || model.waiting)
+                    .accessibilityLabel("掷命运奇遇变数")
                 }
-                .buttonStyle(RipplePress())
-                .disabled(d.running || model.waiting)
             }
             .padding(18)
         }

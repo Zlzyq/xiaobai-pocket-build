@@ -838,16 +838,39 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             ("rpg", "adventure", #"""
             {"page":"chat","id":"g1","title":"凡人修仙 · 青云问道","subtitle":"青云宗 · 外门药园","stats":["HP 112/120","灵力 84/100","道心 85","灵石 24"],"die":16,
              "rpg":{"name":"林尘","realm":"炼气一层","root":"木火双伪灵根","location":"青云宗 · 外门药园","timeLabel":"第一年春","hp":112,"maxHp":120,"mp":84,"maxMp":100,"exp":45,"maxExp":100,"san":85,"maxSan":100,"gold":24,"mpLabel":"灵力","expLabel":"修为","sanLabel":"道心","currencyLabel":"灵石"},
-             "armedRoll":{"stat":"insight","label":"洞察 / 侦查","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功"},
+             "armedRoll":{"stat":"insight","label":"洞察","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功","adv":"adv","dropped":7,"dice":[16,7]},
+             "rollHistory":[{"raw":16},{"raw":7},{"raw":20},{"raw":3},{"raw":12},{"raw":19},{"raw":9}],
+             "oracleEvent":"旧识现身 · 秘密交易",
              "detail":"洞察 · 16 + 2 = 18 · DC 12 · 检定成功",
+             "rows":[
+              {"id":"inv-0","group":"背包","title":"青锋铁剑 × 1","detail":"外门制式凡铁法器，略刻聚灵阵纹","badge":"精良","meta":"rare"},
+              {"id":"inv-1","group":"背包","title":"下品聚气丹 × 2","detail":"服下可增进修为与回复灵力","badge":"精良","meta":"rare"},
+              {"id":"inv-2","group":"背包","title":"外门弟子玉牌 × 1","detail":"出入藏经阁与坊市的凭证","badge":"普通","meta":"common"},
+              {"id":"inv-3","group":"背包","title":"回春药水 × 1","detail":"琉璃瓶装红玉药液","badge":"史诗","meta":"epic"},
+              {"id":"inv-4","group":"背包","title":"上古残卷 × 1","detail":"火漆封印的泛黄羊皮丹方","badge":"传说","meta":"legendary"},
+              {"id":"inv-5","group":"背包","title":"下品灵石 × 18","detail":"修真界通用灵晶货币","badge":"精良","meta":"rare"}
+             ],
+             "skills":[
+              {"id":"free","title":"自由掷骰","badge":"+0","detail":"纯命运 d20 检定"},
+              {"id":"body","title":"体魄 / 战斗","badge":"+1","detail":"近战交锋与抗伤"},
+              {"id":"talk","title":"游说 / 魅力","badge":"+2","detail":"交涉议价与套话"},
+              {"id":"insight","title":"洞察 / 侦查","badge":"+2","detail":"识破谎言与陷阱"},
+              {"id":"stealth","title":"潜行 / 敏捷","badge":"+1","detail":"隐匿与灵巧闪避"},
+              {"id":"arcane","title":"秘术 / 智识","badge":"+3","detail":"功法催动与破译"}
+             ],
              "lines":[
               {"id":"1","role":"assistant","text":"晨雾未散，青云宗外门药园的灵露还挂在叶尖。韩铁柱压低声音朝你招手：“林师弟，坊市里有个散修在低价甩卖残破玉简，你去不去？”"},
-              {"id":"2","role":"user","mode":"do","text":"仔细观察韩铁柱的神色，并查看灵田长势","roll":{"label":"洞察 / 侦查","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功"}},
+              {"id":"2","role":"user","mode":"do","oracle":"旧识现身 · 秘密交易","text":"仔细观察韩铁柱的神色，并查看灵田长势","roll":{"label":"洞察","raw":16,"modifier":2,"total":18,"dc":12,"tier":"检定成功","adv":"adv","dropped":7}},
               {"id":"3","role":"assistant","text":"你敏锐察觉他袖口沾着黑市才有的赤砂粉，这消息多半不假，但沈师姐巡查在即。","deltas":["修为 +10","道心 +2"]}],
-             "choices":["先迎候沈师姐巡查，再打听残破玉简","借口取灵泉水，悄悄随韩铁柱去坊市"]}
+             "choices":["先迎候沈师姐巡查，再打听残破玉简","借口取灵泉水，悄悄随韩铁柱去坊市","运起长春吐纳诀细察玉简传闻里的灵气破绽"],
+             "choiceItems":[
+              {"text":"先迎候沈师姐巡查，顺口套问坊市散修底细","stat":"talk","dc":12,"style":"交涉"},
+              {"text":"借口取灵泉水，冒险随韩铁柱溜去黑市抢购","stat":"stealth","dc":15,"style":"冒险"},
+              {"text":"运起长春吐纳诀，推演凝露草异变与玉简真伪","stat":"arcane","dc":12,"style":"奇谋"}
+             ]}
             """#),
             ("tavern", "character", #"""
-            {"page":"chat","id":"t1","title":"白璃","subtitle":"沉浸剧情","lines":[
+            {"page":"chat","id":"t1","title":"白璃","subtitle":"沉浸剧情","art":"/tavern/baili.jpg","lines":[
               {"id":"1","role":"assistant","text":"*她将纸灯轻轻放在木桌上，火光映亮眼底。*\n\n“你也听见远处的钟声了吗？”"},
               {"id":"2","role":"user","text":"听到了，像是从雾气深处传来的。"},
               {"id":"3","role":"assistant","text":"*她侧过头，指尖轻点窗棂，等最后一声回响落下。*\n\n“是从旧港来的。你看，那边有一条船正靠岸。”","version":2,"versions":3}]}
@@ -871,6 +894,55 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         }
         scene.phoneTransport = nil
         window?.overrideUserInterfaceStyle = .dark
+        // Dedicated B83 visual previews: painted loot grid & material/dice studio sheet.
+        let bagItems: [PhoneItem] = [
+            .init(id: "i1", title: "青锋铁剑 × 1", detail: "外门制式凡铁法器，略刻聚灵阵纹", badge: "精良", meta: "rare"),
+            .init(id: "i2", title: "下品聚气丹 × 2", detail: "服下可增进修为与回复灵力", badge: "精良", meta: "rare"),
+            .init(id: "i3", title: "回春药水 × 1", detail: "琉璃瓶装红玉药液", badge: "史诗", meta: "epic"),
+            .init(id: "i4", title: "上古残卷 × 1", detail: "火漆封印的泛黄羊皮丹方", badge: "传说", meta: "legendary"),
+            .init(id: "i5", title: "外门玉牌 × 1", detail: "翠玉宗门通行凭证", badge: "普通", meta: "common"),
+            .init(id: "i6", title: "下品灵石 × 18", detail: "修真界通用灵晶货币", badge: "精良", meta: "rare"),
+            .init(id: "i7", title: "古铜钥匙 × 1", detail: "秘库旧门铸铜钥匙", badge: "精良", meta: "rare"),
+            .init(id: "i8", title: "龙纹印戒 × 1", detail: "鎏金古印护身指环", badge: "传说", meta: "legendary")
+        ]
+        if let win = self.window {
+            let savedRoot = win.rootViewController
+            let bagGrid = ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 12) {
+                    ForEach(bagItems) { it in
+                        let cleanName = it.name.components(separatedBy: " × ").first ?? it.name
+                        let spec = RippleItemArtSpec.resolve(name: cleanName, detail: it.detail ?? "", rarity: it.meta)
+                        VStack(spacing: 8) {
+                            RippleItemThumbnail(spec: spec, size: 78, rarity: it.meta)
+                            Text(it.name).font(.caption.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                            Text(spec.materialTag + " · " + (it.badge ?? "")).font(.caption2).foregroundStyle(.white.opacity(0.75))
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity)
+                        .rippleTactileRounded(pack: .riceSilk, radius: 16, texOpacity: 0.44)
+                    }
+                }
+                .padding(16)
+            }
+            .background {
+                RippleMaterialStageBackdrop(pack: .riceSilk, sceneHint: "修仙", remoteArtPath: nil, origin: nil, texIntensity: 0.50, sceneOpacity: 0.34)
+            }
+            win.rootViewController = UIHostingController(rootView: bagGrid)
+            await capture("b83-rpg-bag")
+
+            let studio = RippleMaterialStudioSheet(
+                isTavern: false,
+                sceneHint: "修仙",
+                packRaw: .constant(RippleMaterialPack.oakTavern.rawValue),
+                texIntensity: .constant(0.50),
+                sceneOpacity: .constant(0.36),
+                useSerif: .constant(true)
+            )
+            win.rootViewController = UIHostingController(rootView: studio)
+            await capture("b83-materials")
+
+            win.rootViewController = savedRoot
+        }
     }
 
     // Native DSH snapshots and input assertions without a host or model.

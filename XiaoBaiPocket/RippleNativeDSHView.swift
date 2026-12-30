@@ -294,10 +294,21 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
         let raw = d.detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if raw.isEmpty { return "模型" }
         let parts = raw.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
-        if let first = parts.first, first.count > 12 {
-            return String(first.prefix(11)) + "…"
+        guard let first = parts.first else { return "模型" }
+        var compact = first
+            .replacingOccurrences(of: "DeepSeek ", with: "DS ", options: .caseInsensitive)
+            .replacingOccurrences(of: "Claude ", with: "C ", options: .caseInsensitive)
+            .replacingOccurrences(of: "Gemini ", with: "G ", options: .caseInsensitive)
+            .replacingOccurrences(of: "Thinking", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespaces)
+        if compact.count > 8 {
+            compact = String(compact.prefix(7)) + "…"
         }
-        return raw
+        if parts.count > 1, !parts[1].isEmpty {
+            let effort = parts[1].prefix(2)
+            return "\(compact)·\(effort)"
+        }
+        return compact
     }
 
     // MARK: - Workspaces & Sessions Home (dsh-Go WorkspacesPage + WorkspaceSwitcher)
