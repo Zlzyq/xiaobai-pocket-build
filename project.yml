@@ -7,12 +7,9 @@ options:
   createIntermediateGroups: true
 
 packages:
-  MarkdownUI:
-    url: https://github.com/gonzalezreal/swift-markdown-ui.git
-    exactVersion: 2.4.1
-  Highlightr:
-    url: https://github.com/raspu/Highlightr.git
-    exactVersion: 2.3.0
+  SwiftStreamingMarkdown:
+    url: https://github.com/microsoft/SwiftStreamingMarkdown.git
+    exactVersion: 0.7.0
   Glur:
     url: https://github.com/joogps/Glur.git
     exactVersion: 2.1.2
@@ -33,7 +30,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "87"
+    CURRENT_PROJECT_VERSION: "88"
 
 targets:
   XiaoBaiPocket:
@@ -45,10 +42,8 @@ targets:
           - Info.plist
           - ChatLayout/LICENSE.txt
     dependencies:
-      - package: MarkdownUI
-        product: MarkdownUI
-      - package: Highlightr
-        product: Highlightr
+      - package: SwiftStreamingMarkdown
+        product: SwiftStreamingMarkdown
       - package: Glur
         product: Glur
       - package: Defaults
@@ -88,10 +83,8 @@ targets:
           - SpeechCapture.swift
       - path: Smoke/Preview.swift
     dependencies:
-      - package: MarkdownUI
-        product: MarkdownUI
-      - package: Highlightr
-        product: Highlightr
+      - package: SwiftStreamingMarkdown
+        product: SwiftStreamingMarkdown
       - package: Glur
         product: Glur
       - package: Defaults

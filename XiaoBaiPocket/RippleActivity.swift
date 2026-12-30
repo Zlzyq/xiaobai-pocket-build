@@ -223,10 +223,14 @@ struct RippleActivityView: View {
     var onOpenDetail: ((RippleActivityDetailPayload) -> Void)? = nil
 
     @AppStorage("ripple.progress.expand") private var autoExpand = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localState = RippleActivityState()
     @State private var localDetailSheet: RippleActivityDetailPayload?
 
     private var state: RippleActivityState { externalState ?? localState }
+    private var isSingleThinking: Bool {
+        steps.count == 1 && steps[0].kind == "thinking"
+    }
 
     // Auto-expand live thinking while no answer text exists yet, then automatically
     // collapse once the answer starts arriving or the turn finishes (unless the user
@@ -308,12 +312,18 @@ struct RippleActivityView: View {
                     }.buttonStyle(RipplePress()).accessibilityIdentifier("ripple.activity")
                         .accessibilityValue(expanded ? "已展开" : "已收起")
                     if expanded {
-                        ForEach(steps) { step in
-                            stepRow(step)
+                        if isSingleThinking, let step = steps.first {
+                            singleThinkingBody(step)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        } else {
+                            ForEach(steps) { step in
+                                stepRow(step)
+                            }
                         }
                     }
                 }
                 .foregroundStyle(RippleInk.thought)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: expanded)
                 .onAppear {
                     if onStateChange == nil && state.manualExpanded == nil {
                         var next = state
@@ -363,6 +373,68 @@ struct RippleActivityView: View {
         if step.kind == "thinking" { return "思考详情" }
         if step.kind == "note" { return "步骤说明" }
         return "参数与结果"
+    }
+
+    // Single-header DeepSeek-style thinking viewport: auto-scrolls to the newest line,
+    // softly fades top/bottom edges, and avoids triple-nested headers.
+    @ViewBuilder private func singleThinkingBody(_ step: RippleActivity.Tool) -> some View {
+        let raw = [step.input ?? "", step.output ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        let display = raw.isEmpty ? (step.preview ?? "") : raw
+        let text = display.isEmpty ? "正在整理思路…" : display
+        let payload = RippleActivityDetailPayload(
+            id: "\(line.id):\(step.id)",
+            title: "思考详情",
+            text: text,
+            monospaced: false
+        )
+
+        HStack(alignment: .top, spacing: 10) {
+            Capsule(style: .continuous)
+                .fill(RippleInk.thought.opacity(0.32))
+                .frame(width: 2)
+                .padding(.vertical, 6)
+
+            let overflowing = ActivityDetailTextView.isLikelyOverflowing(text)
+            ActivityDetailTextView(
+                text: text,
+                monospaced: false,
+                maxHeight: 152,
+                autoFollowBottom: step.status == "running"
+            )
+            .opacity(0.84)
+            .mask(
+                LinearGradient(
+                    stops: overflowing ? [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black, location: 0.12),
+                        .init(color: .black, location: 0.88),
+                        .init(color: .clear, location: 1)
+                    ] : [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 1)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard !raw.isEmpty else { return }
+                if let onOpenDetail { onOpenDetail(payload) }
+                else { localDetailSheet = payload }
+            }
+        }
+        .padding(.leading, 6)
+        .padding(.bottom, 6)
+        .overlay(alignment: .topTrailing) {
+            if !raw.isEmpty {
+                RippleCopyButton(text: raw, compact: true)
+                    .scaleEffect(0.82)
+                    .opacity(0.75)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("思考内容")
     }
 
     @ViewBuilder private func stepDetailBox(_ step: RippleActivity.Tool, text: String) -> some View {

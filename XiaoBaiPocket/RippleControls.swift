@@ -432,17 +432,17 @@ struct RippleTopFadeBackdrop: View {
             )
             .padding(.bottom, -18)
         } else {
-            let tintTop: Double = style == .frosted ? 0.92 : (style == .minimal ? 0.52 : 0.78)
+            let tintTop: Double = style == .frosted ? 0.94 : (style == .minimal ? 0.62 : 0.88)
             let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
-            let tail: CGFloat = style == .minimal ? -28 : -32
+            let tail: CGFloat = style == .minimal ? -32 : -40
             ZStack {
                 Rectangle().fill(material)
-                    .opacity(style == .minimal ? 0.78 : (style == .frosted ? 0.98 : 0.94))
+                    .opacity(style == .minimal ? 0.82 : (style == .frosted ? 0.99 : 0.97))
                 LinearGradient(
                     stops: [
                         .init(color: RippleInk.canvas.opacity(tintTop), location: 0),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.62), location: 0.55),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.22), location: 0.80),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.72), location: 0.56),
+                        .init(color: RippleInk.canvas.opacity(tintTop * 0.28), location: 0.82),
                         .init(color: RippleInk.canvas.opacity(0), location: 1)
                     ],
                     startPoint: .top,
@@ -453,8 +453,8 @@ struct RippleTopFadeBackdrop: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black.opacity(0.96), location: 0.60),
-                        .init(color: .black.opacity(0.42), location: 0.84),
+                        .init(color: .black.opacity(0.98), location: 0.66),
+                        .init(color: .black.opacity(0.45), location: 0.86),
                         .init(color: .clear, location: 1)
                     ],
                     startPoint: .top,
@@ -463,6 +463,25 @@ struct RippleTopFadeBackdrop: View {
             )
             .padding(.bottom, tail)
         }
+    }
+}
+
+struct RippleBottomFadeBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let topFade: Double = reduceTransparency ? 0.94 : 0.82
+        LinearGradient(
+            stops: [
+                .init(color: RippleInk.canvas.opacity(0), location: 0),
+                .init(color: RippleInk.canvas.opacity(topFade * 0.42), location: 0.34),
+                .init(color: RippleInk.canvas.opacity(topFade * 0.88), location: 0.72),
+                .init(color: RippleInk.canvas.opacity(topFade), location: 1)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .padding(.top, -32)
     }
 }
 

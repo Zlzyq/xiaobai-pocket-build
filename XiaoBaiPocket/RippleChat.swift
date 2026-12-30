@@ -1120,6 +1120,13 @@ private struct RippleDock: View {
         .buttonStyle(RipplePress())
         .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
         .frame(maxWidth: 760).padding(.top, 3).padding(.bottom, 8)
+        .background {
+            if !home {
+                RippleBottomFadeBackdrop()
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
+            }
+        }
         .onValueChange(of: phase) { status in
             if status != .active { finish(true); input.field.endHold(cancel: true) }
             if status == .active && tray { scene.send("tray", "open") }
