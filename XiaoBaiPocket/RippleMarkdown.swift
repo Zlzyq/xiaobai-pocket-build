@@ -388,8 +388,8 @@ private struct MarkdownBlockView: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var rippleTheme: Theme {
-        Theme()
+    private var rippleTheme: MarkdownUI.Theme {
+        MarkdownUI.Theme()
             .text {
                 ForegroundColor(RippleInk.text)
             }
