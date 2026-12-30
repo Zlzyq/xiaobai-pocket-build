@@ -779,9 +779,9 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
         let hasChanges = nextOrder != itemOrder || envChanged || nextOrder.contains { itemMap[$0] != nextMap[$0] }
 
-        // Coalesce pure streaming-token growth at ~85ms (~12Hz) so UICollectionView never
-        // runs 4x synchronous layoutIfNeeded() passes per token while still flushing the
-        // very first answer token and every structural transition immediately at 0ms.
+        // Keep collection snapshot updates frame-paced (~16ms) instead of batching large
+        // chunks at 85ms. MarkdownDisplayView's TypewriterEngine (CADisplayLink) handles
+        // smooth progressive reveal even when the server delivers big bursts.
         if hasChanges, !envChanged, !insetChanged, focusTarget == nil, prependedAnchorID == nil,
            nextOrder == itemOrder, let liveID,
            let oldSig = itemMap[.message(liveID)], let newSig = nextMap[.message(liveID)],
@@ -790,7 +790,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
            oldSig.activityState == newSig.activityState,
            oldSig.line?.text != newSig.line?.text {
             let now = CACurrentMediaTime()
-            let remaining = 0.085 - (now - lastStreamCommitAt)
+            let remaining = 0.016 - (now - lastStreamCommitAt)
             if remaining > 0.005 {
                 latestPendingStreamArgs = (scene, meta, lines, generation, focus, dockInset, env, onSheet, onBlankTap)
                 if pendingStreamFlush == nil {

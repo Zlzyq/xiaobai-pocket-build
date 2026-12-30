@@ -7,13 +7,9 @@ options:
   createIntermediateGroups: true
 
 packages:
-  MarkdownView:
-    url: https://github.com/LiYanan2004/MarkdownView.git
-    exactVersion: 3.1.0
-  # Link the same highlighter MarkdownView already uses, for the shared copy toolbar.
-  Highlightr:
-    url: https://github.com/raspu/Highlightr.git
-    exactVersion: 2.3.0
+  MarkdownDisplayView:
+    url: https://github.com/zjc19891106/MarkdownDisplayView.git
+    exactVersion: 2.2.3
   Glur:
     url: https://github.com/joogps/Glur.git
     exactVersion: 2.1.2
@@ -34,7 +30,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "2.0.0"
-    CURRENT_PROJECT_VERSION: "85"
+    CURRENT_PROJECT_VERSION: "86"
 
 targets:
   XiaoBaiPocket:
@@ -46,10 +42,8 @@ targets:
           - Info.plist
           - ChatLayout/LICENSE.txt
     dependencies:
-      - package: MarkdownView
-        product: MarkdownView
-      - package: Highlightr
-        product: Highlightr
+      - package: MarkdownDisplayView
+        product: MarkdownDisplayView
       - package: Glur
         product: Glur
       - package: Defaults
@@ -89,10 +83,8 @@ targets:
           - SpeechCapture.swift
       - path: Smoke/Preview.swift
     dependencies:
-      - package: MarkdownView
-        product: MarkdownView
-      - package: Highlightr
-        product: Highlightr
+      - package: MarkdownDisplayView
+        product: MarkdownDisplayView
       - package: Glur
         product: Glur
       - package: Defaults

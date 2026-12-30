@@ -1,168 +1,375 @@
-import MarkdownView
-@preconcurrency import Highlightr
+import MarkdownDisplayView
 import SwiftUI
 import UIKit
 
-/// Thin glue wrapper around `LiYanan2004/MarkdownView` (3.1.0, MIT), built directly on
-/// Apple's official `swift-markdown`, `Highlightr`, `SwiftMath`, and `RichText`.
-/// - Completed messages render synchronously via `MarkdownView(source)` so `ChatLayout`
-///   gets exact heights on the first layout pass with zero blank frames.
-/// - Live streaming messages feed `StreamingMarkdownSource` + `StreamingMarkdownReader`
-///   so document parsing runs incrementally in the background at a calm cadence instead
-///   of re-parsing the entire message on every token on the main thread.
+/// Thin SwiftUI adapter over `zjc19891106/MarkdownDisplayView` (2.2.3, Apache-2.0):
+/// - Live streaming uses `beginRealStreaming` / `appendStreamData` / `endRealStreaming`
+///   backed by `MarkdownStreamBuffer` + `TypewriterEngine` (CADisplayLink 60/120Hz with
+///   natural CJK/English punctuation pauses). Even when the server bursts or finishes
+///   early, text keeps revealing progressively until the queue drains cleanly.
+/// - Completed messages use synchronous `MarkdownRenderer.prepare(_:)` + `setPreparedContent(_:)`
+///   with width/style/content caching so `ChatLayout` measures exact heights on frame 0.
 struct RippleMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    // Base sizes at the standard Dynamic Type setting. Keep the system body font.
+
+    // Keep B85 compact Dynamic Type heading metrics so headings stay balanced on iPhone.
+    @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 24
     @ScaledMetric(relativeTo: .title3) private var sectionSize: CGFloat = 21
     @ScaledMetric(relativeTo: .headline) private var subheadingSize: CGFloat = 18
     @ScaledMetric(relativeTo: .subheadline) private var tableSize: CGFloat = 15
     @ScaledMetric(relativeTo: .footnote) private var codeSize: CGFloat = 14
-    @State private var streamSource = StreamingMarkdownSource()
+
+    @State private var streamHeight: CGFloat = 0
+    @State private var isDraining = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.streaming == rhs.streaming && lhs.source == rhs.source
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if streaming {
-                StreamingMarkdownReader(streamSource) { parseResult in
-                    styled(MarkdownView(parseResult))
-                }
-                .markdownStreamingRenderThrottle(.milliseconds(80))
-                .onAppear {
-                    streamSource.text = source
-                }
-                .onValueChange(of: source) { next in
-                    streamSource.text = next
-                }
-                .onDisappear {
-                    streamSource.text = source
-                    streamSource.finishStreaming()
-                }
-            } else {
-                styled(MarkdownView(source))
-            }
+        let isDark = colorScheme == .dark
+        let styleKey = "\(isDark ? 1 : 0)-\(Int((bodySize * 10).rounded()))-\(Int((titleSize * 10).rounded()))-\(Int((codeSize * 10).rounded()))"
+        let config = makeConfiguration(isDark: isDark)
 
-            if streaming && !UIAccessibility.isVoiceOverRunning {
+        VStack(alignment: .leading, spacing: 4) {
+            MarkdownDisplayBridge(
+                source: source,
+                streaming: streaming,
+                reduceMotion: reduceMotion,
+                config: config,
+                styleKey: styleKey,
+                openURL: openURL,
+                streamHeight: $streamHeight,
+                isDraining: $isDraining
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if (streaming || isDraining) && !UIAccessibility.isVoiceOverRunning {
                 StreamingCaretView(reduceMotion: reduceMotion)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func styled<V: View>(_ content: V) -> some View {
-        content
-            .markdownMathRenderingEnabled(true)
-            .font(UIFont.systemFont(ofSize: titleSize, weight: .bold), for: .h1)
-            .font(UIFont.systemFont(ofSize: sectionSize, weight: .bold), for: .h2)
-            .font(UIFont.systemFont(ofSize: subheadingSize, weight: .semibold), for: .h3)
-            .font(UIFont.preferredFont(forTextStyle: .headline), for: .h4)
-            .font(UIFont.systemFont(ofSize: tableSize, weight: .semibold), for: .h5)
-            .font(UIFont.systemFont(ofSize: tableSize, weight: .medium), for: .h6)
-            .padding(.top, 8, for: .h1, .h2)
-            .padding(.top, 4, for: .h3, .h4, .h5, .h6)
-            .markdownComponentSpacing(10)
-            .font(UIFont.systemFont(ofSize: tableSize, weight: .semibold), for: .tableHeader)
-            .font(UIFont.systemFont(ofSize: tableSize), for: .tableBody)
-            .markdownTableStyle(ScrollableMarkdownTable())
-            .markdownBlockQuoteStyle(.github)
-            .markdownCodeBlockStyle(RippleCodeBlockStyle(size: codeSize))
-            .tint(RippleInk.accent, for: .link)
-            .tint(RippleInk.text, for: .inlineCodeBlock)
-            .tint(Color.secondary, for: .blockQuote)
-            .foregroundStyle(RippleInk.text)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func makeConfiguration(isDark: Bool) -> MarkdownConfiguration {
+        var config = isDark ? MarkdownConfiguration.dark : MarkdownConfiguration.default
+        let textColor = isDark ? UIColor(rippleHex: 0xeaeaec) : UIColor(rippleHex: 0x1d1d1f)
+        let accentColor = isDark ? UIColor(rippleHex: 0x7297f7) : UIColor(rippleHex: 0x395bae)
+        let fillColor = isDark ? UIColor(rippleHex: 0x1c1c1e) : UIColor(rippleHex: 0xf6f6f7)
+        let subduedColor = isDark ? UIColor(rippleHex: 0x939599) : UIColor(rippleHex: 0x71747b)
+        let borderColor = isDark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.12)
+
+        config.bodyFont = .systemFont(ofSize: bodySize)
+        config.h1Font = .systemFont(ofSize: titleSize, weight: .bold)
+        config.h2Font = .systemFont(ofSize: sectionSize, weight: .bold)
+        config.h3Font = .systemFont(ofSize: subheadingSize, weight: .semibold)
+        config.h4Font = .preferredFont(forTextStyle: .headline)
+        config.h5Font = .systemFont(ofSize: tableSize, weight: .semibold)
+        config.h6Font = .systemFont(ofSize: tableSize, weight: .medium)
+        config.codeFont = .monospacedSystemFont(ofSize: codeSize, weight: .regular)
+        config.blockquoteFont = .italicSystemFont(ofSize: bodySize)
+
+        config.textColor = textColor
+        config.headingColor = textColor
+        config.linkColor = accentColor
+        config.linkUnderlineEnabled = false
+        config.codeTextColor = textColor
+        config.codeBackgroundColor = fillColor
+        config.blockquoteTextColor = subduedColor
+        config.blockquoteBarColor = subduedColor.withAlphaComponent(0.65)
+        config.blockquoteBackgroundColor = fillColor.withAlphaComponent(0.55)
+        config.tableBorderColor = borderColor
+        config.tableHeaderBackgroundColor = fillColor
+        config.tableRowBackgroundColor = .clear
+        config.tableAlternateRowBackgroundColor = fillColor.withAlphaComponent(0.35)
+        config.horizontalRuleColor = borderColor
+        config.latexFontSize = max(16, bodySize + 1)
+        config.latexTextColor = textColor
+        config.latexBackgroundColor = .clear
+        config.syntaxColors = .xcode
+        config.syntaxColorsDark = .xcodeDark
+
+        config.paragraphTopSpacing = 0
+        config.paragraphBottomSpacing = 8
+        config.headingTopSpacing = 12
+        config.headingBottomSpacing = 6
+        config.codeBlockAppearance = MarkdownBlockAppearance(cornerRadius: 16)
+        config.softBreakStyle = .lineBreak
+
+        // Start progressive streaming right away instead of waiting for 50 chars.
+        // MarkdownStreamBuffer still holds open fences/LaTeX/tables until safe.
+        config.streamMinModuleLength = 1
+        config.typewriterTextMode = .reveal
+        config.typewriterHeightUpdateInterval = 8
+        config.streamingHapticFeedbackStyle = .none
+        return config
     }
 }
 
-// MarkdownView's default toolbar hardcodes a second copy symbol. Reuse
-// Ripple's code card and the same copy control as the message action row.
-private struct RippleCodeBlockStyle: MarkdownCodeBlockStyle {
-    let size: CGFloat
-    func makeBody(configuration: Configuration) -> some View {
-        RippleCodeBlockView(block: configuration, size: size)
+private struct MarkdownDisplayBridge: UIViewRepresentable {
+    let source: String
+    let streaming: Bool
+    let reduceMotion: Bool
+    let config: MarkdownConfiguration
+    let styleKey: String
+    let openURL: OpenURLAction
+    @Binding var streamHeight: CGFloat
+    @Binding var isDraining: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
     }
-}
 
-private struct RippleCodeBlockView: View {
-    let block: MarkdownCodeBlockStyleConfiguration
-    let size: CGFloat
-    @Environment(\.colorScheme) private var scheme
-    @State private var highlighted: AttributedString?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6) {
-                Text(verbatim: block.language.flatMap { $0.isEmpty ? nil : $0 } ?? "代码")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                RippleCopyButton(text: block.code, compact: true)
-                    .accessibilityIdentifier("ripple.code.copy")
-            }
-            .padding(.leading, 14).padding(.trailing, 4)
-            Divider().opacity(0.6)
-            ScrollView(.horizontal) {
-                Group {
-                    if let highlighted { Text(highlighted) }
-                    else { Text(verbatim: block.code) }
+    func makeUIView(context: Context) -> MarkdownViewTextKit {
+        let view = MarkdownViewTextKit(frame: .zero)
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.clipsToBounds = false
+        view.configuration = config
+        view.enableTypewriterEffect = !reduceMotion
+        view.updateTypewriterSpeed(charsPerStep: 2, baseDuration: 0.022, elementGapDuration: 0.035)
+        view.onLinkTap = { url in
+            _ = openURL(url)
+        }
+        view.onHeightChange = { [weak coordinator = context.coordinator, weak view] height in
+            guard let coordinator, let view else { return }
+            coordinator.handleHeightChange(height, view: view)
+        }
+        context.coordinator.bind(
+            view: view,
+            onStreamHeight: { next in
+                if abs(streamHeight - next) >= 1.5 {
+                    streamHeight = next
                 }
-                .font(.system(size: size, design: .monospaced))
-                .lineSpacing(4)
-                .fixedSize(horizontal: true, vertical: true)
-                .padding(14)
-                .textSelection(.enabled)
+            },
+            onDrainingChange: { next in
+                if isDraining != next {
+                    isDraining = next
+                }
             }
-            .fixedSize(horizontal: false, vertical: true)
-            .rippleScrollBounceBasedOnSize()
+        )
+        return view
+    }
+
+    func updateUIView(_ view: MarkdownViewTextKit, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onStreamHeight = { next in
+            if abs(streamHeight - next) >= 1.5 {
+                streamHeight = next
+            }
         }
-        .background(RippleInk.summaryFill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .task(id: HighlightRequest(block: block, scheme: scheme)) {
-            highlighted = nil
-            // Show plain text immediately while the stream is changing.
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled else { return }
-            let value = await Self.highlight(block, dark: scheme == .dark)
-            if !Task.isCancelled { highlighted = value }
+        coordinator.onDrainingChange = { next in
+            if isDraining != next {
+                isDraining = next
+            }
+        }
+        view.onLinkTap = { url in
+            _ = openURL(url)
+        }
+
+        if coordinator.lastStyleKey != styleKey {
+            view.configuration = config
+            coordinator.lastStyleKey = styleKey
+            coordinator.invalidateStaticCache()
+        }
+
+        view.enableTypewriterEffect = !reduceMotion
+        let targetWidth = coordinator.resolvedWidth(for: view)
+        view.preferredMeasurementWidth = targetWidth
+
+        if streaming {
+            if !coordinator.isStreamingActive {
+                coordinator.isStreamingActive = true
+                coordinator.setDraining(false)
+                coordinator.fedSource = ""
+                coordinator.latestStreamingHeight = 0
+                coordinator.invalidateStaticCache()
+                view.updateTypewriterSpeed(charsPerStep: 2, baseDuration: 0.022, elementGapDuration: 0.035)
+                view.beginRealStreaming(autoScrollBottom: false)
+            }
+            if source.hasPrefix(coordinator.fedSource) {
+                if source.count > coordinator.fedSource.count {
+                    let delta = String(source.dropFirst(coordinator.fedSource.count))
+                    coordinator.fedSource = source
+                    view.appendStreamData(delta)
+                }
+            } else {
+                // Server rewrote prefix (e.g. content_reset or reconnect snapshot).
+                coordinator.fedSource = source
+                view.beginRealStreaming(autoScrollBottom: false)
+                if !source.isEmpty {
+                    view.appendStreamData(source)
+                }
+            }
+            return
+        }
+
+        if coordinator.isStreamingActive {
+            if source.hasPrefix(coordinator.fedSource), source.count > coordinator.fedSource.count {
+                let delta = String(source.dropFirst(coordinator.fedSource.count))
+                coordinator.fedSource = source
+                view.appendStreamData(delta)
+            } else if source != coordinator.fedSource {
+                coordinator.isStreamingActive = false
+                coordinator.setDraining(false)
+                let prepared = coordinator.prepareStatic(source: source, config: config, width: targetWidth, styleKey: styleKey)
+                view.setPreparedContent(prepared)
+                return
+            }
+
+            if reduceMotion {
+                coordinator.isStreamingActive = false
+                coordinator.setDraining(false)
+                let prepared = coordinator.prepareStatic(source: source, config: config, width: targetWidth, styleKey: styleKey)
+                view.setPreparedContent(prepared)
+            } else {
+                // Let TypewriterEngine finish revealing remaining buffered text gracefully.
+                coordinator.isStreamingActive = false
+                coordinator.setDraining(true)
+                let finishedSource = source
+                let finishedStyleKey = styleKey
+                let finishedConfig = config
+                view.endRealStreaming { [weak coordinator, weak view] in
+                    DispatchQueue.main.async {
+                        guard let coordinator, let view else { return }
+                        coordinator.setDraining(false)
+                        guard !coordinator.isStreamingActive else { return }
+                        let width = coordinator.resolvedWidth(for: view)
+                        let prepared = coordinator.prepareStatic(
+                            source: finishedSource,
+                            config: finishedConfig,
+                            width: width,
+                            styleKey: finishedStyleKey
+                        )
+                        coordinator.lastAppliedStaticKey = coordinator.staticCacheKey
+                        coordinator.latestStreamingHeight = max(coordinator.latestStreamingHeight, prepared.estimatedTotalHeight)
+                        view.invalidateIntrinsicContentSize()
+                        coordinator.onStreamHeight?(prepared.estimatedTotalHeight)
+                    }
+                }
+            }
+            return
+        }
+
+        if coordinator.isDraining {
+            // Keep revealing the buffered tail without overwriting the active typewriter view.
+            return
+        }
+
+        let prepared = coordinator.prepareStatic(source: source, config: config, width: targetWidth, styleKey: styleKey)
+        if coordinator.lastAppliedStaticKey != coordinator.staticCacheKey {
+            coordinator.lastAppliedStaticKey = coordinator.staticCacheKey
+            view.setPreparedContent(prepared)
         }
     }
 
-    private struct HighlightRequest: Equatable {
-        let block: MarkdownCodeBlockStyleConfiguration
-        let scheme: ColorScheme
-    }
-
-    // MarkdownView's Highlightr supplies all syntax rules and colours. Leave
-    // font metrics to SwiftUI so highlighting never changes the row height.
-    nonisolated private static func highlight(_ block: MarkdownCodeBlockStyleConfiguration, dark: Bool) async -> AttributedString? {
-        guard !block.code.isEmpty, let engine = Highlightr(),
-              engine.setTheme(to: dark ? "atom-one-dark" : "xcode"),
-              !Task.isCancelled,
-              let result = engine.highlight(block.code, as: block.language?.lowercased()),
-              result.string == block.code else { return nil }
-        let styled = NSMutableAttributedString(attributedString: result)
-        styled.removeAttribute(.font, range: NSRange(location: 0, length: styled.length))
-        return AttributedString(styled)
-    }
-}
-
-// Keep MarkdownView's native grid, alignment and separators. Only the table
-// can pan sideways, so a wide column never expands the surrounding chat row.
-private struct ScrollableMarkdownTable: MarkdownTableStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ScrollView(.horizontal) {
-            DefaultMarkdownTableStyle.default.makeBody(configuration: configuration)
-                .fixedSize(horizontal: true, vertical: true)
-                .background(RippleInk.summaryFill, in: RoundedRectangle(cornerRadius: 20))
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: MarkdownViewTextKit, context: Context) -> CGSize? {
+        guard let proposedWidth = proposal.width, proposedWidth > 0, proposedWidth.isFinite else {
+            return nil
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .rippleScrollBounceBasedOnSize()
+        let coordinator = context.coordinator
+        coordinator.lastMeasuredWidth = proposedWidth
+
+        if streaming || coordinator.isStreamingActive || coordinator.isDraining {
+            let liveHeight = max(coordinator.latestStreamingHeight, uiView.intrinsicContentSize.height)
+            let fallback: CGFloat = source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 1 : max(24, config.bodyFont.lineHeight + 8)
+            return CGSize(width: proposedWidth, height: max(fallback, ceil(liveHeight > 1 ? liveHeight : fallback)))
+        }
+
+        let prepared = coordinator.prepareStatic(source: source, config: config, width: proposedWidth, styleKey: styleKey)
+        return CGSize(width: proposedWidth, height: max(1, ceil(prepared.estimatedTotalHeight)))
+    }
+
+    static func dismantleUIView(_ uiView: MarkdownViewTextKit, coordinator: Coordinator) {
+        uiView.onHeightChange = nil
+        uiView.onLinkTap = nil
+        uiView.onStreamingStep = nil
+        uiView.resetForReuse()
+        coordinator.isStreamingActive = false
+        coordinator.isDraining = false
+        coordinator.onStreamHeight = nil
+        coordinator.onDrainingChange = nil
+    }
+
+    final class Coordinator {
+        var lastStyleKey = ""
+        var lastMeasuredWidth: CGFloat = 0
+        var isStreamingActive = false
+        var isDraining = false
+        var fedSource = ""
+        var latestStreamingHeight: CGFloat = 0
+        var onStreamHeight: ((CGFloat) -> Void)?
+        var onDrainingChange: ((Bool) -> Void)?
+
+        var staticCacheKey = ""
+        var lastAppliedStaticKey = ""
+        private var cachedSource = ""
+        private var cachedPrepared: MarkdownPreparedContent?
+
+        func bind(
+            view: MarkdownViewTextKit,
+            onStreamHeight: @escaping (CGFloat) -> Void,
+            onDrainingChange: @escaping (Bool) -> Void
+        ) {
+            self.onStreamHeight = onStreamHeight
+            self.onDrainingChange = onDrainingChange
+        }
+
+        func setDraining(_ value: Bool) {
+            guard isDraining != value else { return }
+            isDraining = value
+            DispatchQueue.main.async { [weak self] in
+                self?.onDrainingChange?(value)
+            }
+        }
+
+        func resolvedWidth(for view: MarkdownViewTextKit) -> CGFloat {
+            if lastMeasuredWidth > 1 { return lastMeasuredWidth }
+            if view.bounds.width > 1 { return view.bounds.width }
+            return max(240, UIScreen.main.bounds.width - 42)
+        }
+
+        func handleHeightChange(_ height: CGFloat, view: MarkdownViewTextKit) {
+            guard isStreamingActive || isDraining, height > 1, height.isFinite else { return }
+            guard abs(height - latestStreamingHeight) > 0.5 else { return }
+            latestStreamingHeight = height
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                view.invalidateIntrinsicContentSize()
+                self.onStreamHeight?(height)
+            }
+        }
+
+        func invalidateStaticCache() {
+            staticCacheKey = ""
+            lastAppliedStaticKey = ""
+            cachedSource = ""
+            cachedPrepared = nil
+        }
+
+        func prepareStatic(
+            source: String,
+            config: MarkdownConfiguration,
+            width: CGFloat,
+            styleKey: String
+        ) -> MarkdownPreparedContent {
+            let quantizedWidth = max(1, (width * 10).rounded() / 10)
+            let key = "\(styleKey)|\(Int(quantizedWidth * 10))|\(source.utf8.count)"
+            if key == staticCacheKey, cachedSource == source, let cachedPrepared {
+                return cachedPrepared
+            }
+            let prepared = MarkdownRenderer(configuration: config, containerWidth: quantizedWidth).prepare(source)
+            staticCacheKey = key
+            cachedSource = source
+            cachedPrepared = prepared
+            return prepared
+        }
     }
 }
 
@@ -182,5 +389,16 @@ private struct StreamingCaretView: View {
                     .foregroundColor(visible ? .secondary : .clear)
             }
         }
+    }
+}
+
+private extension UIColor {
+    convenience init(rippleHex hex: Int) {
+        self.init(
+            red: CGFloat((hex >> 16) & 255) / 255,
+            green: CGFloat((hex >> 8) & 255) / 255,
+            blue: CGFloat(hex & 255) / 255,
+            alpha: 1
+        )
     }
 }
