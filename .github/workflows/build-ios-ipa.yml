@@ -61,7 +61,6 @@ jobs:
             -project XiaoBaiPocket.xcodeproj \
             -scheme XiaoBaiPocket \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
             -clonedSourcePackagesDirPath build/SourcePackages \

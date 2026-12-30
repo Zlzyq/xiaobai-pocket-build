@@ -28,11 +28,9 @@ xcodebuild \
   -project XiaoBaiPocket.xcodeproj \
   -scheme Preview \
   -configuration Debug \
-  -sdk iphonesimulator \
-  -destination "generic/platform=iOS Simulator" \
+  -destination "id=$UDID" \
   -derivedDataPath build/PreviewDerivedData \
   -skipMacroValidation \
-  ARCHS="$(uname -m)" \
   ONLY_ACTIVE_ARCH=YES \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
