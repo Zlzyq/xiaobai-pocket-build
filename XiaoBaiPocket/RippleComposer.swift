@@ -128,6 +128,7 @@ private final class SendButton: UIButton {
 /// The revision check keeps late layout replies away from the insertion point.
 final class RippleComposer: UIView, UITextViewDelegate {
     private let editor = MessageTextView()
+    var hasKeyboardFocus: Bool { editor.isFirstResponder || isFirstResponder }
     private let keyboardFrames = KeyboardFrames()
     var keyboardTiming: String { keyboardFrames.summary }
     private var textSize: (width: CGFloat, lineHeight: CGFloat, height: CGFloat)?

@@ -56,6 +56,7 @@ final class TimelineFollow: ObservableObject {
     fileprivate weak var endMarker: UIView?
     fileprivate weak var replyMarker: TimelineMarker.Marker?
     fileprivate var replyResized: ((String) -> Void)?
+    fileprivate var returnToEnd: ((Bool) -> Void)?
     private(set) var liveID: String?
     private(set) var finishingID: String?
 
@@ -289,10 +290,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var activityStates: [String: RippleActivityState] = [:]
     private var fileNotices: [String: String] = [:]
 
-    private var transcriptTop: NSLayoutConstraint?
     func setHeaderHeight(_ height: CGFloat) {
         guard abs(additionalSafeAreaInsets.top - height) > 0.5 else { return }
-        transcriptTop?.constant = -height
         additionalSafeAreaInsets.top = height
     }
 
@@ -354,7 +353,9 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: chatLayout)
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
-        collectionView.alwaysBounceVertical = true
+        // Short conversations only need a vertical pan to dismiss an open keyboard.
+        // Otherwise UIKit can drag half an empty screen past the last short message.
+        collectionView.alwaysBounceVertical = scene.input.field.hasKeyboardFocus
         collectionView.showsHorizontalScrollIndicator = false
         collectionView.keyboardDismissMode = .interactive
         collectionView.contentInsetAdjustmentBehavior = .always
@@ -381,14 +382,11 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         blankTap.delegate = self
         collectionView.addGestureRecognizer(blankTap)
 
-        // Scroll behind the floating controls, stopping at the actual status
-        // area. No full-width blur, mask or wallpaper overlay is needed.
+        // Clip just the transcript below the real header. The wallpaper extends
+        // behind the glass, and no moving text can intersect a button.
         view.addSubview(collectionView)
-        let top = collectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor,
-                                                       constant: -additionalSafeAreaInsets.top)
-        transcriptTop = top
         NSLayoutConstraint.activate([
-            top,
+            collectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -411,6 +409,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             return cell
         })
 
+        follow.returnToEnd = { [weak self] animated in self?.scrollToBottomFromButton(animated: animated) }
         follow.replyResized = { [weak self] id in
             guard let self, self.latestReplyID == id, !self.isUserInteracting else { return }
             guard self.follow.pinned else { self.syncMetricsFromScrollView(); return }
@@ -421,12 +420,15 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         // Pre-pin BEFORE UIKit's keyboard spring animation starts whenever the reader
         // is visually at the bottom (including after manually scrolling down without
         // tapping ↓), so messages push up in 120Hz lockstep with the keyboard.
+        NotificationCenter.default.addObserver(self, selector: #selector(keyboardDidHide),
+                                                name: UIResponder.keyboardDidHideNotification, object: nil)
         keyboardObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardWillShowNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.collectionView.alwaysBounceVertical = true
                 guard let self, self.isViewLoaded, self.collectionView.bounds.height > 1,
                       !self.follow.pinned, !self.itemOrder.isEmpty else { return }
                 if self.distanceToBottom() <= 64 {
@@ -435,6 +437,10 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                 }
             }
         }
+    }
+
+    @objc private func keyboardDidHide() {
+        collectionView.alwaysBounceVertical = false
     }
 
     deinit {
@@ -1448,7 +1454,7 @@ struct RippleTimeline: View {
     let revision: Int
     let focus: String?
     var headerHeight: CGFloat = 0
-    @StateObject private var follow = TimelineFollow()
+    let follow: TimelineFollow
     @State private var sheet: MessageSheet?
     @State private var controllerRef = TimelineControllerRef()
 
@@ -1494,8 +1500,9 @@ struct RippleTimeline: View {
             controllerRef.controller?.handleLocalSubmission()
         }
         .overlay(alignment: .bottomTrailing) {
-            TimelineReturnButton(follow: follow, clear: meta.photo == true, dockInset: dockInset) {
-                controllerRef.controller?.scrollToBottomFromButton(animated: !reduceMotion)
+            if meta.mode == "muse" {
+                TimelineReturnButton(follow: follow, clear: meta.photo == true)
+                    .padding(.trailing, 20).padding(.bottom, dockInset + 8)
             }
         }
         // Hold sheets above the recycled cells so streaming updates or cache
@@ -1588,9 +1595,9 @@ private struct RippleMessage: View {
                 )
             } else if !line.progress.isEmpty {
                 HStack(spacing: 8) {
-                    if line.live { RippleSkeleton.small }
+                    if line.live { ProgressView().controlSize(.small) }
                     Text(line.progress).lineLimit(1)
-                }.font(.footnote).foregroundStyle(RippleInk.thought).frame(minHeight: 44)
+                }.font(.subheadline).foregroundStyle(RippleInk.subdued).frame(minHeight: 44)
             }
             if let media = line.media, !media.isEmpty {
                 MessagePhotos(scene: scene, photos: media)
@@ -1845,22 +1852,20 @@ private struct DocumentCard: View {
     }
 }
 
-private struct TimelineReturnButton: View {
+struct TimelineReturnButton: View {
     @ObservedObject var follow: TimelineFollow
     let clear: Bool
-    let dockInset: CGFloat
-    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if follow.showReturn {
-            Button(action: action) {
+            Button { follow.returnToEnd?(!reduceMotion) } label: {
                 RippleIcon(.down).target
-                    .rippleGlassCircle(interactive: true, clear: clear)
+                    .rippleHeaderGlassCapsule(interactive: true, clear: clear)
             }
             .buttonStyle(RipplePress())
             .accessibilityLabel("回到底部")
-            .padding(.trailing, 20)
-            .padding(.bottom, dockInset + 8)
+            .accessibilityIdentifier("ripple.timeline.return")
         }
     }
 }

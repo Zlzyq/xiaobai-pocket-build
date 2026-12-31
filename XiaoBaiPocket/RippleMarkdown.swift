@@ -3,18 +3,93 @@ import SwiftStreamingMarkdown
 import SwiftUI
 import UIKit
 
-/// The bridge already supplies complete snapshots. Replay the latest one when a
-/// recycled row reappears, with a fresh sequence for each Microsoft consumer.
-private final class RippleStreamingSource: ObservableObject, StreamedMarkdownSource {
-    let snapshots = CurrentValueSubject<String?, Never>(nil)
+private struct MarkdownFrame: Equatable {
+    let text: String
+    let live: Bool
+}
 
-    var text: AsyncStream<String> {
+/// Only the most recent *complete* frame matters when parsing is slower than
+/// playback. A new appearance or a Dynamic Type change replays that frame.
+private final class RippleStreamingSource: ObservableObject {
+    let snapshots = CurrentValueSubject<MarkdownFrame?, Never>(nil)
+
+    var frames: AsyncStream<MarkdownFrame> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let subscription = snapshots.compactMap { $0 }.removeDuplicates().sink { snapshot in
                 continuation.yield(snapshot)
             }
             continuation.onTermination = { _ in subscription.cancel() }
         }
+    }
+}
+
+/// Upstream StreamingText owns timing, catch-up and Unicode segmentation.
+/// Feed it just the new bytes. History, corrections and completion bypass playback.
+@available(iOS 17.0, *)
+private struct RipplePlayback: View {
+    let text: String
+    let source: RippleStreamingSource
+    @State private var player: StreamingTextModel?
+
+    var body: some View {
+        Color.clear
+            .onAppear {
+                // The first packet and an offscreen row returning to view are already readable.
+                player = StreamingTextModel(text: text, pacing: .init(charactersPerSecond: 42, catchUpDuration: 0.31))
+                source.snapshots.send(MarkdownFrame(text: text, live: true))
+            }
+            .onChange(of: text) { _, next in
+                guard let player else { return }
+                let prior = player.fullText.utf8
+                if next.utf8.starts(with: prior) {
+                    player.append(String(decoding: next.utf8.dropFirst(prior.count), as: UTF8.self))
+                } else {
+                    player.reset()
+                    player.append(next)
+                    player.revealAll()
+                }
+            }
+            .onChange(of: player?.displayedText) { _, visible in
+                if let visible { source.snapshots.send(MarkdownFrame(text: visible, live: true)) }
+            }
+            .onDisappear {
+                player?.reset()
+                player = nil
+            }
+    }
+}
+
+private struct RippleLiveDocument: View {
+    let frame: MarkdownFrame
+    let config: MarkdownRenderConfig
+    let listener: RippleMarkdownListener
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var source = RippleStreamingSource()
+    @State private var rendered: RenderableDocument = .empty
+
+    var body: some View {
+        DocumentView(renderableDocument: rendered, config: config, listener: listener)
+            .background {
+                if #available(iOS 17.0, *), frame.live, !reduceMotion {
+                    RipplePlayback(text: frame.text, source: source)
+                } else {
+                    Color.clear
+                        .onAppear { source.snapshots.send(frame) }
+                        .onValueChange(of: frame) { source.snapshots.send($0) }
+                }
+            }
+            .task(id: config) {
+                let parser = MarkdownParserImpl()
+                for await next in source.frames {
+                    if Task.isCancelled { return }
+                    // Microsoft's convenience overload disables partial emphasis and
+                    // table rewrites. Only interpret an unfinished tail during streaming.
+                    let result = await parser.parse(text: next.text, option: .init(speculativeRewrite: next.live))
+                    let document = await RenderableDocument(document: result.document, config: config)
+                    if Task.isCancelled { return }
+                    rendered = document
+                }
+            }
     }
 }
 
@@ -53,7 +128,6 @@ struct RippleMarkdown: View, Equatable {
     @ScaledMetric(relativeTo: .subheadline) private var tableSize: CGFloat = 14.5
     @ScaledMetric(relativeTo: .footnote) private var codeSize: CGFloat = 14
 
-    @StateObject private var streamSource = RippleStreamingSource()
     @State private var usedLiveStream = false
     private let listener = RippleMarkdownListener()
 
@@ -68,12 +142,8 @@ struct RippleMarkdown: View, Equatable {
             if streaming || usedLiveStream {
                 // Keep the same document through the final packet. Switching to a
                 // fresh MarkdownView would briefly replace the answer with an empty row.
-                StreamedMarkdownView(source: streamSource, config: config, listener: listener)
-                    .onAppear {
-                        usedLiveStream = true
-                        streamSource.snapshots.send(source)
-                    }
-                    .onValueChange(of: source) { streamSource.snapshots.send($0) }
+                RippleLiveDocument(frame: MarkdownFrame(text: source, live: streaming), config: config, listener: listener)
+                    .onAppear { usedLiveStream = true }
             } else {
                 MarkdownView(text: source, config: config, listener: listener)
             }

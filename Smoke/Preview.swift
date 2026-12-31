@@ -1033,7 +1033,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let actionMeta = scene.meta, let last = scene.lines.last, let report = last.usage else {
             fatalError("Missing toolbar fixture")
         }
-        let timeline = RippleTimeline(scene: scene, meta: actionMeta, lines: scene.lines, revision: scene.revision, focus: nil)
+        let timeline = RippleTimeline(scene: scene, meta: actionMeta, lines: scene.lines, revision: scene.revision, focus: nil, follow: TimelineFollow())
         precondition(timeline.toolbarID == "answer")
         precondition(scene.lines[1].menuCommands.isEmpty)
         precondition(last.menuCommands.map { $0.title } == ["重新生成"])

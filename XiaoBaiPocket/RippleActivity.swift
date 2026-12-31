@@ -258,6 +258,7 @@ struct RippleActivityView: View {
         if thinkStep != nil && (!line.text.isEmpty || !line.live) {
             let elapsed = thinkStep?.elapsed ?? ""
             let base = elapsed.isEmpty ? "已思考" : "已思考 \(elapsed)"
+            if isSingleThinking { return base }
             return count > 0 ? "\(base)\(suffix)" : "\(base) · \(steps.count) 个步骤"
         }
         return "\(steps.count) 个步骤" + suffix
@@ -309,7 +310,11 @@ struct RippleActivityView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button(action: toggle) {
                         HStack(spacing: 7) {
-                            RippleIcon(.list, 16)
+                            if line.live && line.text.isEmpty {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                RippleIcon(isSingleThinking ? .sparkle : .list, 16)
+                            }
                             Text(heading)
                             RippleIcon(.down, 13).rotationEffect(.degrees(expanded ? 180 : 0))
                             Spacer(minLength: 0)

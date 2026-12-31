@@ -147,6 +147,7 @@ struct RippleChat: View {
     @State private var sheet = ""
     @State private var dockHeight: CGFloat = 0
     @State private var transcriptHeaderHeight: CGFloat = 55
+    @State private var timelineFollow = TimelineFollow()
     @State private var sharePayload: RippleShareText?
     @State private var handsFreeVoice = false
     @State private var voiceFinishingLocal = false
@@ -563,13 +564,13 @@ struct RippleChat: View {
                 RippleHome(scene: scene, meta: meta)
             } else {
                 RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
-                               revision: scene.revision, focus: scene.focus, headerHeight: transcriptHeaderHeight)
+                               revision: scene.revision, focus: scene.focus, headerHeight: transcriptHeaderHeight,
+                               follow: timelineFollow)
                     .ignoresSafeArea(.container, edges: .top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Same overlay as the Settings preview. Keep the buttons in the safe
-        // area while the transcript supplies real pixels behind the material.
+        // The glass samples the wallpaper. Reserve the measured bar for controls.
         .overlay(alignment: .top) {
             VStack(spacing: 6) {
                 if meta.mode == "muse" {
@@ -649,6 +650,9 @@ struct RippleChat: View {
                             .contentShape(Capsule())
                     }.disabled(!meta.retry)
                     Spacer(minLength: 2)
+                }
+                if !home && !scene.lines.isEmpty {
+                    TimelineReturnButton(follow: timelineFollow, clear: clearGlass)
                 }
                 // Group trailing controls in one continuous Liquid Glass capsule (Apple HIG iOS 26 style).
                 HStack(spacing: 0) {
