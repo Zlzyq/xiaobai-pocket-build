@@ -531,8 +531,14 @@ struct RippleSettings: View {
                         }
                     }
                     Section("首字耗时") {
-                        Text(scene.prefs["latency"] ?? "发送后查看")
-                        if let distribution = scene.prefs["distribution"], !distribution.isEmpty {
+                        if let measurement = scene.replyTiming {
+                            Text(measurement).monospacedDigit().lineSpacing(4)
+                            Text("最近一次前台发送，计时到手机收到第一段正文。包含网络和模型等待。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        } else {
+                            Text(scene.prefs["latency"] ?? "发送后查看")
+                        }
+                        if scene.replyTiming == nil, let distribution = scene.prefs["distribution"], !distribution.isEmpty {
                             Text(distribution).font(.footnote)
                         }
                     }

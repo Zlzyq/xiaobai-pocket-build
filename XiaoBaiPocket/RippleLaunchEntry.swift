@@ -79,6 +79,7 @@ struct RippleLaunchClock {
     private var hint = ""
     private var notice: DispatchWorkItem?
     private var openedAt: Date?
+    private(set) var submittedAt: ContinuousClock.Instant?
     private(set) var ticket: String?
     private(set) var handoff = false
     var onTimeout: (() -> Void)?
@@ -159,6 +160,7 @@ struct RippleLaunchClock {
             if packet["event"] as? String == "submit" && active.filled {
                 ticket = UUID().uuidString
                 openedAt = Date()
+                submittedAt = ContinuousClock().now
                 editorFocused = false
                 scene.input.field.endEditing(true)
                 render()
@@ -369,6 +371,7 @@ struct RippleLaunchClock {
         notice?.cancel()
         if host.presentedViewController != nil { host.dismiss(animated: false) }
         scene.reset()
+        submittedAt = nil
         isUserInteractionEnabled = true
         selectedMode = false
         drafts = []

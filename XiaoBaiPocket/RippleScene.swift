@@ -378,6 +378,72 @@ struct RippleCropPayload: Identifiable {
 @MainActor final class RippleScene: ObservableObject {
     var local = false
     var launchTiming = ""
+
+    // Measure on the phone's monotonic clock, from the actual tap to the
+    // first body text delivered to native UI. The hidden web view may never
+    // paint a frame. No timer, chat text or server clock is needed.
+    private struct PendingReply {
+        let start: ContinuousClock.Instant
+        let mode: String
+        let priorUser: String?
+        var generation: Int?
+        var user: String?
+        var thought: ContinuousClock.Instant?
+    }
+    private var pendingReply: PendingReply?
+    private(set) var replyTiming: String?
+
+    func beginReplyTiming(mode: String, launch: ContinuousClock.Instant? = nil) {
+        pendingReply = nil
+        guard mode == "life" || mode == "dsh",
+              launch != nil || meta?.streaming == false else { return }
+        pendingReply = PendingReply(start: launch ?? ContinuousClock().now, mode: mode,
+                                    priorUser: lines.last(where: { $0.user })?.id,
+                                    generation: launch == nil ? generation : nil)
+    }
+
+    func cancelReplyTiming() { pendingReply = nil }
+
+    private func measureReply() {
+        guard var sample = pendingReply else { return }
+        let now = ContinuousClock().now
+        guard sample.start.duration(to: now) < .seconds(300),
+              sample.generation == nil || sample.generation == generation else {
+            pendingReply = nil
+            return
+        }
+        guard meta?.mode == sample.mode, meta?.preview != true,
+              let user = lines.last(where: { $0.user && !$0.pending }),
+              user.id != sample.priorUser else { return }
+        guard sample.user == nil || sample.user == user.id else {
+            pendingReply = nil
+            return
+        }
+        sample.user = user.id
+        sample.generation = generation
+        pendingReply = sample
+        guard let reply = lines.last, !reply.user, !reply.pending else { return }
+        if reply.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if sample.thought == nil, reply.activity?.tools.contains(where: {
+                $0.kind == "thinking" && $0.status == "running"
+            }) == true {
+                pendingReply?.thought = now
+            }
+            return
+        }
+        func seconds(_ start: ContinuousClock.Instant, _ end: ContinuousClock.Instant) -> String {
+            let parts = start.duration(to: end).components
+            return String(format: "%.2f 秒", Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+        }
+        var result = (sample.mode == "dsh" ? "电脑" : "生活") + " · 从发送到收到正文 " + seconds(sample.start, now)
+        if let thought = sample.thought {
+            result += "\n发送到收到思考内容 " + seconds(sample.start, thought)
+            result += "\n收到思考内容到正文 " + seconds(thought, now)
+        }
+        replyTiming = result
+        pendingReply = nil
+    }
+
     func setLocalPhoto(_ image: UIImage, id: String) {
         if attachmentImages.count >= 24 && attachmentImages[id] == nil, let oldest = attachmentImages.keys.first {
             attachmentImages.removeValue(forKey: oldest)
@@ -667,6 +733,7 @@ struct RippleCropPayload: Identifiable {
             let firstText = lines[index].text.isEmpty
             lines[index].text.append(delta.text)
             lookup[delta.id] = lines[index]
+            measureReply()
             // The first chunk can close a progress section. Subsequent chunks
             // only change this row, including its copy and selection actions.
             if !firstText, let row = streamingRows[delta.id], lines[index].displayText == nil {
@@ -752,6 +819,7 @@ struct RippleCropPayload: Identifiable {
                 lookup[line.id] = line
             }
         }
+        if patch.order != nil || patch.lines != nil { measureReply() }
         // Corrections, completion and conversation changes use the regular
         // snapshot path. Never reuse an earlier conversation's row object.
         if changed {
@@ -965,6 +1033,8 @@ struct RippleCropPayload: Identifiable {
         token = ""
         cropRequest = nil
         generation = 0
+        pendingReply = nil
+        replyTiming = nil
         revision = 0
         onCallEvent = nil
         meter.level = 0

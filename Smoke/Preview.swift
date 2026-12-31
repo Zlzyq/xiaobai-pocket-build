@@ -1680,6 +1680,29 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.rootViewController = streamingChat
         load(true)
         await capture("clear-home")
+
+        // A native tap precedes any progress. A thinking update must never be
+        // counted as reply text, and later chunks cannot change the sample.
+        scene.beginReplyTiming(mode: "dsh")
+        var waiting = line("sample-reply", "", false)
+        waiting["live"] = true
+        waiting["activity"] = ["tools":[["kind":"thinking", "id":"0", "title":"思考",
+                                         "input":"整理沿途景点", "status":"running", "elapsed":""]]]
+        update(["order":["sample-question", "sample-reply"],
+                "lines":[line("sample-question", "介绍一条散步路线", true), waiting]])
+        await capture("progress")
+        precondition(scene.replyTiming == nil)
+        update(["append":["id":"sample-reply", "offset":0, "text":"海岸"]])
+        guard let sample = scene.replyTiming, sample.contains("收到思考内容到正文") else {
+            fatalError("Missing first text timing")
+        }
+        update(["append":["id":"sample-reply", "offset":2, "text":"步道"]])
+        precondition(scene.replyTiming == sample)
+        await capture("first-text")
+        let measurements = directory.appendingPathComponent("viewport.txt")
+        try? ("SIMULATED_TIMING " + sample + "\n").write(to: measurements, atomically: true, encoding: .utf8)
+        load(true)
+        try? await Task.sleep(nanoseconds: 300_000_000)
         await checkStreamRows(streamingChat.view)
         let article = """
         # 沿着海岸散步

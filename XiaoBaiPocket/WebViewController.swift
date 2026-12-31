@@ -188,7 +188,14 @@ final class WebViewController: UIViewController {
         }
         ripple.input.field.output = { [weak self] packet in
             guard let self else { return }
-            if packet["event"] as? String == "submit" { self.ripple.input.submitted.send(()) }
+            if packet["event"] as? String == "submit" {
+                if packet["stop"] as? Bool == true {
+                    self.ripple.cancelReplyTiming()
+                } else if let mode = self.ripple.meta?.mode {
+                    self.ripple.beginReplyTiming(mode: mode)
+                }
+                self.ripple.input.submitted.send(())
+            }
             if packet["event"] as? String == "height", let h = packet["height"] as? CGFloat {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.ripple.meta != nil, self.ripple.input.field.matches(packet) else { return }
@@ -758,6 +765,7 @@ final class WebViewController: UIViewController {
     }
 
     @objc private func handleDidEnterBackground() {
+        ripple.cancelReplyTiming()
         ripple.input.field.flushEdit()
         launchEntry.scene.input.field.flushEdit()
         if backgroundSince == nil { backgroundSince = Date() }
@@ -891,6 +899,10 @@ final class WebViewController: UIViewController {
         guard let url = webView.url, RippleOrigin.matches(url, entryOrigin),
               RippleOrigin.matches(url, resolvedServerURL()),
               let packet = launchEntry.beginHandoff(), let ticket = launchEntry.ticket else { return }
+        if packet["draftOnly"] as? Bool == false, let start = launchEntry.submittedAt,
+           let mode = packet["mode"] as? String {
+            ripple.beginReplyTiming(mode: mode, launch: start)
+        }
         webView.callAsyncJavaScript("return await window.__rippleFirstTurn?.(packet)",
             arguments: ["packet":packet], in: nil, in: .page) { [weak self] result in
             guard let self, self.launchEntry.ticket == ticket else { return }
@@ -898,6 +910,7 @@ final class WebViewController: UIViewController {
                 self.launchEntry.reset()
                 self.hideSpinner()
             } else {
+                self.ripple.cancelReplyTiming()
                 self.launchEntry.retry()
                 self.offerLaunchExit()
             }
