@@ -1,130 +1,20 @@
+import Combine
 import SwiftStreamingMarkdown
 import SwiftUI
 import UIKit
 
-/// Feeds growing Markdown snapshots to Microsoft's `StreamedMarkdownView` on a calm
-/// ~95ms wave cadence that matches `ParagraphUIView`'s built-in `CADisplayLink`
-/// 120Hz fade-in stagger (`delayBetweenWordsRatio = 0.1s`).
-/// - First non-empty chunk yields immediately (0ms delay).
-/// - Bursts or early server completion are split into smooth waves so words fade in
-///   fluidly like ink instead of interrupting active animations or dumping all at once.
-@MainActor
+/// The bridge already supplies complete snapshots. Replay the latest one when a
+/// recycled row reappears, with a fresh sequence for each Microsoft consumer.
 private final class RippleStreamingSource: ObservableObject, StreamedMarkdownSource {
-    nonisolated let text: AsyncStream<String>
-    private let continuation: AsyncStream<String>.Continuation
+    let snapshots = CurrentValueSubject<String?, Never>(nil)
 
-    private var target = ""
-    private var emitted = ""
-    private var streamEnded = false
-    private var pumpTask: Task<Void, Never>?
-
-    private static let waveIntervalNs: UInt64 = 95_000_000
-
-    init(initial: String = "") {
-        var cont: AsyncStream<String>.Continuation!
-        self.text = AsyncStream<String>(bufferingPolicy: .bufferingNewest(1)) { c in
-            cont = c
-        }
-        self.continuation = cont
-        if !initial.isEmpty {
-            self.target = initial
-        }
-    }
-
-    deinit {
-        pumpTask?.cancel()
-        continuation.finish()
-    }
-
-    func sync(source: String, streaming: Bool, reduceMotion: Bool) {
-        if reduceMotion {
-            pumpTask?.cancel()
-            pumpTask = nil
-            target = source
-            emitted = source
-            streamEnded = !streaming
-            continuation.yield(source)
-            return
-        }
-
-        if streaming {
-            streamEnded = false
-            if source == target { return }
-            if !source.hasPrefix(emitted) {
-                // Server rewrote prefix (e.g. content_reset / reconnect): emit immediately.
-                target = source
-                emitted = source
-                continuation.yield(source)
-                return
+    var text: AsyncStream<String> {
+        AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let subscription = snapshots.compactMap { $0 }.removeDuplicates().sink { snapshot in
+                continuation.yield(snapshot)
             }
-            target = source
-            if emitted.isEmpty && !target.isEmpty {
-                emitNextWave(immediate: true)
-            }
-            ensurePump()
-            return
+            continuation.onTermination = { _ in subscription.cancel() }
         }
-
-        // Stream finished: drain any remaining backlog smoothly in waves.
-        streamEnded = true
-        if !source.hasPrefix(emitted) {
-            pumpTask?.cancel()
-            pumpTask = nil
-            target = source
-            emitted = source
-            continuation.yield(source)
-            return
-        }
-        target = source
-        if emitted.count < target.count {
-            ensurePump()
-        }
-    }
-
-    func pause() {
-        pumpTask?.cancel()
-        pumpTask = nil
-    }
-
-    private func ensurePump() {
-        guard pumpTask == nil else { return }
-        pumpTask = Task { @MainActor [weak self] in
-            defer { self?.pumpTask = nil }
-            while let self, !Task.isCancelled {
-                if self.emitted.count >= self.target.count {
-                    break
-                }
-                self.emitNextWave(immediate: false)
-                if self.emitted.count >= self.target.count {
-                    break
-                }
-                try? await Task.sleep(nanoseconds: Self.waveIntervalNs)
-            }
-        }
-    }
-
-    private func emitNextWave(immediate: Bool) {
-        let backlog = target.count - emitted.count
-        guard backlog > 0 else { return }
-
-        // Keep each wave small and lively (~6–12 chars normally), accelerating smoothly
-        // if a big burst arrives so even a completed essay drains cleanly within ~1.2s.
-        let step: Int
-        if immediate {
-            step = min(backlog, 10)
-        } else if streamEnded {
-            step = min(backlog, max(10, Int(ceil(Double(backlog) / 9.0))))
-        } else if backlog <= 14 {
-            step = backlog
-        } else {
-            step = max(8, Int(ceil(Double(backlog) / 8.0)))
-        }
-
-        let nextCount = emitted.count + step
-        let idx = target.index(target.startIndex, offsetBy: nextCount, limitedBy: target.endIndex) ?? target.endIndex
-        let snapshot = String(target[..<idx])
-        emitted = snapshot
-        continuation.yield(snapshot)
     }
 }
 
@@ -150,10 +40,7 @@ private final class RippleMarkdownListener: MarkdownListener {
     func onImageTap(image: MarkdownImage) async {}
 }
 
-/// Official Microsoft streaming Markdown renderer (`microsoft/SwiftStreamingMarkdown` v0.7.0, MIT):
-/// - UIKit `UITextView` paragraphs with native `CADisplayLink` 120Hz word fade-in (`alpha 0→1`).
-/// - Apple ICU localized word segmentation (proper CJK Chinese word pacing).
-/// - Partial table rewriter, `HighlightSwift` syntax highlighting, and `iosMath` LaTeX equations.
+/// Microsoft owns parsing, typesetting and the reveal of newly appended words.
 struct RippleMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
@@ -167,7 +54,7 @@ struct RippleMarkdown: View, Equatable {
     @ScaledMetric(relativeTo: .subheadline) private var tableSize: CGFloat = 14.5
     @ScaledMetric(relativeTo: .footnote) private var codeSize: CGFloat = 14
 
-    @State private var streamSource = RippleStreamingSource()
+    @StateObject private var streamSource = RippleStreamingSource()
     @State private var usedLiveStream = false
     private let listener = RippleMarkdownListener()
 
@@ -176,43 +63,25 @@ struct RippleMarkdown: View, Equatable {
     }
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let config = makeConfig(isDark: isDark, animate: (streaming || usedLiveStream) && !reduceMotion)
+        let config = makeConfig(isDark: colorScheme == .dark, animate: streaming && !reduceMotion)
 
-        VStack(alignment: .leading, spacing: 4) {
+        Group {
             if streaming || usedLiveStream {
+                // Keep the same document through the final packet. Switching to a
+                // fresh MarkdownView would briefly replace the answer with an empty row.
                 StreamedMarkdownView(source: streamSource, config: config, listener: listener)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onAppear {
+                        usedLiveStream = true
+                        streamSource.snapshots.send(source)
+                    }
+                    .onValueChange(of: source) { streamSource.snapshots.send($0) }
             } else {
                 MarkdownView(text: source, config: config, listener: listener)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
         .tint(RippleInk.accent)
-        .onAppear {
-            if streaming {
-                usedLiveStream = true
-                streamSource.sync(source: source, streaming: true, reduceMotion: reduceMotion)
-            }
-        }
-        .onValueChange(of: source) { next in
-            if streaming || usedLiveStream {
-                usedLiveStream = true
-                streamSource.sync(source: next, streaming: streaming, reduceMotion: reduceMotion)
-            }
-        }
-        .onValueChange(of: streaming) { next in
-            if next {
-                usedLiveStream = true
-                streamSource.sync(source: source, streaming: true, reduceMotion: reduceMotion)
-            } else if usedLiveStream {
-                streamSource.sync(source: source, streaming: false, reduceMotion: reduceMotion)
-            }
-        }
-        .onDisappear {
-            streamSource.pause()
-        }
     }
 
     private func makeFonts(size: CGFloat, weight: UIFont.Weight = .regular, lineHeight: CGFloat? = nil) -> TextFonts {

@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     timeout-minutes: 25
 
     steps:
@@ -48,9 +48,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/SourcePackages
-          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml') }}
+          key: ${{ runner.os }}-xcode27-spm-${{ hashFiles('project.yml') }}
           restore-keys: |
-            ${{ runner.os }}-spm-
+            ${{ runner.os }}-xcode27-spm-
 
       - name: Build unsigned Release iphoneos app
         run: |

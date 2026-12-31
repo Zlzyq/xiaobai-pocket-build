@@ -255,80 +255,6 @@ private struct TimelineEnvironmentSnapshot: Equatable {
     let tint: Color
 }
 
-// Each cell owns a single reused UIHostingController so CollectionViewChatLayout
-// gets synchronous, exact SwiftUI fitting heights during reconfigureItems without
-// Auto Layout constraint loops or stale 1-frame measurements.
-private final class RippleTimelineCell: UICollectionViewCell {
-    static let reuseIdentifier = "RippleTimelineCell"
-    private var host: UIHostingController<AnyView>?
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        contentView.backgroundColor = .clear
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    func configure(view: AnyView, parent: UIViewController) {
-        if let host {
-            host.rootView = view
-        } else {
-            let hc = UIHostingController(rootView: view)
-            if #available(iOS 16.4, *) { hc.safeAreaRegions = [] }
-            hc.view.backgroundColor = .clear
-            hc.view.translatesAutoresizingMaskIntoConstraints = false
-            parent.addChild(hc)
-            contentView.addSubview(hc.view)
-            NSLayoutConstraint.activate([
-                hc.view.topAnchor.constraint(equalTo: contentView.topAnchor),
-                hc.view.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-                hc.view.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-                hc.view.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
-            ])
-            hc.didMove(toParent: parent)
-            host = hc
-        }
-    }
-
-    override func preferredLayoutAttributesFitting(
-        _ layoutAttributes: UICollectionViewLayoutAttributes
-    ) -> UICollectionViewLayoutAttributes {
-        guard let copy = layoutAttributes.copy() as? UICollectionViewLayoutAttributes else {
-            return super.preferredLayoutAttributesFitting(layoutAttributes)
-        }
-        let width = max(1, copy.size.width)
-        let height: CGFloat
-        if let host {
-            let fitted = host.sizeThatFits(in: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude))
-            height = fitted.height.isFinite ? max(1, ceil(fitted.height)) : 44
-        } else {
-            height = max(1, ceil(copy.size.height))
-        }
-        copy.size = CGSize(width: width, height: height)
-        return copy
-    }
-
-    deinit {
-        guard let hc = host else { return }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                hc.willMove(toParent: nil)
-                hc.viewIfLoaded?.removeFromSuperview()
-                hc.removeFromParent()
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    hc.willMove(toParent: nil)
-                    hc.viewIfLoaded?.removeFromSuperview()
-                    hc.removeFromParent()
-                }
-            }
-        }
-    }
-}
-
 // Native UIKit UICollectionView powered by ekazaev/ChatLayout.
 // Replaces SwiftUI ScrollView+LazyVStack and the async KVO offset probe with
 // synchronous layout-pass offset compensation and authoritative UIScrollViewDelegate.
@@ -368,14 +294,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var isProgrammaticScroll = false
     private var pendingReconfigureIDs = Set<TimelineItemID>()
     private var reconfigureScheduled = false
-    private var lastStreamCommitAt: CFTimeInterval = 0
-    private var pendingStreamFlush: DispatchWorkItem?
-    private var latestPendingStreamArgs: (
-        scene: RippleScene, meta: RippleMeta, lines: [RippleLine],
-        generation: Int, focus: String?, dockInset: CGFloat,
-        env: TimelineEnvironmentSnapshot,
-        onSheet: (MessageSheet) -> Void, onBlankTap: () -> Void
-    )?
     private var keyboardObserver: NSObjectProtocol?
 
     private var latestMeta: RippleMeta
@@ -429,12 +347,11 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
         #endif
         collectionView.isPrefetchingEnabled = false
-        if #available(iOS 16.0, *) {
-            // Reconfigurations are explicitly routed through ChatLayoutDiffableDataSource
-            // so ChatLayout stays in complete control of offset compensation.
-            collectionView.selfSizingInvalidation = .disabled
-        }
-        collectionView.register(RippleTimelineCell.self, forCellWithReuseIdentifier: RippleTimelineCell.reuseIdentifier)
+        // Markdown is parsed asynchronously, including history. Allow UIKit's
+        // hosting configuration to report size changes even after the last packet.
+        chatLayout.supportSelfSizingInvalidation = true
+        collectionView.selfSizingInvalidation = .enabled
+        collectionView.register(UICollectionViewCell.self, forCellWithReuseIdentifier: "RippleTimelineCell")
         collectionView.delegate = self
 
         let blankTap = UITapGestureRecognizer(target: self, action: #selector(handleBlankTap(_:)))
@@ -455,12 +372,19 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         ])
 
         dataSource = ChatLayoutDiffableDataSource<Int, TimelineItemID>(collectionView: collectionView, cellProvider: { [weak self] cv, indexPath, itemID in
-            guard let self,
-                  let cell = cv.dequeueReusableCell(withReuseIdentifier: RippleTimelineCell.reuseIdentifier, for: indexPath) as? RippleTimelineCell,
-                  let sig = self.itemMap[itemID] else {
-                return UICollectionViewCell()
+            let cell = cv.dequeueReusableCell(withReuseIdentifier: "RippleTimelineCell", for: indexPath)
+            guard let self, let sig = self.itemMap[itemID] else {
+                cell.contentConfiguration = nil
+                return cell
             }
-            cell.configure(view: self.makeCellView(for: sig), parent: self)
+            let row = self.makeCellView(for: sig)
+            cell.contentConfiguration = UIHostingConfiguration {
+                row.fixedSize(horizontal: false, vertical: true)
+            }
+            .margins(.all, 0)
+            .minSize(width: 0, height: 1)
+            // Keep a pending resize from painting over adjacent messages.
+            cell.clipsToBounds = true
             return cell
         })
 
@@ -484,7 +408,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     }
 
     deinit {
-        pendingStreamFlush?.cancel()
         if let keyboardObserver {
             NotificationCenter.default.removeObserver(keyboardObserver)
         }
@@ -648,10 +571,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
 
         if conversationChanged {
             appliedGeneration = generation
-            pendingStreamFlush?.cancel()
-            pendingStreamFlush = nil
-            latestPendingStreamArgs = nil
-            lastStreamCommitAt = 0
             activityStates.removeAll()
             fileNotices.removeAll()
             pagingAnchorLineID = nil
@@ -778,45 +697,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
 
         let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
         let hasChanges = nextOrder != itemOrder || envChanged || nextOrder.contains { itemMap[$0] != nextMap[$0] }
-
-        // Keep collection snapshot updates frame-paced (~16ms) instead of batching large
-        // chunks at 85ms. MarkdownDisplayView's TypewriterEngine (CADisplayLink) handles
-        // smooth progressive reveal even when the server delivers big bursts.
-        if hasChanges, !envChanged, !insetChanged, focusTarget == nil, prependedAnchorID == nil,
-           nextOrder == itemOrder, let liveID,
-           let oldSig = itemMap[.message(liveID)], let newSig = nextMap[.message(liveID)],
-           !(oldSig.line?.text ?? "").isEmpty, !(newSig.line?.text ?? "").isEmpty,
-           oldSig.line?.live == true, newSig.line?.live == true,
-           oldSig.activityState == newSig.activityState,
-           oldSig.line?.text != newSig.line?.text {
-            let now = CACurrentMediaTime()
-            let remaining = 0.016 - (now - lastStreamCommitAt)
-            if remaining > 0.005 {
-                latestPendingStreamArgs = (scene, meta, lines, generation, focus, dockInset, env, onSheet, onBlankTap)
-                if pendingStreamFlush == nil {
-                    let item = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.pendingStreamFlush = nil
-                        guard let args = self.latestPendingStreamArgs else { return }
-                        self.latestPendingStreamArgs = nil
-                        self.follow.performViewUpdate {
-                            self.update(
-                                scene: args.scene, meta: args.meta, lines: args.lines,
-                                generation: args.generation, focus: args.focus, dockInset: args.dockInset,
-                                env: args.env, onSheet: args.onSheet, onBlankTap: args.onBlankTap
-                            )
-                        }
-                    }
-                    pendingStreamFlush = item
-                    DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: item)
-                }
-                return
-            }
-            lastStreamCommitAt = now
-        }
-        pendingStreamFlush?.cancel()
-        pendingStreamFlush = nil
-        latestPendingStreamArgs = nil
 
         if hasChanges {
             let checkFirstPage = follow.pinned && !follow.explicitFollow && !isUserInteracting &&
