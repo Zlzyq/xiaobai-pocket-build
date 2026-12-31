@@ -154,8 +154,9 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             collectionView.topEdgeEffect.style = .soft
         }
         #endif
-        // Let UIKit prepare upcoming hosting cells before they enter the viewport.
-        collectionView.isPrefetchingEnabled = true
+        // Match the ChatLayout example. An offscreen hosting cell may still be
+        // waiting for its asynchronous Markdown document when it is recycled.
+        collectionView.isPrefetchingEnabled = false
         // Markdown is parsed asynchronously, including history. Allow UIKit's
         // hosting configuration to report size changes even after the last packet.
         chatLayout.supportSelfSizingInvalidation = true
@@ -1020,6 +1021,7 @@ private struct SelectableMessage: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller {
         let controller = Controller()
         controller.message.text = text
+        return controller
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {

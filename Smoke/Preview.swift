@@ -1701,7 +1701,6 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         await checkBurstPlayback(streamingChat.view)
         load(true)
         try? await Task.sleep(nanoseconds: 300_000_000)
-        await checkStreamRows(streamingChat.view)
         let article = """
         # 沿着海岸散步
 
@@ -1793,6 +1792,9 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         precondition(top <= safe + 1 && restingTop >= safe + 44 && restingTop <= safe + 78,
                      "Header or transcript is clipped: \(top) \(restingTop) \(safe)")
+        load(true)
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        await checkStreamRows(chat.view)
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
 
