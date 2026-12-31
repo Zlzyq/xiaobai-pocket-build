@@ -7,6 +7,9 @@ options:
   createIntermediateGroups: true
 
 packages:
+  ChatLayout:
+    url: https://github.com/ekazaev/ChatLayout.git
+    exactVersion: 2.5.2
   SwiftStreamingMarkdown:
     url: https://github.com/microsoft/SwiftStreamingMarkdown.git
     revision: 5f7c04e0558df6146f90d482edb62cb456986bda
@@ -40,8 +43,13 @@ targets:
       - path: XiaoBaiPocket
         excludes:
           - Info.plist
-          - ChatLayout/LICENSE.txt
+          # The old source copy stays out of both targets. Use the upstream Swift 6 package.
+          - ChatLayout
+      - path: XiaoBaiPocket/ChatLayout/LICENSE.txt
+        buildPhase: resources
     dependencies:
+      - package: ChatLayout
+        product: ChatLayout
       - package: SwiftStreamingMarkdown
         product: SwiftStreamingMarkdown
       - package: Glur
@@ -72,7 +80,8 @@ targets:
       - path: XiaoBaiPocket
         excludes:
           - Info.plist
-          - ChatLayout/LICENSE.txt
+          # The old source copy stays out of both targets. Use the upstream Swift 6 package.
+          - ChatLayout
           - AppDelegate.swift
           - SceneDelegate.swift
           - WebViewController.swift
@@ -82,7 +91,11 @@ targets:
           - RippleSharing.swift
           - SpeechCapture.swift
       - path: Smoke/Preview.swift
+      - path: XiaoBaiPocket/ChatLayout/LICENSE.txt
+        buildPhase: resources
     dependencies:
+      - package: ChatLayout
+        product: ChatLayout
       - package: SwiftStreamingMarkdown
         product: SwiftStreamingMarkdown
       - package: Glur
