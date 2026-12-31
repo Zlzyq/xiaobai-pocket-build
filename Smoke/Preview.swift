@@ -1545,6 +1545,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let startOffset = list.contentOffset.y
         var worstShift: CGFloat = 0
         await capture("stream-short")
+        let historyHeight = verify("before-scroll", previous, contains: "沿途风景 9")
         let initial = verify("short", essay, contains: "天刚亮")
         let visibleRow = list.cellForItem(at: essay)
         let revisionBefore = scene.revision
@@ -1591,7 +1592,8 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         _ = verify("tail", essay, contains: "第35段")
         list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
         await capture("stream-history")
-        _ = verify("history", previous, contains: "沿途风景")
+        let restored = verify("history", previous, contains: "沿途风景 9")
+        precondition(abs(restored - historyHeight) <= 1, "Reused history changed height")
         list.scrollToItem(at: IndexPath(item: 2, section: 0), at: .centeredVertically, animated: false)
         await capture("stream-boundary")
         _ = verify("boundary-list", previous, contains: "沿途风景")
