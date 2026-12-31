@@ -32,9 +32,19 @@ struct TimelineMarker: UIViewRepresentable {
             super.layoutSubviews()
             report()
         }
+        private var reportedSize = CGSize.zero
         func report() {
-            if replyID != nil { follow?.replyMarker = self }
-            else { follow?.endMarker = self }
+            guard let replyID else { follow?.endMarker = self; return }
+            follow?.replyMarker = self
+            guard window != nil, bounds.size != reportedSize, bounds.height > 0 else { return }
+            reportedSize = bounds.size
+            // Async Markdown can grow after UIKit finishes its batch. Read the
+            // resulting cell geometry outside the layout pass, never per token.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil, self.follow?.replyMarker === self,
+                      self.replyID == replyID else { return }
+                self.follow?.replyResized?(replyID)
+            }
         }
     }
 }
@@ -44,6 +54,7 @@ struct TimelineMarker: UIViewRepresentable {
 final class TimelineFollow: ObservableObject {
     fileprivate weak var endMarker: UIView?
     fileprivate weak var replyMarker: TimelineMarker.Marker?
+    fileprivate var replyResized: ((String) -> Void)?
     private(set) var liveID: String?
     private(set) var finishingID: String?
 
@@ -277,6 +288,13 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var activityStates: [String: RippleActivityState] = [:]
     private var fileNotices: [String: String] = [:]
 
+    private var transcriptTop: NSLayoutConstraint?
+    func setHeaderHeight(_ height: CGFloat) {
+        guard abs(additionalSafeAreaInsets.top - height) > 0.5 else { return }
+        transcriptTop?.constant = -height
+        additionalSafeAreaInsets.top = height
+    }
+
     private var dockInset: CGFloat = 0
     private var lastBoundsWidth: CGFloat = 0
     private var lastBoundsHeight: CGFloat = 0
@@ -342,11 +360,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         collectionView.automaticallyAdjustsScrollIndicatorInsets = true
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            // The same material as the settings preview is already above this list.
+            // Glass belongs to the buttons. No automatic top haze over the chat.
             collectionView.topEdgeEffect.isHidden = true
         }
         #endif
-        collectionView.isPrefetchingEnabled = false
+        // Let UIKit prepare upcoming hosting cells before they enter the viewport.
+        collectionView.isPrefetchingEnabled = true
         // Markdown is parsed asynchronously, including history. Allow UIKit's
         // hosting configuration to report size changes even after the last packet.
         chatLayout.supportSelfSizingInvalidation = true
@@ -361,11 +380,14 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         blankTap.delegate = self
         collectionView.addGestureRecognizer(blankTap)
 
-        // Keep the full scrolling surface behind the header. Masking this view
-        // would remove the text before the material could sample it.
+        // Scroll behind the floating controls, stopping at the actual status
+        // area. No full-width blur, mask or wallpaper overlay is needed.
         view.addSubview(collectionView)
+        let top = collectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor,
+                                                       constant: -additionalSafeAreaInsets.top)
+        transcriptTop = top
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
+            top,
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -387,6 +409,13 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             cell.clipsToBounds = true
             return cell
         })
+
+        follow.replyResized = { [weak self] id in
+            guard let self, self.latestReplyID == id, !self.isUserInteracting else { return }
+            guard self.follow.pinned else { self.syncMetricsFromScrollView(); return }
+            self.reconcileAfterUpdate(replyID: id, replyBodyBefore: nil,
+                                      checkFirstPage: self.shouldCheckFirstPage(id))
+        }
 
         // Pre-pin BEFORE UIKit's keyboard spring animation starts whenever the reader
         // is visually at the bottom (including after manually scrolling down without
@@ -589,7 +618,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         // The instant answer text starts streaming OR the turn finishes, auto-collapse
         // BOTH the expanded thinking detail and the steps container (unless the user
         // manually toggled it open).
-        let autoExpand = UserDefaults.standard.object(forKey: "ripple.progress.expand") as? Bool ?? true
+        let autoExpand = UserDefaults.standard.bool(forKey: "ripple.progress.expand")
         for line in lines where line.activity != nil {
             guard let activity = line.activity else { continue }
             var st = activityStates[line.id] ?? RippleActivityState()
@@ -695,12 +724,9 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             return attrs.frame.minY - (collectionView.contentOffset.y + collectionView.adjustedContentInset.top)
         }()
 
-        let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
-        let hasChanges = nextOrder != itemOrder || envChanged || nextOrder.contains { itemMap[$0] != nextMap[$0] }
-
-        if hasChanges {
-            let checkFirstPage = follow.pinned && !follow.explicitFollow && !isUserInteracting &&
-                reply != nil && (reply?.id == follow.liveID || reply?.id == follow.finishingID)
+        if nextOrder != itemOrder || envChanged || nextOrder.contains(where: { itemMap[$0] != nextMap[$0] }) {
+            let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
+            let checkFirstPage = shouldCheckFirstPage(reply?.id)
 
             // Only let ChatLayout auto-pull to bottom during batch update when we
             // truly want to stay pinned to bottom (NOT during first-page overflow check,
@@ -870,6 +896,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         return (replyID, y, frame)
     }
 
+    private func shouldCheckFirstPage(_ id: String?) -> Bool {
+        guard let id else { return false }
+        return follow.pinned && !follow.explicitFollow && !isUserInteracting &&
+            (id == follow.liveID || id == follow.finishingID)
+    }
+
     private func reconcileAfterUpdate(
         replyID: String?,
         replyBodyBefore: (id: String, y: CGFloat, frame: CGRect)?,
@@ -897,7 +929,9 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
 
         if follow.pinned {
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+            // Keep ChatLayout from applying a second correction before the
+            // async paragraph resize has checked the first-page boundary.
+            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = !checkFirstPage
             anchorToBottomSynchronously()
             return
         }
@@ -1156,7 +1190,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             var height: CGFloat = 24
             if let activity = line.activity, !activity.tools.isEmpty {
                 height += 44
-                let autoExpand = UserDefaults.standard.object(forKey: "ripple.progress.expand") as? Bool ?? true
+                let autoExpand = UserDefaults.standard.bool(forKey: "ripple.progress.expand")
                 let expanded = sig.activityState.manualExpanded ?? (line.live && autoExpand)
                 if expanded {
                     height += CGFloat(min(activity.tools.count, 12)) * 44
@@ -1316,7 +1350,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             if let line = sig.line {
                 content = AnyView(
                     RippleMessage(
-                        line: line,
+                        model: scene.rowModel(for: line),
                         showToolbar: sig.showToolbar,
                         scene: scene,
                         reading: sig.isReadingReply ? follow : nil,
@@ -1330,7 +1364,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                         },
                         onSheet: onSheet
                     )
-                    .equatable()
                     .id(lineID)
                 )
             } else {
@@ -1387,10 +1420,7 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: TimelineCollectionViewController, context: Context) {
         onControllerReady(controller)
         follow.performViewUpdate {
-            // Reserve the resting position without clipping scrolled cells.
-            if abs(controller.additionalSafeAreaInsets.top - headerHeight) > 0.5 {
-                controller.additionalSafeAreaInsets.top = headerHeight
-            }
+            controller.setHeaderHeight(headerHeight)
             controller.update(
                 scene: scene,
                 meta: meta,
@@ -1532,8 +1562,9 @@ private struct TimelineFooterView: View {
     }
 }
 
-private struct RippleMessage: View, Equatable {
-    let line: RippleLine
+private struct RippleMessage: View {
+    @ObservedObject var model: RippleRowModel
+    private var line: RippleLine { model.line }
     let showToolbar: Bool
     let scene: RippleScene
     let reading: TimelineFollow?
@@ -1542,15 +1573,6 @@ private struct RippleMessage: View, Equatable {
     let onActivityChange: (RippleActivityState) -> Void
     let onFileNoticeChange: (String) -> Void
     let onSheet: (MessageSheet) -> Void
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.line == rhs.line &&
-            lhs.showToolbar == rhs.showToolbar &&
-            lhs.scene === rhs.scene &&
-            lhs.reading === rhs.reading &&
-            lhs.activityState == rhs.activityState &&
-            lhs.fileNotice == rhs.fileNotice
-    }
 
     var body: some View {
         VStack(alignment: line.user ? .trailing : .leading, spacing: 7) {

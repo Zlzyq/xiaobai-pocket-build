@@ -1622,13 +1622,30 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         list.scrollToItem(at: essay, at: .bottom, animated: false)
         await capture("stream-short")
         let initial = verify("short", essay, contains: "天刚亮")
+        let visibleRow = list.cellForItem(at: essay)
+        let revisionBefore = scene.revision
+        var notifications = 0
+        let changes = scene.objectWillChange.sink { notifications += 1 }
         for n in 1...12 {
             let chunk = "\n\n第\(n)段，海风拂过岸边的松树。远处的小船驶出海港，海鸟跟着船尾的白浪飞向天边。🌊"
-            update(["append":["id":"essay","offset":text.utf16.count,"text":chunk]])
-            text += chunk
-            try? await Task.sleep(nanoseconds: 90_000_000)
+            // 120 small chunks, including Chinese text, newlines and surrogate pairs.
+            let characters = Array(chunk)
+            for part in 0..<10 {
+                let extra = String(characters[(part * characters.count / 10)..<((part + 1) * characters.count / 10)])
+                update(["append":["id":"essay","offset":text.utf16.count,"text":extra]])
+                text += extra
+                try? await Task.sleep(nanoseconds: 16_000_000)
+            }
         }
         await capture("stream-live")
+        changes.cancel()
+        precondition(scene.lines.last?.text == text && scene.revision == revisionBefore && notifications == 0,
+                     "Pure append invalidated the scene or lost text")
+        precondition(visibleRow === list.cellForItem(at: essay), "Streaming replaced the visible row")
+        let metrics = directory.appendingPathComponent("viewport.txt")
+        let prior = (try? String(contentsOf: metrics, encoding: .utf8)) ?? ""
+        let result = "STREAM_APPEND packets=120 sceneNotifications=\(notifications) sameCell=true\n"
+        try? (prior + result).write(to: metrics, atomically: true, encoding: .utf8)
         let grown = verify("live", essay, contains: "第12段")
         precondition(grown > initial + 600, "Stream did not resize")
         // Pause follow using the production status-bar scroll path and read above the tail.
@@ -1661,6 +1678,8 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         window.overrideUserInterfaceStyle = .dark
         let streamingChat = UIHostingController(rootView: RippleChat(scene: scene))
         window.rootViewController = streamingChat
+        load(true)
+        await capture("clear-home")
         await checkStreamRows(streamingChat.view)
         let article = """
         # 沿着海岸散步

@@ -40,12 +40,11 @@ private final class RippleMarkdownListener: MarkdownListener {
     func onImageTap(image: MarkdownImage) async {}
 }
 
-/// Microsoft owns parsing, typesetting and the reveal of newly appended words.
+/// Microsoft handles parsing and typesetting. Display each available chunk at full opacity.
 struct RippleMarkdown: View, Equatable {
     let source: String
     let streaming: Bool
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var bodySize: CGFloat = 17
     @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 23
@@ -63,7 +62,7 @@ struct RippleMarkdown: View, Equatable {
     }
 
     var body: some View {
-        let config = makeConfig(isDark: colorScheme == .dark, animate: streaming && !reduceMotion)
+        let config = makeConfig(isDark: colorScheme == .dark)
 
         Group {
             if streaming || usedLiveStream {
@@ -98,7 +97,7 @@ struct RippleMarkdown: View, Equatable {
         )
     }
 
-    private func makeConfig(isDark: Bool, animate: Bool) -> MarkdownRenderConfig {
+    private func makeConfig(isDark: Bool) -> MarkdownRenderConfig {
         let bodyFonts = makeFonts(size: bodySize, weight: .regular, lineHeight: bodySize * 1.48)
         let listFonts = makeFonts(size: bodySize, weight: .regular, lineHeight: bodySize * 1.44)
         let tableFonts = makeFonts(size: tableSize, weight: .regular, lineHeight: tableSize * 1.38)
@@ -157,7 +156,7 @@ struct RippleMarkdown: View, Equatable {
         )
 
         return MarkdownRenderConfig.default
-            .withShouldAnimateText(value: animate)
+            .withShouldAnimateText(value: false)
             .withBlockSpacing(value: 10)
             .withParagraphStyle(value: MarkdownRenderConfig.MarkdownTextStyle(textFonts: bodyFonts, textColor: RippleInk.text))
             .withOrderedListStyle(value: MarkdownRenderConfig.MarkdownTextStyle(textFonts: listFonts, textColor: RippleInk.text))

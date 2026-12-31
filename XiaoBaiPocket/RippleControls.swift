@@ -306,8 +306,8 @@ enum RippleTopBarStyle: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .immersive: return "正文滑入状态栏与顶栏下方柔和虚化，控件轻透自然"
-        case .minimal: return "去掉标题胶囊底色，仅留淡雾渐隐，阅读视野最开阔"
+        case .immersive: return "只有按钮使用半透明玻璃，露出原来的背景"
+        case .minimal: return "移除标题底色，保留透明按钮"
         case .frosted: return "使用较厚磨砂玻璃，顶栏文字与按钮对比最清晰"
         }
     }
@@ -358,8 +358,6 @@ private struct RippleHeaderGlassModifier<S: InsettableShape>: ViewModifier {
     private var style: RippleTopBarStyle { RippleTopBarStyle(rawValue: styleRaw) ?? .immersive }
 
     @ViewBuilder func body(content: Content) -> some View {
-        // Minimal mode removes heavy capsule fills behind floating titles while keeping
-        // readable contrast via the progressive scroll-edge blur behind the top bar.
         if titleContainer && style == .minimal && !reduceTransparency {
             content
         } else if reduceTransparency {
@@ -411,8 +409,8 @@ private struct RippleHeaderGlassModifier<S: InsettableShape>: ViewModifier {
     }
 }
 
-// Public-API progressive translucent blur backdrop for iOS 16-25 top bars.
-// iOS 26+ delegates this natively to safeAreaBar + scrollEdgeEffectStyle(.soft).
+// The default header floats directly over the wallpaper. Reserve a full-width
+// material for the explicit frosted style and a solid fallback for accessibility.
 struct RippleTopFadeBackdrop: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @AppStorage(RippleTopBarStyle.storageKey) private var styleRaw = RippleTopBarStyle.immersive.rawValue
@@ -421,47 +419,9 @@ struct RippleTopFadeBackdrop: View {
 
     var body: some View {
         if reduceTransparency {
-            LinearGradient(
-                stops: [
-                    .init(color: RippleInk.canvas, location: 0),
-                    .init(color: RippleInk.canvas.opacity(0.92), location: 0.72),
-                    .init(color: RippleInk.canvas.opacity(0), location: 1)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .padding(.bottom, -18)
-        } else {
-            let tintTop: Double = style == .frosted ? 0.94 : (style == .minimal ? 0.62 : 0.88)
-            let material: Material = style == .frosted ? .regularMaterial : .ultraThinMaterial
-            let tail: CGFloat = style == .minimal ? -32 : -40
-            ZStack {
-                Rectangle().fill(material)
-                    .opacity(style == .minimal ? 0.82 : (style == .frosted ? 0.99 : 0.97))
-                LinearGradient(
-                    stops: [
-                        .init(color: RippleInk.canvas.opacity(tintTop), location: 0),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.72), location: 0.56),
-                        .init(color: RippleInk.canvas.opacity(tintTop * 0.28), location: 0.82),
-                        .init(color: RippleInk.canvas.opacity(0), location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black.opacity(0.98), location: 0.66),
-                        .init(color: .black.opacity(0.45), location: 0.86),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .padding(.bottom, tail)
+            RippleInk.canvas
+        } else if style == .frosted {
+            Rectangle().fill(.regularMaterial)
         }
     }
 }
@@ -699,9 +659,6 @@ extension View {
         rippleHeaderGlass(in: Circle(), interactive: interactive, clear: clear, titleContainer: false)
     }
 
-    // Use iOS 26/27 safeAreaBar so scrolled content blends under floating chrome,
-    // and layer a soft progressive translucent fade behind top bars so even
-    // non-scrolling home views, wallpapers, and textured RPG/Tavern stages stay translucent.
     @ViewBuilder func rippleSafeAreaBar<Bar: View>(
         edge: VerticalEdge,
         spacing: CGFloat = 0,

@@ -23,7 +23,7 @@ struct RippleSettings: View {
     @AppStorage(RippleSpeechMode.storageKey) private var speechModeRaw = RippleSpeechMode.cloud.rawValue
     @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
     @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
-    @AppStorage("ripple.progress.expand") private var expandProgress = true
+    @AppStorage("ripple.progress.expand") private var expandProgress = false
     @AppStorage(RippleTopBarStyle.storageKey) private var topBarStyleRaw = RippleTopBarStyle.immersive.rawValue
     @AppStorage(RippleBackGuardMode.storageKey) private var backGuardRaw = RippleBackGuardMode.confirm.rawValue
     @Environment(\.colorScheme) private var scheme

@@ -697,6 +697,14 @@ struct RippleChat: View {
                         } label: {
                             Label("新对话", systemImage: "square.and.pencil")
                         }
+                        if meta.desktop && !scene.local {
+                            Button {
+                                dismissInput()
+                                scene.send("tap", "empty-dsh-thinking-chip")
+                            } label: {
+                                Label("模型与思考 · " + (meta.level ?? "选择"), systemImage: "slider.horizontal.3")
+                            }
+                        }
                         if voiceCallEnabled {
                             Button {
                                 dismissInput()
@@ -968,7 +976,7 @@ private struct RippleModeMenu: View {
                 RippleLabel("预设 · " + (meta.preset ?? "选择预设"), .layers)
             }.disabled(meta.saving == true)
         }
-        if meta.mode != "muse" {
+        if meta.mode != "muse" && !meta.desktop {
             Divider()
             Button { scene.send("tap", "empty-dsh-thinking-chip") } label: {
                 RippleLabel([meta.model ?? "模型", meta.level ?? ""].filter { !$0.isEmpty }.joined(separator: " · "), .sliders)

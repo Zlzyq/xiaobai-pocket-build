@@ -211,8 +211,13 @@ struct RipplePicker: View {
                 }.padding(.vertical, 3)
             }
         } header: {
-            Text(fromSettings && scene.meta?.desktop == false ? "新对话的默认模型与思考程度" : "点名称切换模型，也可以直接选择思考程度")
-                .textCase(nil)
+            if scene.meta?.desktop == true {
+                Text("「低」适合快问快答，「高」适合复杂问题。切换后也可能影响电脑新对话的默认值。")
+                    .textCase(nil)
+            } else {
+                Text(fromSettings ? "新对话的默认模型与思考程度" : "点名称切换模型，也可以直接选择思考程度")
+                    .textCase(nil)
+            }
         }
     }
 }

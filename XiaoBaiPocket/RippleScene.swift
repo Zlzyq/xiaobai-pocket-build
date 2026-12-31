@@ -24,6 +24,13 @@ struct RippleLine: Decodable, Identifiable, Equatable {
     var usage: RippleUsage?
 }
 
+// UIHostingConfiguration observes the active reply directly. Completed cells
+// are short-lived and need no retained model in the conversation.
+@MainActor final class RippleRowModel: ObservableObject {
+    @Published var line: RippleLine
+    init(_ line: RippleLine) { self.line = line }
+}
+
 struct RippleMeta: Decodable {
     let mode, title, greeting, subtitle, context, accent: String
     let ready, busy, streaming, earlier, approval: Bool
@@ -408,6 +415,16 @@ struct RippleCropPayload: Identifiable {
     private(set) var dockRevision = 0
     private var lookup: [String: RippleLine] = [:]
     private var positions: [String: Int] = [:]
+    private var streamingRows: [String: RippleRowModel] = [:]
+
+    func rowModel(for line: RippleLine) -> RippleRowModel {
+        guard line.live, !line.user, line.museKind == nil else { return RippleRowModel(line) }
+        if let model = streamingRows[line.id] { return model }
+        // A recycled cell's last list snapshot can predate several append packets.
+        let model = RippleRowModel(lookup[line.id] ?? line)
+        streamingRows[line.id] = model
+        return model
+    }
     private(set) var generation = 0
     @Published private(set) var meta: RippleMeta?
     private(set) var lines: [RippleLine] = []
@@ -647,9 +664,17 @@ struct RippleCropPayload: Identifiable {
                 needsSnapshot = true
                 return true
             }
+            let firstText = lines[index].text.isEmpty
             lines[index].text.append(delta.text)
             lookup[delta.id] = lines[index]
-            revision += 1
+            // The first chunk can close a progress section. Subsequent chunks
+            // only change this row, including its copy and selection actions.
+            if !firstText, let row = streamingRows[delta.id], lines[index].displayText == nil {
+                row.line = lines[index]
+            } else {
+                streamingRows[delta.id] = nil
+                revision += 1
+            }
         }
 
         // Validate the entire order before changing any published state. A failed
@@ -725,6 +750,19 @@ struct RippleCropPayload: Identifiable {
                 if lines[i].media != line.media { mediaChanged = true }
                 lines[i] = line
                 lookup[line.id] = line
+            }
+        }
+        // Corrections, completion and conversation changes use the regular
+        // snapshot path. Never reuse an earlier conversation's row object.
+        if changed {
+            streamingRows.removeAll()
+        } else if patch.order != nil || patch.lines != nil {
+            for (id, row) in streamingRows {
+                guard let next = lookup[id], next.live else {
+                    streamingRows[id] = nil
+                    continue
+                }
+                if row.line != next { row.line = next }
             }
         }
         if mediaChanged {
@@ -935,6 +973,7 @@ struct RippleCropPayload: Identifiable {
         document.cancel()
         meta = nil
         lookup.removeAll()
+        streamingRows.removeAll()
         positions.removeAll()
         lines.removeAll()
         sessions = []

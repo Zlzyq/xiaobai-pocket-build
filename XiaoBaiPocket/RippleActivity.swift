@@ -146,9 +146,14 @@ private struct ActivityDetailTextView: UIViewRepresentable {
         }
         if view.renderedText != text {
             let previous = view.renderedText
-            let isAppend = !previous.isEmpty && text.hasPrefix(previous)
+            let isAppend = !previous.isEmpty && text.utf8.starts(with: previous.utf8)
             let savedOffset = view.contentOffset
-            view.text = text
+            if isAppend {
+                let tail = (text as NSString).substring(from: previous.utf16.count)
+                view.textStorage.replaceCharacters(in: NSRange(location: view.textStorage.length, length: 0), with: tail)
+            } else {
+                view.text = text
+            }
             view.renderedText = text
             if autoFollowBottom && !view.userScrolledUp {
                 view.layoutIfNeeded()
@@ -222,7 +227,7 @@ struct RippleActivityView: View {
     var onStateChange: ((RippleActivityState) -> Void)? = nil
     var onOpenDetail: ((RippleActivityDetailPayload) -> Void)? = nil
 
-    @AppStorage("ripple.progress.expand") private var autoExpand = true
+    @AppStorage("ripple.progress.expand") private var autoExpand = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localState = RippleActivityState()
     @State private var localDetailSheet: RippleActivityDetailPayload?
@@ -323,7 +328,9 @@ struct RippleActivityView: View {
                     }
                 }
                 .foregroundStyle(RippleInk.thought)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: expanded)
+                // An automatic collapse and the first paragraph can arrive together.
+                // Only animate a deliberate tap, never a background size change.
+                .animation(reduceMotion || !state.userToggledExpanded ? nil : .easeInOut(duration: 0.24), value: expanded)
                 .onAppear {
                     if onStateChange == nil && state.manualExpanded == nil {
                         var next = state
