@@ -199,7 +199,11 @@ final class WebViewController: UIViewController {
             if packet["event"] as? String == "height", let h = packet["height"] as? CGFloat {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.ripple.meta != nil, self.ripple.input.field.matches(packet) else { return }
-                    if self.ripple.input.height != h { self.ripple.input.height = h }
+                    if self.ripple.input.height != h {
+                        withTransaction(Transaction(animation: nil)) {
+                            self.ripple.input.height = h
+                        }
+                    }
                 }
                 return
             }
@@ -268,8 +272,18 @@ final class WebViewController: UIViewController {
         webView.evaluateJavaScript("window.__onNativeFrames?.(\(json))", completionHandler: nil)
     }
 
+    private static func jsStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value]),
+              let raw = String(data: data, encoding: .utf8),
+              raw.count >= 2 else { return "\"\"" }
+        return String(raw.dropFirst().dropLast())
+    }
+
     private func setupWebView(savedMode: String, accent: String) {
         let bootBgLine = savedMode == "auto" ? "" : "document.documentElement.style.backgroundColor = '\(RippleMeta.backgroundHex(mode: savedMode, accent: accent))';"
+        let savedWsID = UserDefaults.standard.string(forKey: "ripple.dsh.preferredWorkspaceID") ?? ""
+        let savedWsPath = UserDefaults.standard.string(forKey: "ripple.dsh.preferredWorkspacePath") ?? ""
+        let expandThinking = UserDefaults.standard.bool(forKey: "ripple.progress.expand") ? 1 : 0
         let userContent = WKUserContentController()
         let bootScript = WKUserScript(
             source: """
@@ -288,6 +302,9 @@ final class WebViewController: UIViewController {
             window.__RIPPLE_RECEIPTS__ = 1;
             window.__RIPPLE_TASK_LINKS__ = 1;
             window.__RIPPLE_VOICE_SEND__ = \(UserDefaults.standard.object(forKey: "ripple.voice.release") as? Bool == false ? 0 : 1);
+            window.__RIPPLE_PREFERRED_DSH_WS_ID__ = \(Self.jsStringLiteral(savedWsID));
+            window.__RIPPLE_PREFERRED_DSH_WS_PATH__ = \(Self.jsStringLiteral(savedWsPath));
+            window.__RIPPLE_EXPAND_THINKING__ = \(expandThinking);
             window.__RIPPLE_LOCAL_CHAT__ = 1;
             window.__RIPPLE_FRESH_CHAT__ = 1;
             window.__RIPPLE_PICKER_VERSION__ = 2;
@@ -1464,7 +1481,8 @@ extension WebViewController: WKScriptMessageHandler {
         case "stopFrames":
             stopProbe()
         case "startSpeech":
-            guard let captureId = body["captureId"] as? String, !captureId.isEmpty else { return }
+            guard UserDefaults.standard.bool(forKey: RippleMeta.voiceEnabledKey),
+                  let captureId = body["captureId"] as? String, !captureId.isEmpty else { return }
             ripple.meter.level = 0
             ripple.meter.transcript = ""
             ripple.meter.captureID = captureId

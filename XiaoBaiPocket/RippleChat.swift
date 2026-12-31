@@ -160,6 +160,7 @@ struct RippleChat: View {
     @State private var cameraDenied = false
     @State private var importOwner = 0
     @State private var attachmentPreview: RippleOption?
+    @AppStorage(RippleMeta.voiceEnabledKey) private var voiceEnabled = false
     @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
 
     private func dismissInput() {
@@ -298,7 +299,22 @@ struct RippleChat: View {
                     }
                 }
                 .tint(meta.accent == "deepseek" ? RippleInk.accent : meta.tint)
-                .onAppear { sheet = meta.panel }
+                .onAppear {
+                    sheet = meta.panel
+                    scene.setVoiceEnabled(voiceEnabled)
+                }
+                .onValueChange(of: voiceEnabled) { enabled in
+                    scene.setVoiceEnabled(enabled)
+                    if !enabled {
+                        handsFreeVoice = false
+                        voiceFinishingLocal = false
+                        voiceStudio = false
+                        pendingStartCall = nil
+                        scene.stopVoiceNow?(true)
+                        scene.send("voice", "cancel")
+                        if call.isActive { call.hangup() }
+                    }
+                }
                 .onValueChange(of: meta.panel) { value in
                     if !value.isEmpty { showDrawer(false) }
                     sheet = value
@@ -379,13 +395,13 @@ struct RippleChat: View {
                     NavigationStack {
                         RippleDSHWorkspacePicker(
                             serverOrigin: meta.serverOrigin ?? "",
-                            currentWorkspaceTitle: meta.title
-                        ) { wsID, _, inNew in
+                            currentWorkspaceTitle: meta.context.isEmpty ? meta.title : meta.context
+                        ) { wsID, wsPath, inNew in
                             if inNew {
                                 scene.send("selectWorkspace", wsID, "new")
                                 workspaceSheet = false
                             } else {
-                                scene.send("selectWorkspace", wsID)
+                                scene.send("selectWorkspace", wsID, wsPath)
                             }
                         }
                         .toolbar {
@@ -546,7 +562,11 @@ struct RippleChat: View {
             )
                 .tint(tint).ignoresSafeArea(.keyboard).accessibilityIdentifier("ripple.dock"),
             onDockHeight: { height in
-                if abs(height - dockHeight) > 0.5 { dockHeight = height }
+                if abs(height - dockHeight) > 0.5 {
+                    withTransaction(Transaction(animation: nil)) {
+                        dockHeight = height
+                    }
+                }
             }
         )
         .ignoresSafeArea(.container, edges: .top)
@@ -665,7 +685,7 @@ struct RippleChat: View {
                             .allowsHitTesting(false)
                     }
                     let canLiveCall = RippleCallCoordinator.canStartLiveCall(mode: meta.mode, local: scene.local)
-                    if voiceCallEnabled {
+                    if voiceEnabled && voiceCallEnabled {
                         Button {
                             dismissInput()
                             RippleHaptic.light()
@@ -710,7 +730,7 @@ struct RippleChat: View {
                                 Label("模型与思考 · " + (meta.level ?? "选择"), systemImage: "slider.horizontal.3")
                             }
                         }
-                        if voiceCallEnabled {
+                        if voiceEnabled && voiceCallEnabled {
                             Button {
                                 dismissInput()
                                 voiceStudio = true
@@ -973,8 +993,11 @@ private struct RippleModeMenu: View {
         }
         if meta.desktop {
             if let onOpenWorkspace {
+                let savedPath = Defaults[.preferredDSHWorkspacePath]
+                let savedFolder = savedPath.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? ""
+                let activeFolder = !savedFolder.isEmpty ? savedFolder : (!meta.context.isEmpty && meta.context != "选择项目" ? meta.context : "")
                 Button(action: onOpenWorkspace) {
-                    Label("工作目录", systemImage: "folder")
+                    Label(activeFolder.isEmpty ? "工作目录" : "工作目录 · " + activeFolder, systemImage: "folder")
                 }
             }
             Button { scene.send("tap", "empty-dsh-preset-chip") } label: {
@@ -1061,6 +1084,7 @@ private struct RippleDock: View {
     let onPreviewAttachment: (RippleOption) -> Void
     let onRetryImport: () -> Void
     @Default(.voiceTapToHandsFree) private var tapToHandsFree
+    @AppStorage(RippleMeta.voiceEnabledKey) private var voiceEnabled = false
     @State private var tray = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var touching = false
@@ -1110,10 +1134,8 @@ private struct RippleDock: View {
                         if meta.mode != "muse" { additions }
                         RippleField(input: input, accent: meta.accent).frame(height: input.height)
                             .overlay(alignment: .bottomTrailing) {
-                                // The UIKit editor already reserves the trailing 44 pt
-                                // for Send/Stop. Reuse it for tap/hold voice input so
-                                // typing never shifts the text view width.
-                                if !input.hasText && !meta.streaming && scene.attachments.isEmpty { microphone }
+                                // Only show microphone when voice is enabled in Settings.
+                                if voiceEnabled && !input.hasText && !meta.streaming && scene.attachments.isEmpty { microphone }
                             }
                     }
                     .padding(.vertical, 6)
@@ -1128,10 +1150,8 @@ private struct RippleDock: View {
             }
             .padding(.horizontal, 12)
             .disabled(scene.local && !meta.wait.isEmpty)
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
         }
         .buttonStyle(RipplePress())
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: home)
         .frame(maxWidth: 760).padding(.top, 3).padding(.bottom, 8)
         .background {
             if !home {

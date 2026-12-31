@@ -139,7 +139,13 @@ final class RippleComposer: UIView, UITextViewDelegate {
     private let emptyInput = UIView()
     private var voiceStart: CGFloat?
     private var voiceCancelled = false
-    var voice: ((String, String) -> Void)?
+    var voice: ((String, String) -> Void)? {
+        didSet {
+            if voice == nil { endHold(cancel: true) }
+            refresh()
+        }
+    }
+    var onHeightChange: ((CGFloat) -> Void)?
     private var owner = ""
     private var lastSentText = ""
     private var queuedEdit: DispatchWorkItem?
@@ -409,40 +415,29 @@ final class RippleComposer: UIView, UITextViewDelegate {
         }
         emptyInput.frame = CGRect(x: 0, y: 0, width: action.isHidden ? bounds.width : w, height: bounds.height)
         action.frame = CGRect(x: bounds.width-39, y: bounds.height-39, width: 34, height: 34)
-        // Empty text always uses firstLine. Avoid a TextKit measurement
-        // on every keyboard safe-area change before the first keystroke.
-        // Safe-area changes move the field without changing line wrapping.
-        // Measure a draft again only on edit, font change or width change.
+        // Measure only when text, font, or width actually changed. Once a long draft
+        // already fills the 148pt cap, skip expensive TextKit layout completely (O(1)).
         let needed: CGFloat
         if editor.text.isEmpty {
             needed = 0
         } else if let cached = textSize, cached.width == w, cached.lineHeight == lineHeight {
             needed = cached.height
+        } else if editor.textStorage.length > 1200 && lastHeight >= 148 {
+            needed = 148
+            textSize = (w, lineHeight, needed)
         } else {
-            // Bound layout to a prefix once the draft already fills the editor.
-            // Do not truncate the text itself, including a marked IME range.
-            if editor.textStorage.length > 2048 {
-                let probe = NSTextStorage(attributedString: editor.textStorage.attributedSubstring(from: NSRange(location: 0, length: 2048)))
-                let manager = NSLayoutManager()
-                let container = NSTextContainer(size: CGSize(width: max(1, w - 10), height: 160))
-                container.lineFragmentPadding = editor.textContainer.lineFragmentPadding
-                probe.addLayoutManager(manager)
-                manager.addTextContainer(container)
-                manager.ensureLayout(for: container)
-                let range = manager.glyphRange(for: container)
-                let clipped = NSMaxRange(range) < manager.numberOfGlyphs
-                needed = clipped ? 160 : editor.sizeThatFits(CGSize(width: w, height: 160)).height
-            } else {
-                needed = editor.sizeThatFits(CGSize(width: w, height: 160)).height
-            }
+            needed = editor.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height
             textSize = (w, lineHeight, needed)
         }
-        // UITextView can keep the previous row's vertical offset after
-        // Backspace. Disable internal scrolling until the editor is full.
         let overflow = ceil(needed) > 148
-        if editor.isScrollEnabled != overflow { editor.isScrollEnabled = overflow }
+        let overflowChanged = editor.isScrollEnabled != overflow
+        if overflowChanged {
+            editor.isScrollEnabled = overflow
+        }
         if !overflow && editor.contentOffset != .zero {
             editor.setContentOffset(.zero, animated: false)
+        } else if overflowChanged && overflow && editor.isFirstResponder {
+            editor.scrollRangeToVisible(editor.selectedRange)
         }
         // Chinese fallback fonts and marked text can fluctuate by a point
         // within one line. Reserve the same single-line height while empty.
@@ -453,6 +448,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
             let scheduledOwner = owner
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.owner == scheduledOwner, self.lastHeight == height else { return }
+                self.onHeightChange?(height)
                 self.emit("height", height: height)
             }
         }
@@ -496,17 +492,24 @@ final class RippleComposer: UIView, UITextViewDelegate {
     func textViewDidChange(_ textView: UITextView) {
         textSize = nil
         revision += 1
+        let wasEmpty = lastSentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let nowEmpty = (textView.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         refresh()
         queuedEdit?.cancel()
         queuedEdit = nil
-        if textView.text.utf8.count < 4096 { emit("edit"); return }
+        // Only send immediately on empty <-> non-empty transitions or very short drafts;
+        // debounce longer drafts so typing doesn't spam WebKit IPC on every keystroke.
+        if wasEmpty != nowEmpty || textView.text.utf8.count < 160 {
+            emit("edit")
+            return
+        }
         let currentOwner = owner, currentRevision = revision
         let edit = DispatchWorkItem { [weak self] in
             guard let self, self.owner == currentOwner, self.revision == currentRevision else { return }
             self.flushEdit()
         }
         queuedEdit = edit
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: edit)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: edit)
     }
     func textViewDidBeginEditing(_ textView: UITextView) { refresh(); focusChanged?(true); emit("focus") }
     func textViewDidEndEditing(_ textView: UITextView) {
@@ -610,8 +613,12 @@ final class RippleComposer: UIView, UITextViewDelegate {
         editor.accessibilityCustomActions = voice == nil ? nil : [
             UIAccessibilityCustomAction(name: "语音输入", target: self, selector: #selector(voiceFromAccessibility))
         ]
+        let isAck = state["ack"] as? Bool == true
         if editor.markedTextRange == nil { revision = state["revision"] as? Int ?? revision }
-        if changed || (editor.text != value && editor.markedTextRange == nil) {
+        // While the user is actively typing in UIKit, ignore late non-ack echoes from WebKit
+        // unless switching conversations or clearing the field after submit/undo.
+        let allowTextReplace = changed || isAck || !editor.isFirstResponder || (value.isEmpty && !lastSentText.isEmpty)
+        if allowTextReplace && (changed || (editor.text != value && editor.markedTextRange == nil)) {
             submitID = nil
             lastSentText = value
             textSize = nil
@@ -619,7 +626,7 @@ final class RippleComposer: UIView, UITextViewDelegate {
             editor.selectedRange = NSRange(location: value.utf16.count, length: 0)
             if value.isEmpty {
                 editor.setContentOffset(.zero, animated: false)
-                if state["ack"] as? Bool == true {
+                if isAck {
                     editor.undoManager?.removeAllActions()
                     editor.resignFirstResponder()
                 }

@@ -21,7 +21,9 @@ struct RippleSettings: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("ripple.voice.release") private var releaseSends = true
     @AppStorage(RippleSpeechMode.storageKey) private var speechModeRaw = RippleSpeechMode.cloud.rawValue
+    @AppStorage(RippleMeta.voiceEnabledKey) private var voiceEnabled = false
     @AppStorage(RippleMeta.voiceCallEnabledKey) private var voiceCallEnabled = true
+    @Default(.preferredDSHWorkspacePath) private var preferredDSHWorkspacePath
     @AppStorage(RippleTaskNotice.titlePreference) private var showNotificationTitle = true
     @AppStorage("ripple.progress.expand") private var expandProgress = false
     @AppStorage(RippleTopBarStyle.storageKey) private var topBarStyleRaw = RippleTopBarStyle.immersive.rawValue
@@ -78,7 +80,9 @@ struct RippleSettings: View {
                     } header: {
                         Text("输入与交互")
                     } footer: {
-                        Text("关闭语音通话将隐藏右上角通话入口，保留自主语音输入；随时可重新开启。")
+                        Text(voiceEnabled
+                             ? "关闭语音功能将隐藏麦克风、长按说话与语音通话入口；随时可重新开启。"
+                             : "已关闭语音输入与通话入口，不占用麦克风；需要时可随时打开。")
                     }
                     if meta.modes.contains("life") || meta.modes.contains("dsh") {
                         notificationsSection
@@ -306,21 +310,35 @@ struct RippleSettings: View {
     }
 
     @ViewBuilder private func replies(_ meta: RippleMeta) -> some View {
-        Toggle(isOn: $voiceCallEnabled) {
-            rowLabel("语音通话", "phone")
+        Toggle(isOn: $voiceEnabled) {
+            rowLabel("语音功能", "mic.fill")
         }
         .tint(Color(uiColor: .systemGreen))
-        .accessibilityIdentifier("ripple.settings.voiceCall")
-        speechRecognitionSettings
-        Toggle(isOn: $tapToHandsFree) {
-            rowLabel("轻点保持录音", "hand.tap")
+        .accessibilityIdentifier("ripple.settings.voiceEnabled")
+        .onValueChange(of: voiceEnabled) { enabled in
+            scene.setVoiceEnabled(enabled)
+            if !enabled {
+                scene.stopVoiceNow?(true)
+                scene.send("voice", "cancel")
+            }
         }
-        .tint(Color(uiColor: .systemGreen))
-        Toggle(isOn: $releaseSends) {
-            rowLabel("语音松手发送", "waveform")
+        if voiceEnabled {
+            Toggle(isOn: $voiceCallEnabled) {
+                rowLabel("语音通话", "phone")
+            }
+            .tint(Color(uiColor: .systemGreen))
+            .accessibilityIdentifier("ripple.settings.voiceCall")
+            speechRecognitionSettings
+            Toggle(isOn: $tapToHandsFree) {
+                rowLabel("轻点保持录音", "hand.tap")
+            }
+            .tint(Color(uiColor: .systemGreen))
+            Toggle(isOn: $releaseSends) {
+                rowLabel("语音松手发送", "waveform")
+            }
+            .tint(Color(uiColor: .systemGreen))
+            .onValueChange(of: releaseSends) { scene.send("voiceMode", $0 ? "send" : "draft") }
         }
-        .tint(Color(uiColor: .systemGreen))
-        .onValueChange(of: releaseSends) { scene.send("voiceMode", $0 ? "send" : "draft") }
         if !scene.local && meta.mode != "muse" {
             progressSettings
         }
@@ -381,8 +399,9 @@ struct RippleSettings: View {
             Form {
                 Section {
                     Toggle("生成时展开步骤", isOn: $expandProgress)
+                        .onValueChange(of: expandProgress) { scene.send("thinkingExpand", $0 ? "on" : "off") }
                 } footer: {
-                    Text("轻点展开或收起思考与工具详情，展开后在小框内滑动阅读，不会自动收起。")
+                    Text("默认保持收起以减少排版与滚动开销；需要时轻点即可展开阅读或全屏查看。")
                 }
             }.navigationTitle("思考与工具")
         } label: {
@@ -458,16 +477,17 @@ struct RippleSettings: View {
         NavigationLink {
             RippleDSHWorkspacePicker(
                 serverOrigin: meta.serverOrigin ?? "",
-                currentWorkspaceTitle: meta.title
-            ) { wsID, _, inNew in
+                currentWorkspaceTitle: meta.context.isEmpty ? meta.title : meta.context
+            ) { wsID, wsPath, inNew in
                 if inNew {
                     scene.send("selectWorkspace", wsID, "new")
                 } else {
-                    scene.send("selectWorkspace", wsID)
+                    scene.send("selectWorkspace", wsID, wsPath)
                 }
             }
         } label: {
-            rowLabel("DSH 工作目录", "folder.badge.gearshape")
+            let folder = preferredDSHWorkspacePath.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init) ?? ""
+            rowLabel("DSH 工作目录", "folder.badge.gearshape", folder)
         }
         NavigationLink {
             RippleVaultPicker(serverOrigin: meta.serverOrigin ?? "")

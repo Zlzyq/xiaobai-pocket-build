@@ -158,6 +158,9 @@ extension Defaults.Keys {
     static let rpgAIConfig = Key<RippleModuleAIConfig>("ripple.ai.rpg", default: .rpgDefault)
     static let tavernAIConfig = Key<RippleModuleAIConfig>("ripple.ai.tavern", default: .tavernDefault)
     static let researchAIConfig = Key<RippleModuleAIConfig>("ripple.ai.research", default: .researchDefault)
+    /// Master switch for voice input and voice call UI; off by default per user request
+    /// so microphone gestures and call buttons stay out of the way until opted in.
+    static let voiceEnabled = Key<Bool>("ripple.voice.enabled", default: false)
     /// Hold-to-talk always stops recording on release by default so short presses
     /// never leave the microphone running unexpectedly.
     static let voiceTapToHandsFree = Key<Bool>("ripple.voice.tapToHandsFree", default: false)

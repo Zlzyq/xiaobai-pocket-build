@@ -55,35 +55,12 @@ struct RippleActivityDetailPayload: Identifiable, Equatable {
     let monospaced: Bool
 }
 
-// Native TextKit 2 UITextView lays out only the visible viewport slice instead
-// of measuring tens of thousands of thinking characters synchronously on tap.
-private struct ActivityDetailTextView: UIViewRepresentable {
+// Standard read-only Apple TextKit 2 UITextView used ONLY inside the full-screen detail sheet.
+private struct FullDetailTextView: UIViewRepresentable {
     let text: String
     let monospaced: Bool
-    let maxHeight: CGFloat?
-    var autoFollowBottom: Bool = false
 
-    final class TextBox: UITextView {
-        var renderedText = ""
-        var renderedMonospaced = false
-        var renderedTextStyle: UIContentSizeCategory?
-        var userScrolledUp = false
-        var isProgrammaticScroll = false
-    }
-
-    final class Coordinator: NSObject, UITextViewDelegate {
-        func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard let box = scrollView as? TextBox, !box.isProgrammaticScroll else { return }
-            let maxY = max(-box.adjustedContentInset.top,
-                           box.contentSize.height + box.adjustedContentInset.bottom - box.bounds.height)
-            let gap = max(0, maxY - box.contentOffset.y)
-            box.userScrolledUp = gap > 24
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    static func font(monospaced: Bool) -> UIFont {
+    private static func font(monospaced: Bool) -> UIFont {
         let base = UIFont.preferredFont(forTextStyle: .footnote)
         guard monospaced else { return base }
         if let descriptor = base.fontDescriptor.withDesign(.monospaced) {
@@ -92,106 +69,66 @@ private struct ActivityDetailTextView: UIViewRepresentable {
         return UIFont.monospacedSystemFont(ofSize: base.pointSize, weight: .regular)
     }
 
-    static func isLikelyOverflowing(_ text: String) -> Bool {
-        if text.utf8.count > 750 { return true }
-        var newlines = 0
-        for byte in text.utf8 where byte == 10 {
-            newlines += 1
-            if newlines >= 9 { return true }
-        }
-        return false
-    }
-
-    static func boundedHeight(for text: String, width: CGFloat, monospaced: Bool, cap: CGFloat) -> CGFloat {
-        if isLikelyOverflowing(text) { return cap }
-        let innerWidth = max(120, width - 24)
-        let rect = (text as NSString).boundingRect(
-            with: CGSize(width: innerWidth, height: cap),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font(monospaced: monospaced)],
-            context: nil
-        )
-        return min(cap, max(44, ceil(rect.height) + 24))
-    }
-
-    func makeUIView(context: Context) -> TextBox {
-        let view = TextBox()
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
         view.isEditable = false
         view.isSelectable = true
-        view.isScrollEnabled = true
-        view.alwaysBounceVertical = false
-        view.showsHorizontalScrollIndicator = false
-        view.showsVerticalScrollIndicator = true
+        view.alwaysBounceVertical = true
         view.backgroundColor = .clear
-        view.contentInsetAdjustmentBehavior = .never
         view.dataDetectorTypes = []
         view.adjustsFontForContentSizeCategory = true
-        view.textContainerInset = UIEdgeInsets(top: 12, left: 12, bottom: 16, right: 12)
+        view.textContainerInset = UIEdgeInsets(top: 14, left: 16, bottom: 24, right: 16)
         view.textContainer.lineFragmentPadding = 0
         view.textColor = UIColor(RippleInk.text)
         view.font = Self.font(monospaced: monospaced)
         view.text = text
-        view.renderedText = text
-        view.renderedMonospaced = monospaced
-        view.delegate = context.coordinator
         return view
     }
 
-    func updateUIView(_ view: TextBox, context: Context) {
-        let category = view.traitCollection.preferredContentSizeCategory
-        if view.renderedMonospaced != monospaced || view.renderedTextStyle != category {
-            view.font = Self.font(monospaced: monospaced)
-            view.renderedMonospaced = monospaced
-            view.renderedTextStyle = category
-        }
-        if view.renderedText != text {
-            let previous = view.renderedText
-            let isAppend = !previous.isEmpty && text.utf8.starts(with: previous.utf8)
-            let savedOffset = view.contentOffset
-            if isAppend {
-                let tail = (text as NSString).substring(from: previous.utf16.count)
-                view.textStorage.replaceCharacters(in: NSRange(location: view.textStorage.length, length: 0), with: tail)
-            } else {
-                view.text = text
-            }
-            view.renderedText = text
-            if autoFollowBottom && !view.userScrolledUp {
-                view.layoutIfNeeded()
-                let maxY = max(-view.adjustedContentInset.top,
-                               view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
-                view.isProgrammaticScroll = true
-                view.contentOffset = CGPoint(x: 0, y: maxY)
-                view.isProgrammaticScroll = false
-            } else if isAppend {
-                view.isProgrammaticScroll = true
-                view.contentOffset = savedOffset
-                view.isProgrammaticScroll = false
-            } else {
-                view.userScrolledUp = false
-                view.isProgrammaticScroll = true
-                view.contentOffset = .zero
-                view.isProgrammaticScroll = false
-            }
-        }
-        if let maxHeight {
-            let overflow = Self.isLikelyOverflowing(text)
-            if overflow {
-                view.isScrollEnabled = true
-            } else {
-                let width = view.bounds.width > 1 ? view.bounds.width : 300
-                let needed = Self.boundedHeight(for: text, width: width, monospaced: monospaced, cap: maxHeight)
-                view.isScrollEnabled = needed >= maxHeight - 1
-            }
-        } else {
-            view.isScrollEnabled = true
+    func updateUIView(_ view: UITextView, context: Context) {
+        view.font = Self.font(monospaced: monospaced)
+        if view.text != text {
+            view.text = text
         }
     }
+}
 
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextBox, context: Context) -> CGSize? {
-        guard let maxHeight else { return nil }
-        let width = max(120, proposal.width ?? 320)
-        let height = Self.boundedHeight(for: text, width: width, monospaced: monospaced, cap: maxHeight)
-        return CGSize(width: width, height: height)
+// Pure Apple SwiftUI ScrollView for inline thinking/tool details: caps inline
+// live text to a bounded tail so giant thinking streams stay 120Hz with zero lag.
+private struct InlineDetailScrollView: View {
+    let text: String
+    let monospaced: Bool
+    let maxHeight: CGFloat
+    let autoFollowBottom: Bool
+
+    private var inlineText: String {
+        let limit = 3200
+        guard text.count > limit else { return text }
+        return "…\n" + String(text.suffix(limit))
+    }
+
+    @ViewBuilder private var contentText: some View {
+        Text(verbatim: inlineText)
+            .font(monospaced ? .system(.footnote, design: .monospaced) : .footnote)
+            .foregroundStyle(RippleInk.text)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+    }
+
+    var body: some View {
+        if #available(iOS 18.0, *), autoFollowBottom {
+            ScrollView(.vertical) {
+                contentText
+            }
+            .defaultScrollAnchor(.bottom)
+            .frame(maxHeight: maxHeight)
+        } else {
+            ScrollView(.vertical) {
+                contentText
+            }
+            .frame(maxHeight: maxHeight)
+        }
     }
 }
 
@@ -201,7 +138,7 @@ struct ActivityDetailSheet: View {
 
     var body: some View {
         NavigationStack {
-            ActivityDetailTextView(text: payload.text, monospaced: payload.monospaced, maxHeight: nil)
+            FullDetailTextView(text: payload.text, monospaced: payload.monospaced)
                 .ignoresSafeArea(.container, edges: .bottom)
                 .navigationTitle(payload.title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -387,8 +324,8 @@ struct RippleActivityView: View {
         return "参数与结果"
     }
 
-    // Single-header DeepSeek-style thinking viewport: auto-scrolls to the newest line,
-    // softly fades top/bottom edges, and avoids triple-nested headers.
+    // Lightweight native SwiftUI thinking viewport with a left guide rail.
+    // Tapping opens the full text in Apple's native sheet without blocking inline scrolling.
     @ViewBuilder private func singleThinkingBody(_ step: RippleActivity.Tool) -> some View {
         let raw = [step.input ?? "", step.output ?? ""].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let display = raw.isEmpty ? (step.preview ?? "") : raw
@@ -406,29 +343,13 @@ struct RippleActivityView: View {
                 .frame(width: 2)
                 .padding(.vertical, 6)
 
-            let overflowing = ActivityDetailTextView.isLikelyOverflowing(text)
-            ActivityDetailTextView(
+            InlineDetailScrollView(
                 text: text,
                 monospaced: false,
                 maxHeight: 152,
                 autoFollowBottom: step.status == "running"
             )
             .opacity(0.84)
-            .mask(
-                LinearGradient(
-                    stops: overflowing ? [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.12),
-                        .init(color: .black, location: 0.88),
-                        .init(color: .clear, location: 1)
-                    ] : [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !raw.isEmpty else { return }
@@ -452,7 +373,7 @@ struct RippleActivityView: View {
     @ViewBuilder private func stepDetailBox(_ step: RippleActivity.Tool, text: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let monospaced = step.kind == "tool"
-        let overflowing = ActivityDetailTextView.isLikelyOverflowing(text)
+        let overflowing = text.count > 260
         let payload = RippleActivityDetailPayload(
             id: "\(line.id):\(step.id)",
             title: detailHeading(step),
@@ -491,10 +412,10 @@ struct RippleActivityView: View {
             .padding(.trailing, 2)
             .frame(minHeight: 36)
             Divider().opacity(0.6)
-            ActivityDetailTextView(
+            InlineDetailScrollView(
                 text: text,
                 monospaced: monospaced,
-                maxHeight: 220,
+                maxHeight: 200,
                 autoFollowBottom: step.status == "running"
             )
         }

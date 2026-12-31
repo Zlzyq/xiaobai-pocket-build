@@ -143,7 +143,11 @@ struct RippleLaunchClock {
             DispatchQueue.main.async { [weak self] in
                 guard let input = self?.scene.input, input.field.matches(packet),
                       let height = packet["height"] as? CGFloat else { return }
-                input.height = height
+                if input.height != height {
+                    withTransaction(Transaction(animation: nil)) {
+                        input.height = height
+                    }
+                }
             }
         case "focus": editorFocused = true
         case "blur":

@@ -35,11 +35,27 @@ private struct RipplePlayback: View {
         Color.clear
             .onAppear {
                 // The first packet and an offscreen row returning to view are already readable.
-                player = StreamingTextModel(text: text, pacing: .init(charactersPerSecond: 42, catchUpDuration: 0.31))
+                if text.count <= 2400 {
+                    player = StreamingTextModel(text: text, pacing: .init(charactersPerSecond: 42, catchUpDuration: 0.31))
+                }
                 source.snapshots.send(MarkdownFrame(text: text, live: true))
             }
             .onChange(of: text) { _, next in
-                guard let player else { return }
+                // Long replies bypass per-character Unicode stepping and rely on adaptive chunk cadence.
+                if next.count > 2400 {
+                    if player != nil {
+                        player?.reset()
+                        player = nil
+                    }
+                    source.snapshots.send(MarkdownFrame(text: next, live: true))
+                    return
+                }
+                guard let player else {
+                    let fresh = StreamingTextModel(text: next, pacing: .init(charactersPerSecond: 42, catchUpDuration: 0.31))
+                    player = fresh
+                    source.snapshots.send(MarkdownFrame(text: next, live: true))
+                    return
+                }
                 let prior = player.fullText.utf8
                 if next.utf8.starts(with: prior) {
                     player.append(String(decoding: next.utf8.dropFirst(prior.count), as: UTF8.self))
@@ -74,11 +90,12 @@ private final class FinishedMarkdown {
 private struct RippleLiveDocument: View {
     private static let history: NSCache<NSString, FinishedMarkdown> = {
         let cache = NSCache<NSString, FinishedMarkdown>()
-        cache.countLimit = 48
+        cache.countLimit = 128
         return cache
     }()
 
     let frame: MarkdownFrame
+    let bodySize: CGFloat
     let config: MarkdownRenderConfig
     let listener: RippleMarkdownListener
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -91,40 +108,89 @@ private struct RippleLiveDocument: View {
         return item.document
     }
 
+    // Parse and build RenderableDocument off the MainActor so long answers never stall 120Hz scrolling.
+    nonisolated private static func buildDocument(
+        text: String,
+        live: Bool,
+        config: MarkdownRenderConfig
+    ) async -> RenderableDocument {
+        let parser = MarkdownParserImpl()
+        let result = await parser.parse(text: text, option: .init(speculativeRewrite: live))
+        return await RenderableDocument(document: result.document, config: config)
+    }
+
     var body: some View {
-        DocumentView(renderableDocument: finished(frame) ?? rendered ?? .empty, config: config, listener: listener)
-            .background {
-                if #available(iOS 17.0, *), frame.live, !reduceMotion {
-                    RipplePlayback(text: frame.text, source: source)
-                } else {
-                    Color.clear
-                        .onAppear { source.snapshots.send(frame) }
-                        .onValueChange(of: frame) { source.snapshots.send($0) }
-                }
+        Group {
+            if let document = finished(frame) ?? rendered {
+                DocumentView(renderableDocument: document, config: config, listener: listener)
+            } else if !frame.text.isEmpty {
+                // Keep real text and real height on frame 1 so messages never flash blank or vanish.
+                Text(verbatim: frame.text)
+                    .font(.system(size: bodySize))
+                    .lineSpacing(bodySize * 0.30)
+                    .foregroundStyle(RippleInk.text)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            } else {
+                DocumentView(renderableDocument: .empty, config: config, listener: listener)
             }
-            .task(id: config) {
-                let parser = MarkdownParserImpl()
-                for await next in source.frames {
-                    if Task.isCancelled { return }
-                    if let document = finished(next) {
-                        rendered = document
-                        continue
-                    }
-                    // Microsoft's convenience overload disables partial emphasis and
-                    // table rewrites. Only interpret an unfinished tail during streaming.
-                    let result = await parser.parse(text: next.text, option: .init(speculativeRewrite: next.live))
-                    let document = await RenderableDocument(document: result.document, config: config)
-                    if Task.isCancelled { return }
-                    if !next.live {
-                        Self.history.setObject(FinishedMarkdown(document, config: config), forKey: next.text as NSString)
-                    }
+        }
+        .background {
+            if #available(iOS 17.0, *), frame.live, !reduceMotion {
+                RipplePlayback(text: frame.text, source: source)
+            } else {
+                Color.clear
+                    .onAppear { source.snapshots.send(frame) }
+                    .onValueChange(of: frame) { source.snapshots.send($0) }
+            }
+        }
+        .task(id: config) {
+            var lastLiveRender: ContinuousClock.Instant?
+            var lastRenderedFrame: MarkdownFrame?
+            let clock = ContinuousClock()
+            for await next in source.frames {
+                if Task.isCancelled { return }
+                if let document = finished(next) {
                     rendered = document
+                    lastRenderedFrame = next
+                    lastLiveRender = nil
+                    continue
                 }
+                // Adaptive pacing keeps burst reveal smooth while preventing O(N^2) CPU freeze on long answers.
+                if next.live, let last = lastLiveRender {
+                    let count = next.text.count
+                    let minGap: Duration = count > 4500 ? .milliseconds(190)
+                        : (count > 1500 ? .milliseconds(115) : .milliseconds(65))
+                    let elapsed = last.duration(to: clock.now)
+                    if elapsed < minGap {
+                        try? await Task.sleep(for: minGap - elapsed)
+                        if Task.isCancelled { return }
+                    }
+                }
+                let latest = source.snapshots.value ?? next
+                if latest == lastRenderedFrame { continue }
+                if let document = finished(latest) {
+                    rendered = document
+                    lastRenderedFrame = latest
+                    lastLiveRender = nil
+                    continue
+                }
+                let document = await Self.buildDocument(text: latest.text, live: latest.live, config: config)
+                if Task.isCancelled { return }
+                if !latest.live {
+                    Self.history.setObject(FinishedMarkdown(document, config: config), forKey: latest.text as NSString)
+                    lastLiveRender = nil
+                } else {
+                    lastLiveRender = clock.now
+                }
+                lastRenderedFrame = latest
+                rendered = document
             }
+        }
     }
 }
 
 private final class RippleMarkdownListener: MarkdownListener {
+    static let shared = RippleMarkdownListener()
     func onRender(markdown: RenderableDocument) async {}
 
     func onTableCopyTap(content: String) async {
@@ -159,8 +225,6 @@ struct RippleMarkdown: View, Equatable {
     @ScaledMetric(relativeTo: .subheadline) private var tableSize: CGFloat = 14.5
     @ScaledMetric(relativeTo: .footnote) private var codeSize: CGFloat = 14
 
-    private let listener = RippleMarkdownListener()
-
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.streaming == rhs.streaming && lhs.source == rhs.source
     }
@@ -169,7 +233,12 @@ struct RippleMarkdown: View, Equatable {
         let config = makeConfig(isDark: colorScheme == .dark)
 
         // History and live replies share the same renderer across completion and reuse.
-        RippleLiveDocument(frame: MarkdownFrame(text: source, live: streaming), config: config, listener: listener)
+        RippleLiveDocument(
+            frame: MarkdownFrame(text: source, live: streaming),
+            bodySize: bodySize,
+            config: config,
+            listener: .shared
+        )
             .frame(maxWidth: .infinity, minHeight: bodySize, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
             .tint(RippleInk.accent)

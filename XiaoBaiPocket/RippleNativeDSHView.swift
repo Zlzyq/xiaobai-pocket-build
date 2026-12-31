@@ -1,3 +1,4 @@
+import Defaults
 import SwiftUI
 import UIKit
 
@@ -33,6 +34,8 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var sheet: DSHSheet?
     @State private var searchText = ""
+    @Default(.preferredDSHWorkspaceID) private var savedWorkspaceID
+    @Default(.preferredDSHWorkspacePath) private var savedWorkspacePath
     @State private var selectedWorkspaceId: String? = nil
     @State private var followsEnd = true
     @State private var renameDraft = ""
@@ -119,6 +122,22 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
             Button("取消", role: .cancel) { pendingArchiveId = nil }
         } message: {
             Text("归档后这条对话会从列表隐藏，当前入口暂时不能恢复。电脑上的工作区文件会保留。")
+        }
+        .onAppear {
+            if selectedWorkspaceId == nil && !savedWorkspaceID.isEmpty {
+                selectedWorkspaceId = savedWorkspaceID
+            }
+        }
+        .onValueChange(of: d.items.count) { _ in
+            guard selectedWorkspaceId == nil else { return }
+            if !savedWorkspaceID.isEmpty, workspaces.contains(where: { $0.id == savedWorkspaceID }) {
+                selectedWorkspaceId = savedWorkspaceID
+            } else if !savedWorkspacePath.isEmpty,
+                      let byPath = workspaces.first(where: { ($0.detail ?? "").caseInsensitiveCompare(savedWorkspacePath) == .orderedSame }),
+                      let id = byPath.id {
+                selectedWorkspaceId = id
+                savedWorkspaceID = id
+            }
         }
         .onValueChange(of: d.scope) { _ in
             commandsVisible = false
@@ -1119,6 +1138,11 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                         ForEach(workspaces, id: \.stableId) { ws in
                             HStack(spacing: 12) {
                                 Button {
+                                    if let id = ws.id, !id.isEmpty {
+                                        selectedWorkspaceId = id
+                                        savedWorkspaceID = id
+                                        if let path = ws.detail, !path.isEmpty { savedWorkspacePath = path }
+                                    }
                                     sheet = nil
                                     model.action("create", key: ws.id ?? "")
                                 } label: {
@@ -1145,6 +1169,8 @@ private let dshSlashCatalog: [DSHSlashCommand] = [
                                 if isHome {
                                     Button("筛选") {
                                         selectedWorkspaceId = ws.id
+                                        if let id = ws.id, !id.isEmpty { savedWorkspaceID = id }
+                                        if let path = ws.detail, !path.isEmpty { savedWorkspacePath = path }
                                         sheet = nil
                                     }
                                     .font(.caption.weight(.semibold))
@@ -1424,14 +1450,15 @@ private struct DSHThinkingPill: View {
 
             if expanded {
                 streamRail {
-                    VStack(alignment: .leading, spacing: 8) {
-                        RippleMarkdown(source: reasoning, streaming: active)
-                            .equatable()
+                    let display = reasoning.count > 3200 ? "…\n" + String(reasoning.suffix(3200)) : reasoning
+                    ScrollView(.vertical) {
+                        Text(verbatim: display)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
                             .textSelection(.enabled)
                     }
+                    .frame(maxHeight: 200)
                 }
             } else if active && !rollingTail.isEmpty {
                 streamRail {

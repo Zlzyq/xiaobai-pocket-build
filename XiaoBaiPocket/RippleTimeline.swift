@@ -55,14 +55,10 @@ private struct TimelineFooterState: Equatable {
     }
 }
 
+// Message rows observe RippleRowModel directly so live updates, thinking steps,
+// and completion never trigger UICollectionView reconfigureItems or cell teardown.
 private struct TimelineItemSignature: Equatable {
     let id: TimelineItemID
-    let line: RippleLine?
-    let showToolbar: Bool
-    let activityState: RippleActivityState
-    let fileNotice: String
-    let mediaSignature: Int
-    let documentSignature: Int
     let footer: TimelineFooterState?
 }
 
@@ -100,8 +96,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var userScrolling: Bool { collectionView.isDragging || collectionView.isDecelerating }
     private var buttonVisibility: AnyCancellable?
     private var dockInset: CGFloat = 0
-    private var pendingReconfigureIDs = Set<TimelineItemID>()
-    private var reconfigureScheduled = false
 
     private var latestMeta: RippleMeta
     private var latestLines: [RippleLine] = []
@@ -254,20 +248,30 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     }
 
     // Only position on entry, a new turn, or an explicit history selection.
-    // Use ChatLayout's agent-mode anchor even after the last packet, so a short
-    // answer cannot collapse the space under the question on completion.
+    // Short prompts use ChatLayout's agent-mode top anchor; long prompts that
+    // fill over half the viewport anchor cleanly at the bottom so sending a
+    // long message never hides the tail or jerks back and forth.
     private func positionIfNeeded() {
         guard needsInitialPosition, collectionView.window != nil, collectionView.bounds.height > 1,
               !itemOrder.isEmpty else { return }
         needsInitialPosition = false
-        collectionView.layoutIfNeeded()
-        if let id = pendingFocusID, let path = dataSource.indexPath(for: .message(id)) {
-            collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
-        } else if let prompt = chatLayout.settings.indexPathForExtendedLayout {
-            chatLayout.restoreContentOffset(with: .init(indexPath: prompt, edge: .top))
-        } else {
-            let last = IndexPath(item: itemOrder.count - 1, section: 0)
-            chatLayout.restoreContentOffset(with: .init(indexPath: last, edge: .bottom))
+        UIView.performWithoutAnimation {
+            collectionView.layoutIfNeeded()
+            if let id = pendingFocusID, let path = dataSource.indexPath(for: .message(id)) {
+                collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+            } else if let prompt = chatLayout.settings.indexPathForExtendedLayout {
+                let visibleHeight = max(1, collectionView.bounds.height - collectionView.adjustedContentInset.top - collectionView.adjustedContentInset.bottom)
+                let promptHeight = chatLayout.layoutAttributesForItem(at: prompt)?.frame.height ?? 0
+                if promptHeight > visibleHeight * 0.55 {
+                    let last = IndexPath(item: itemOrder.count - 1, section: 0)
+                    chatLayout.restoreContentOffset(with: .init(indexPath: last, edge: .bottom))
+                } else {
+                    chatLayout.restoreContentOffset(with: .init(indexPath: prompt, edge: .top))
+                }
+            } else {
+                let last = IndexPath(item: itemOrder.count - 1, section: 0)
+                chatLayout.restoreContentOffset(with: .init(indexPath: last, edge: .bottom))
+            }
         }
         pendingFocusID = nil
     }
@@ -315,15 +319,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         self.env = env
         self.onSheet = onSheet
         self.onBlankTap = onBlankTap
-
-        if abs(self.dockInset - dockInset) > 0.5 {
-            self.dockInset = dockInset
-            let edge: ChatLayoutPositionSnapshot.Edge = promptID == nil && !follow.showReturn ? .bottom : .top
-            let position = userScrolling ? nil : chatLayout.getContentOffsetSnapshot(from: edge)
-            collectionView.contentInset.bottom = dockInset
-            collectionView.verticalScrollIndicatorInsets.bottom = dockInset
-            if let position { chatLayout.restoreContentOffset(with: position) }
-        }
 
         let conversationChanged = appliedGeneration != generation
         let becamePopulated = !hadLines && !lines.isEmpty
@@ -376,6 +371,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             fileNotices = fileNotices.filter { activeLineIDs.contains($0.key) }
         }
 
+        // Push row changes into each persistent RippleRowModel in place so active cells
+        // never get torn down or recreated by diffable reconfigureItems.
+        for line in lines {
+            syncRowModel(for: line)
+        }
+
         let (nextOrder, nextMap) = buildItems(meta: meta, lines: lines)
         let focusTarget: String? = {
             if let focus, lines.contains(where: { $0.id == focus }), scene.takeFocus(focus) {
@@ -398,6 +399,20 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             nextOrder.firstIndex(of: .message(id)).map { IndexPath(item: $0, section: 0) }
         }
         let newTurn = promptID != nil && oldPrompt != promptID
+        let willReposition = reload || newTurn || focusTarget != nil
+
+        if abs(self.dockInset - dockInset) > 0.5 {
+            self.dockInset = dockInset
+            UIView.performWithoutAnimation {
+                let activelyStreaming = meta.streaming || lines.last?.live == true
+                let edge: ChatLayoutPositionSnapshot.Edge = (!activelyStreaming && !follow.showReturn) ? .bottom : .top
+                let position = (userScrolling || willReposition) ? nil : chatLayout.getContentOffsetSnapshot(from: edge)
+                collectionView.contentInset.bottom = dockInset
+                collectionView.verticalScrollIndicatorInsets.bottom = dockInset
+                if let position { chatLayout.restoreContentOffset(with: position) }
+            }
+        }
+
         let prepend = !reload && !newTurn && previousFirstLineID != lines.first?.id
             && previousFirstLineID.map { activeLineIDs.contains($0) } == true
         let first = prepend ? chatLayout.getContentOffsetSnapshot(from: .top) : nil
@@ -415,7 +430,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             }
         }
         if let focusTarget { pendingFocusID = focusTarget }
-        if reload || newTurn || focusTarget != nil {
+        if willReposition {
             needsInitialPosition = !nextOrder.isEmpty
             positionIfNeeded()
         } else if let first, let firstID, let path = dataSource.indexPath(for: firstID), !userScrolling {
@@ -423,50 +438,40 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         }
     }
 
-    // MARK: - Cell Actions & Reconfiguration
+    // MARK: - Cell Actions & In-Place Row Updates
+
+    private func syncRowModel(for line: RippleLine) {
+        let model = scene.rowModel(for: line)
+        let toolbar = line.id == latestToolbarID
+        let actState = activityStates[line.id] ?? RippleActivityState()
+        let notice = fileNotices[line.id] ?? ""
+        let mediaSig = computeMediaSignature(for: line)
+        let docSig = computeDocumentSignature(for: line)
+        if model.line != line { model.line = line }
+        if model.showToolbar != toolbar { model.showToolbar = toolbar }
+        if model.activityState != actState { model.activityState = actState }
+        if model.fileNotice != notice { model.fileNotice = notice }
+        if model.mediaSignature != mediaSig { model.mediaSignature = mediaSig }
+        if model.documentSignature != docSig { model.documentSignature = docSig }
+    }
 
     private func updateActivityState(for lineID: String, state: RippleActivityState) {
         guard activityStates[lineID] != state else { return }
         activityStates[lineID] = state
-        scheduleCellReconfigure(.message(lineID))
+        if let line = latestLines.first(where: { $0.id == lineID }) {
+            let model = scene.rowModel(for: line)
+            if model.activityState != state { model.activityState = state }
+        }
     }
 
     private func updateFileNotice(for lineID: String, notice: String) {
         guard (fileNotices[lineID] ?? "") != notice else { return }
         if notice.isEmpty { fileNotices.removeValue(forKey: lineID) }
         else { fileNotices[lineID] = notice }
-        scheduleCellReconfigure(.message(lineID))
-    }
-
-    private func scheduleCellReconfigure(_ id: TimelineItemID) {
-        pendingReconfigureIDs.insert(id)
-        guard !reconfigureScheduled else { return }
-        reconfigureScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.reconfigureScheduled = false
-            let ids = self.pendingReconfigureIDs
-            self.pendingReconfigureIDs.removeAll()
-            self.applyLocalReconfigure(ids)
+        if let line = latestLines.first(where: { $0.id == lineID }) {
+            let model = scene.rowModel(for: line)
+            if model.fileNotice != notice { model.fileNotice = notice }
         }
-    }
-
-    private func applyLocalReconfigure(_ ids: Set<TimelineItemID>) {
-        guard !ids.isEmpty, dataSource.snapshot != nil else { return }
-        let (nextOrder, nextMap) = buildItems(meta: latestMeta, lines: latestLines)
-        var changed: [TimelineItemID] = []
-        for id in ids where nextMap[id] != nil && itemMap[id] != nil {
-            if itemMap[id] != nextMap[id] {
-                changed.append(id)
-            }
-        }
-        guard !changed.isEmpty else { return }
-        var snapshot = makeSnapshot(for: nextOrder)
-        snapshot.reconfigureItems(changed)
-        dataSource.apply(snapshot, animatingDifferences: false, commitAlongsideUpdates: {
-            self.itemOrder = nextOrder
-            self.itemMap = nextMap
-        })
     }
 
     // MARK: - Snapshot & Cell Construction
@@ -486,28 +491,13 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         if meta.earlier {
             let id = TimelineItemID.earlier
             order.append(id)
-            map[id] = TimelineItemSignature(
-                id: id, line: nil, showToolbar: false,
-                activityState: RippleActivityState(), fileNotice: "",
-                mediaSignature: 0, documentSignature: 0, footer: nil
-            )
+            map[id] = TimelineItemSignature(id: id, footer: nil)
         }
 
         for line in lines {
             let id = TimelineItemID.message(line.id)
             order.append(id)
-            let mediaSig = computeMediaSignature(for: line)
-            let docSig = computeDocumentSignature(for: line)
-            map[id] = TimelineItemSignature(
-                id: id,
-                line: line,
-                showToolbar: line.id == latestToolbarID,
-                activityState: activityStates[line.id] ?? RippleActivityState(),
-                fileNotice: fileNotices[line.id] ?? "",
-                mediaSignature: mediaSig,
-                documentSignature: docSig,
-                footer: nil
-            )
+            map[id] = TimelineItemSignature(id: id, footer: nil)
         }
 
         let footerState = TimelineFooterState(
@@ -523,11 +513,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         if footerState.isVisible {
             let id = TimelineItemID.footer
             order.append(id)
-            map[id] = TimelineItemSignature(
-                id: id, line: nil, showToolbar: false,
-                activityState: RippleActivityState(), fileNotice: "",
-                mediaSignature: 0, documentSignature: 0, footer: footerState
-            )
+            map[id] = TimelineItemSignature(id: id, footer: footerState)
         }
 
         return (order, map)
@@ -597,14 +583,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                 .buttonStyle(RipplePress())
             )
         case let .message(lineID):
-            if let line = sig.line {
+            if let line = latestLines.first(where: { $0.id == lineID }) {
+                let rowModel = scene.rowModel(for: line)
                 content = AnyView(
                     RippleMessage(
-                        model: scene.rowModel(for: line),
-                        showToolbar: sig.showToolbar,
+                        model: rowModel,
                         scene: scene,
-                        activityState: sig.activityState,
-                        fileNotice: sig.fileNotice,
                         onActivityChange: { [weak self] nextState in
                             self?.updateActivityState(for: lineID, state: nextState)
                         },
@@ -803,10 +787,10 @@ private struct TimelineFooterView: View {
 private struct RippleMessage: View {
     @ObservedObject var model: RippleRowModel
     private var line: RippleLine { model.line }
-    let showToolbar: Bool
+    private var showToolbar: Bool { model.showToolbar }
+    private var activityState: RippleActivityState { model.activityState }
+    private var fileNotice: String { model.fileNotice }
     let scene: RippleScene
-    let activityState: RippleActivityState
-    let fileNotice: String
     let onActivityChange: (RippleActivityState) -> Void
     let onFileNoticeChange: (String) -> Void
     let onSheet: (MessageSheet) -> Void
@@ -833,7 +817,9 @@ private struct RippleMessage: View {
             }
             if !line.text.isEmpty {
                 if line.user {
-                    Text(verbatim: line.text).lineSpacing(3).padding(.horizontal, 15).padding(.vertical, 11)
+                    Text(verbatim: line.text).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 15).padding(.vertical, 11)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .padding(.leading, 44)
                 } else if line.museKind == "card" {

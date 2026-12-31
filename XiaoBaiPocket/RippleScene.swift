@@ -24,10 +24,16 @@ struct RippleLine: Decodable, Identifiable, Equatable {
     var usage: RippleUsage?
 }
 
-// UIHostingConfiguration observes the active reply directly. Completed cells
-// are short-lived and need no retained model in the conversation.
+// UIHostingConfiguration observes each row's model directly so live text,
+// thinking steps, completion and toolbar updates mutate in place without ever
+// tearing down the UICollectionViewCell or flashing Markdown blank.
 @MainActor final class RippleRowModel: ObservableObject {
     @Published var line: RippleLine
+    @Published var showToolbar: Bool = false
+    @Published var activityState: RippleActivityState = RippleActivityState()
+    @Published var fileNotice: String = ""
+    @Published var mediaSignature: Int = 0
+    @Published var documentSignature: Int = 0
     init(_ line: RippleLine) { self.line = line }
 }
 
@@ -72,6 +78,7 @@ struct RippleMeta: Decodable {
     }
     static let modesKey = "RippleEnabledModes"
     static let remoteEnabledKey = "ripple.phone.remoteEnabled"
+    static let voiceEnabledKey = "ripple.voice.enabled"
     static let voiceCallEnabledKey = "ripple.voice.callEnabled"
     var enabledModes: [String]?
     var phoneViews: Bool?
@@ -278,6 +285,12 @@ private struct RipplePatch: Decodable {
     init() {
         field.focusChanged = { [weak self] value in self?.focus.active = value }
         field.trayChanged = { [weak self] value in self?.focus.trayOpen = value }
+        field.onHeightChange = { [weak self] nextHeight in
+            guard let self, self.height != nextHeight else { return }
+            withTransaction(Transaction(animation: nil)) {
+                self.height = nextHeight
+            }
+        }
     }
     private var pending: [String: Any]?
 
@@ -471,8 +484,16 @@ struct RippleCropPayload: Identifiable {
                  "value":line, "extra":item.id, "requestID":request])
     }
     init() {
-        input.field.voice = { [weak self] phase, delta in
-            self?.send("voice", phase, delta)
+        setVoiceEnabled(UserDefaults.standard.bool(forKey: RippleMeta.voiceEnabledKey))
+    }
+
+    func setVoiceEnabled(_ enabled: Bool) {
+        if enabled {
+            input.field.voice = { [weak self] phase, delta in
+                self?.send("voice", phase, delta)
+            }
+        } else {
+            input.field.voice = nil
         }
     }
     private static let decoder = JSONDecoder()
@@ -481,14 +502,12 @@ struct RippleCropPayload: Identifiable {
     private(set) var dockRevision = 0
     private var lookup: [String: RippleLine] = [:]
     private var positions: [String: Int] = [:]
-    private var streamingRows: [String: RippleRowModel] = [:]
+    private var rowModels: [String: RippleRowModel] = [:]
 
     func rowModel(for line: RippleLine) -> RippleRowModel {
-        guard line.live, !line.user, line.museKind == nil else { return RippleRowModel(line) }
-        if let model = streamingRows[line.id] { return model }
-        // A recycled cell's last list snapshot can predate several append packets.
+        if let model = rowModels[line.id] { return model }
         let model = RippleRowModel(lookup[line.id] ?? line)
-        streamingRows[line.id] = model
+        rowModels[line.id] = model
         return model
     }
     private(set) var generation = 0
@@ -736,16 +755,19 @@ struct RippleCropPayload: Identifiable {
             measureReply()
             // The first chunk can close a progress section. Subsequent chunks
             // only change this row, including its copy and selection actions.
-            if !firstText, let row = streamingRows[delta.id], lines[index].displayText == nil {
+            if !firstText, let row = rowModels[delta.id], lines[index].displayText == nil {
                 row.line = lines[index]
             } else {
-                streamingRows[delta.id] = nil
+                if let row = rowModels[delta.id] {
+                    row.line = lines[index]
+                }
                 revision += 1
             }
         }
 
-        // Validate the entire order before changing any published state. A failed
-        // compactMap used to leave old positions indexing a shorter array.
+        // Validate the entire order before changing any published state. If an
+        // incremental patch references an unknown row ID, ask for a clean snapshot
+        // instead of tearing down the native chat view.
         if let order = patch.order {
             var next = changed ? [:] : lookup
             for line in patch.lines ?? [] { next[line.id] = line }
@@ -753,7 +775,10 @@ struct RippleCropPayload: Identifiable {
             var rows: [RippleLine] = []
             rows.reserveCapacity(order.count)
             for id in order {
-                guard !id.isEmpty, indexes[id] == nil, let line = next[id] else { return false }
+                guard !id.isEmpty, indexes[id] == nil, let line = next[id] else {
+                    needsSnapshot = true
+                    return true
+                }
                 indexes[id] = rows.count
                 rows.append(line)
             }
@@ -763,7 +788,10 @@ struct RippleCropPayload: Identifiable {
         } else if let updates = patch.lines {
             for line in updates {
                 guard let index = positions[line.id], lines.indices.contains(index),
-                      lines[index].id == line.id else { return false }
+                      lines[index].id == line.id else {
+                    needsSnapshot = true
+                    return true
+                }
             }
         }
         if changed {
@@ -820,14 +848,14 @@ struct RippleCropPayload: Identifiable {
             }
         }
         if patch.order != nil || patch.lines != nil { measureReply() }
-        // Corrections, completion and conversation changes use the regular
-        // snapshot path. Never reuse an earlier conversation's row object.
+        // Keep row models alive across streaming -> completion so Markdown cells
+        // update in place without rebuilding UIHostingConfiguration. Only clear on conversation switch.
         if changed {
-            streamingRows.removeAll()
+            rowModels.removeAll()
         } else if patch.order != nil || patch.lines != nil {
-            for (id, row) in streamingRows {
-                guard let next = lookup[id], next.live else {
-                    streamingRows[id] = nil
+            for (id, row) in rowModels {
+                guard let next = lookup[id] else {
+                    rowModels[id] = nil
                     continue
                 }
                 if row.line != next { row.line = next }
@@ -1043,7 +1071,7 @@ struct RippleCropPayload: Identifiable {
         document.cancel()
         meta = nil
         lookup.removeAll()
-        streamingRows.removeAll()
+        rowModels.removeAll()
         positions.removeAll()
         lines.removeAll()
         sessions = []

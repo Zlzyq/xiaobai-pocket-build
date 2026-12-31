@@ -11,6 +11,8 @@ private struct RippleWorkspaceItem: Decodable, Identifiable, Equatable {
 
 private struct RippleWorkspaceListResponse: Decodable {
     let ok: Bool?
+    let preferredWorkspaceId: String?
+    let preferredWorkspacePath: String?
     let workspaces: [RippleWorkspaceItem]?
     let message: String?
 }
@@ -96,7 +98,8 @@ struct RippleDSHWorkspacePicker: View {
             if !workspaces.isEmpty {
                 Section("已有电脑工作区") {
                     ForEach(workspaces) { ws in
-                        let selected = ws.workspaceId == preferredID || (!preferredPath.isEmpty && ws.path == preferredPath)
+                        let selected = ws.workspaceId == preferredID ||
+                            (!preferredPath.isEmpty && ws.path.caseInsensitiveCompare(preferredPath) == .orderedSame)
                         Button {
                             selectWorkspace(ws)
                         } label: {
@@ -203,10 +206,21 @@ struct RippleDSHWorkspacePicker: View {
     private func selectWorkspace(_ ws: RippleWorkspaceItem) {
         preferredID = ws.workspaceId
         preferredPath = ws.path
-        status = "已切换到工作目录：\(ws.path)"
+        status = "已记住默认工作目录：\(ws.path)"
         error = ""
         RippleHaptic.success()
+        Task { await persistPreferredToServer(id: ws.workspaceId, path: ws.path) }
         onCreatedSession?(ws.workspaceId, ws.path, false)
+    }
+
+    private func persistPreferredToServer(id: String, path: String) async {
+        guard let url = endpoint("/api/settings"),
+              let req = await makeRequest(
+                url: url,
+                method: "PUT",
+                body: ["dshDefaultWorkspaceId": id, "dshDefaultWorkspacePath": path]
+              ) else { return }
+        _ = try? await perform(req)
     }
 
     private func endpoint(_ path: String, query: [URLQueryItem] = []) -> URL? {
@@ -271,7 +285,21 @@ struct RippleDSHWorkspacePicker: View {
         do {
             let (data, _) = try await perform(req)
             let decoded = try JSONDecoder().decode(RippleWorkspaceListResponse.self, from: data)
-            workspaces = decoded.workspaces ?? []
+            let list = decoded.workspaces ?? []
+            workspaces = list
+            // Keep local preferred workspace ID in sync if DSH rotated IDs or server holds a saved choice.
+            if let byId = list.first(where: { $0.workspaceId == preferredID }) {
+                if preferredPath != byId.path { preferredPath = byId.path }
+            } else if !preferredPath.isEmpty,
+                      let byPath = list.first(where: { $0.path.caseInsensitiveCompare(preferredPath) == .orderedSame }) {
+                preferredID = byPath.workspaceId
+                preferredPath = byPath.path
+            } else if preferredID.isEmpty,
+                      let serverId = decoded.preferredWorkspaceId, !serverId.isEmpty,
+                      let serverMatch = list.first(where: { $0.workspaceId == serverId }) {
+                preferredID = serverMatch.workspaceId
+                preferredPath = serverMatch.path
+            }
         } catch {
             self.error = "未能读取电脑工作区列表"
         }
