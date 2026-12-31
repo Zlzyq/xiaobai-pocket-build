@@ -147,7 +147,7 @@ struct RippleChat: View {
     @State private var sheet = ""
     @State private var dockHeight: CGFloat = 0
     @State private var transcriptHeaderHeight: CGFloat = 55
-    @State private var timelineFollow = TimelineFollow()
+    @State private var timelineFollow = TimelineNavigation()
     @State private var sharePayload: RippleShareText?
     @State private var handsFreeVoice = false
     @State private var voiceFinishingLocal = false
@@ -556,53 +556,54 @@ struct RippleChat: View {
         // Keep the UICollectionView alive across conversation switches so
         // ChatLayout reloads and lands cleanly on the last message without
         // SwiftUI spring-transition blank frames.
-        let clearGlass = meta.photo == true
+        let bar = transcriptHeader(meta)
         return ZStack {
             if meta.loadingHistory == true && scene.lines.isEmpty && !meta.streaming {
-                Color.clear.accessibilityLabel("正在同步对话")
+                Color.clear.accessibilityLabel("正在同步对话").overlay(alignment: .top) { bar }
             } else if scene.lines.isEmpty && !meta.streaming && !meta.approval && meta.queued.isEmpty && (scene.local || meta.wait.isEmpty) {
                 RippleHome(scene: scene, meta: meta)
+                    .overlay(alignment: .top) { bar }
             } else {
                 RippleTimeline(scene: scene, meta: meta, lines: scene.transcriptLines,
                                revision: scene.revision, focus: scene.focus, headerHeight: transcriptHeaderHeight,
-                               follow: timelineFollow)
+                               follow: timelineFollow, header: AnyView(bar))
                     .ignoresSafeArea(.container, edges: .top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // The glass samples the wallpaper. Reserve the measured bar for controls.
-        .overlay(alignment: .top) {
-            VStack(spacing: 6) {
-                if meta.mode == "muse" {
-                    MuseHeader(scene: scene, modes: meta.modes, settings: configure, clearGlass: clearGlass)
-                } else {
-                    header(meta)
+    }
+
+    private func transcriptHeader(_ meta: RippleMeta) -> some View {
+        let clearGlass = meta.photo == true
+        return VStack(spacing: 6) {
+            if meta.mode == "muse" {
+                MuseHeader(scene: scene, modes: meta.modes, settings: configure, clearGlass: clearGlass)
+            } else {
+                header(meta)
+            }
+            if !meta.banner.isEmpty {
+                Button { scene.send("tap", "task-done-banner") } label: {
+                    RippleLabel(meta.banner, .checked).font(.subheadline)
+                        .lineLimit(1).padding(.horizontal, 14).padding(.vertical, 9)
+                        .rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
                 }
-                if !meta.banner.isEmpty {
-                    Button { scene.send("tap", "task-done-banner") } label: {
-                        RippleLabel(meta.banner, .checked).font(.subheadline)
-                            .lineLimit(1).padding(.horizontal, 14).padding(.vertical, 9)
-                            .rippleHeaderGlassCapsule(interactive: true, clear: clearGlass)
-                    }
-                    .buttonStyle(RipplePress())
+                .buttonStyle(RipplePress())
+                .padding(.bottom, 6)
+            }
+            if call.isMinimized {
+                RippleMinimizedCallBar(call: call)
                     .padding(.bottom, 6)
-                }
-                if call.isMinimized {
-                    RippleMinimizedCallBar(call: call)
-                        .padding(.bottom, 6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-            }
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                if height > 0 { transcriptHeaderHeight = height }
-            }
-            .background {
-                RippleTopFadeBackdrop()
-                    .ignoresSafeArea(edges: .top)
-                    .allowsHitTesting(false)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            if height > 0 { transcriptHeaderHeight = height }
+        }
+        .background {
+            RippleTopFadeBackdrop()
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+        }
     }
 
     private func currentSessionID(_ meta: RippleMeta) -> String? {

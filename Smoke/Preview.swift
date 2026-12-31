@@ -102,84 +102,6 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         precondition(launchClock.report(at: 5).contains("前 1 次尝试及等待"))
         for _ in 0..<10 { launchClock.start(at: 10) }
         precondition(launchClock.retryDelay == 8)
-        let follow = TimelineFollow()
-        follow.drag(8)
-        follow.measure(9)
-        follow.release()
-        follow.measure(0)
-        follow.measure(150)
-        precondition(!follow.pinned && follow.showReturn)
-        var changes = 0
-        let listener = follow.objectWillChange.sink { changes += 1 }
-        for i in 1...500 { follow.measure(CGFloat(150 + i)) }
-        precondition(changes == 0)
-        follow.drag(-32)
-        follow.release()
-        follow.measure(0)
-        // Reattaching updates both the keyboard anchor and the return button.
-        precondition(follow.pinned && !follow.showReturn && changes == 2)
-        listener.cancel()
-        let bottom = TimelineFollow()
-        let content = CGRect(x: 0, y: -420, width: 375, height: 1000)
-        precondition(!bottom.needsAnchor(frame: content, viewport: 580))
-        precondition(bottom.needsAnchor(frame: content, viewport: 330))
-        precondition(!bottom.needsAnchor(frame: content, viewport: 330))
-        let adjusted = content.offsetBy(dx: 0, dy: -250)
-        for _ in 0..<80 { precondition(!bottom.needsAnchor(frame: adjusted, viewport: 330)) }
-        precondition(!bottom.needsAnchor(frame: adjusted.offsetBy(dx: 0, dy: -22), viewport: 308))
-        bottom.drag(40)
-        precondition(!bottom.needsAnchor(frame: adjusted, viewport: 286))
-        bottom.release()
-        precondition(!bottom.needsAnchor(frame: adjusted, viewport: 264) && !bottom.pinned)
-        let slow = TimelineFollow()
-        for step in 1...60 { slow.drag(CGFloat(step) / 10) }
-        slow.release()
-        precondition(!slow.pinned)
-        precondition(!slow.needsAnchor(frame: content, viewport: 650) && slow.gap < 0)
-        precondition(!slow.needsAnchor(frame: content, viewport: 490) && slow.showReturn)
-        slow.drag(-5)
-        slow.release()
-        _ = slow.needsAnchor(frame: content, viewport: 580, measuredEnd: false)
-        precondition(!slow.pinned)
-        slow.finishGesture()
-        slow.measure(0)
-        precondition(!slow.pinned)
-        // A small reversal at lift-off or an inset change can put the
-        // physical end under a reader who has not asked to follow it.
-        slow.drag(14)
-        slow.drag(12)
-        slow.release()
-        slow.measure(0)
-        slow.finishGesture()
-        precondition(!slow.pinned)
-        slow.drag(-18)
-        slow.release()
-        slow.measure(0, resized: true)
-        slow.measure(0)
-        slow.finishGesture()
-        precondition(!slow.pinned)
-        slow.track("first")
-        slow.drag(-22)
-        slow.release()
-        slow.measure(0)
-        precondition(slow.pinned)
-        slow.measure(200)
-        precondition(slow.firstPageAdvance(id: "first", y: 40, height: 800, measuredEnd: true) == nil)
-        slow.track("second")
-        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: true) == 0)
-        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: false) == 0)
-        precondition(slow.firstPageAdvance(id: "second", y: 360, height: 800, measuredEnd: false) == 215)
-        slow.track(nil)
-        precondition(slow.firstPageAdvance(id: "second", y: 40, height: 800, measuredEnd: true) == 0)
-        precondition(slow.firstPageAdvance(id: "other", y: 40, height: 800, measuredEnd: true) == nil)
-        let insert = TimelineFollow()
-        _ = insert.needsAnchor(frame: content, viewport: 580)
-        var grown = content
-        grown.size.height += 84
-        precondition(!insert.needsAnchor(frame: grown, viewport: 580, measuredEnd: false))
-        precondition(insert.gap == 84)
-        _ = insert.needsAnchor(frame: grown.offsetBy(dx: 0, dy: -82), viewport: 580)
-        precondition(insert.gap == 2)
         scene.input.field.output = { [weak self] event in
             guard let height = event["height"] as? CGFloat else { return }
             DispatchQueue.main.async {
@@ -1033,7 +955,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let actionMeta = scene.meta, let last = scene.lines.last, let report = last.usage else {
             fatalError("Missing toolbar fixture")
         }
-        let timeline = RippleTimeline(scene: scene, meta: actionMeta, lines: scene.lines, revision: scene.revision, focus: nil, follow: TimelineFollow())
+        let timeline = RippleTimeline(scene: scene, meta: actionMeta, lines: scene.lines, revision: scene.revision, focus: nil, follow: TimelineNavigation())
         precondition(timeline.toolbarID == "answer")
         precondition(scene.lines[1].menuCommands.isEmpty)
         precondition(last.menuCommands.map { $0.title } == ["重新生成"])
@@ -1343,41 +1265,39 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
             text += chunk
             precondition(scene.lines[1].text == text)
         }
-        @MainActor func marker(_ parent: UIView) -> TimelineMarker.Marker? {
-            if let mark = parent as? TimelineMarker.Marker, mark.replyID == "route" { return mark }
-            for child in parent.subviews {
-                if let mark = marker(child) { return mark }
+        @MainActor func heading(_ view: UIView) -> UITextView? {
+            if let text = view as? UITextView, text.text?.contains("从海滨公园出发") == true { return text }
+            for child in view.subviews {
+                if let label = heading(child) { return label }
             }
             return nil
         }
-        guard let initial = marker(view) else { fatalError("Missing heading") }
+        guard let initial = heading(view) else { fatalError("Missing heading") }
         let initialY = initial.convert(initial.bounds, to: view).minY
         append((1...32).map { "\n\n第 \($0) 站，沿着海岸线慢慢走。🌊" }.joined())
         await capture("reading-start")
-        guard let list = timeline(in: view), let heading = marker(list), let follow = heading.follow else {
+        guard let list = chatList(in: view), let titleView = heading(list) else {
             fatalError("Missing live answer")
         }
         @MainActor func position() -> CGFloat {
-            guard let body = marker(list) else { fatalError("Answer left the viewport") }
+            guard let body = heading(list) else { fatalError("Answer left the viewport") }
             return body.convert(body.bounds, to: list).minY - list.contentOffset.y - list.adjustedContentInset.top
         }
         let start = position()
-        let headingShift = heading.convert(heading.bounds, to: view).minY - initialY
-        precondition(!follow.pinned && follow.showReturn && abs(headingShift) <= 1, "Heading moved: \(headingShift)")
+        let headingShift = titleView.convert(titleView.bounds, to: view).minY - initialY
+        precondition(abs(headingShift) <= 1, "Heading moved: \(headingShift)")
         // Model a slow advance, then stop partway through the answer.
-        for step in 1...8 {
-            follow.drag(CGFloat(-12 * step))
+        for _ in 1...8 {
             list.setContentOffset(list.contentOffset.applying(.init(translationX: 0, y: 12)), animated: false)
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
-        follow.finishGesture()
         try? await Task.sleep(nanoseconds: 120_000_000)
         let resting = position()
         precondition(abs(resting - start + 96) <= 1)
         for part in 33...44 {
             append("\n\n第 \(part) 站，继续向灯塔走。")
             try? await Task.sleep(nanoseconds: 90_000_000)
-            precondition(abs(position() - resting) <= 1 && !follow.pinned, "Text moved while streaming")
+            precondition(abs(position() - resting) <= 1, "Text moved while streaming")
         }
         reply["progress"] = ""
         reply["text"] = text
@@ -1385,7 +1305,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         update(["order":["walk","route"], "lines":[reply]])
         await capture("reading-finished")
         let final = position()
-        precondition(abs(final - resting) <= 1 && !follow.pinned, "Text moved on completion: \(final)")
+        precondition(abs(final - resting) <= 1, "Text moved on completion: \(final)")
         let log = "reading first=\(start) headingShift=\(headingShift) resting=\(resting) afterCompletion=\(final) appends=12\n"
         let file = directory.appendingPathComponent("viewport.txt")
         let previous = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
@@ -1397,7 +1317,6 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         precondition(scene.focus == nil, "Unconsumed search target")
         append("\n\n到达终点。")
         precondition(scene.focus == nil)
-        follow.resume()
         load()
     }
 
@@ -1621,7 +1540,10 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
             try? (prior + log).write(to: file, atomically: true, encoding: .utf8)
             return cell.bounds.height
         }
-        list.scrollToItem(at: essay, at: .bottom, animated: false)
+        guard let layout = list.collectionViewLayout as? CollectionViewChatLayout else { fatalError("Expected ChatLayout") }
+        precondition(layout.settings.indexPathForExtendedLayout == IndexPath(item: 2, section: 0))
+        let startOffset = list.contentOffset.y
+        var worstShift: CGFloat = 0
         await capture("stream-short")
         let initial = verify("short", essay, contains: "天刚亮")
         let visibleRow = list.cellForItem(at: essay)
@@ -1636,22 +1558,24 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 let extra = String(characters[(part * characters.count / 10)..<((part + 1) * characters.count / 10)])
                 update(["append":["id":"essay","offset":text.utf16.count,"text":extra]])
                 text += extra
+                worstShift = max(worstShift, abs(list.contentOffset.y - startOffset))
                 try? await Task.sleep(nanoseconds: 16_000_000)
             }
         }
         await capture("stream-live")
         changes.cancel()
+        worstShift = max(worstShift, abs(list.contentOffset.y - startOffset))
         precondition(scene.lines.last?.text == text && scene.revision == revisionBefore && notifications == 0,
                      "Pure append invalidated the scene or lost text")
         precondition(visibleRow === list.cellForItem(at: essay), "Streaming replaced the visible row")
         let metrics = directory.appendingPathComponent("viewport.txt")
         let prior = (try? String(contentsOf: metrics, encoding: .utf8)) ?? ""
-        let result = "STREAM_APPEND packets=120 sceneNotifications=\(notifications) sameCell=true\n"
+        let result = "STREAM_APPEND packets=120 sceneNotifications=\(notifications) sameCell=true worstOffsetChange=\(worstShift)\n"
         try? (prior + result).write(to: metrics, atomically: true, encoding: .utf8)
+        precondition(worstShift <= 2, "ChatLayout lost the question during growth")
         let grown = verify("live", essay, contains: "第12段")
         precondition(grown > initial + 600, "Stream did not resize")
-        // Pause follow using the production status-bar scroll path and read above the tail.
-        _ = list.delegate?.scrollViewShouldScrollToTop?(list)
+        // Move down manually, then check the reading position on the final update.
         list.scrollToItem(at: essay, at: .top, animated: false)
         try? await Task.sleep(nanoseconds: 500_000_000)
         let paused = list.contentOffset.y
@@ -1839,7 +1763,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             if name == "narrow" { await capture("markdown-scrolled") }
         }
-        // The wallpaper remains visible behind the buttons. Text stays below them.
+        // The real scroll surface extends beneath the native scroll edge effect.
         window.overrideUserInterfaceStyle = .dark
         let chat = UIHostingController(rootView: RippleChat(scene: scene))
         window.rootViewController = chat
@@ -1859,7 +1783,15 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let report = (try? String(contentsOf: measurements, encoding: .utf8)) ?? ""
         try? (report + "HEADER clipTop=\(top) resting=\(restingTop) safe=\(safe)\n")
             .write(to: measurements, atomically: true, encoding: .utf8)
-        precondition(list.clipsToBounds && top >= safe + 44 && restingTop <= safe + 78,
+        if #available(iOS 26.0, *) {
+            precondition(!list.topEdgeEffect.isHidden && list.topEdgeEffect.style == .soft)
+            let bars = list.superview?.subviews.flatMap { $0.interactions } ?? []
+            precondition(bars.contains { item in
+                guard let effect = item as? UIScrollEdgeElementContainerInteraction else { return false }
+                return effect.edge == .top && effect.scrollView === list
+            }, "Missing native scroll edge container")
+        }
+        precondition(top <= safe + 1 && restingTop >= safe + 44 && restingTop <= safe + 78,
                      "Header or transcript is clipped: \(top) \(restingTop) \(safe)")
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }

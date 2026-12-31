@@ -1,206 +1,12 @@
 import ChatLayout
+import Combine
 import SwiftUI
 import UIKit
 
-// Measure the latest answer's text position independently of tool/activity
-// steps above it, and expose the marker for regression verification.
-struct TimelineMarker: UIViewRepresentable {
-    let follow: TimelineFollow
-    var replyID: String? = nil
-
-    func makeUIView(context: Context) -> Marker {
-        let view = Marker()
-        view.isUserInteractionEnabled = false
-        view.follow = follow
-        view.replyID = replyID
-        return view
-    }
-
-    func updateUIView(_ view: Marker, context: Context) {
-        view.follow = follow
-        view.replyID = replyID
-        if view.window != nil { view.report() }
-    }
-
-    final class Marker: UIView {
-        weak var follow: TimelineFollow?
-        var replyID: String?
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            if window != nil { report() }
-        }
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            report()
-        }
-        private var reportedSize = CGSize.zero
-        func report() {
-            guard let replyID else { follow?.endMarker = self; return }
-            follow?.replyMarker = self
-            guard window != nil, bounds.size != reportedSize, bounds.height > 0 else { return }
-            reportedSize = bounds.size
-            // Async Markdown can grow after UIKit finishes its batch. Read the
-            // resulting cell geometry outside the layout pass, never per token.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil, self.follow?.replyMarker === self,
-                      self.replyID == replyID else { return }
-                self.follow?.replyResized?(replyID)
-            }
-        }
-    }
-}
-
-// Only publish changes to the anchor and return button. Geometry can
-// change on every scroll frame without invalidating the message list.
-final class TimelineFollow: ObservableObject {
-    fileprivate weak var endMarker: UIView?
-    fileprivate weak var replyMarker: TimelineMarker.Marker?
-    fileprivate var replyResized: ((String) -> Void)?
+/// The floating header observes just its button. ChatLayout owns all message positions.
+@MainActor final class TimelineNavigation: ObservableObject {
+    @Published fileprivate var showReturn = false
     fileprivate var returnToEnd: ((Bool) -> Void)?
-    private(set) var liveID: String?
-    private(set) var finishingID: String?
-
-    func track(_ id: String?) {
-        guard id != liveID else { return }
-        // The last packet may contain both the bulk of the text and "done".
-        finishingID = id == nil ? liveID : nil
-        if id != nil { explicitFollow = false }
-        liveID = id
-    }
-
-    private(set) var explicitFollow = false
-    private var deferPublishing = false
-    private var pendingPublish = false
-    private(set) var showReturn = false {
-        didSet { if showReturn != oldValue { notifyObservers() } }
-    }
-    private(set) var pinned = true {
-        didSet { if pinned != oldValue { notifyObservers() } }
-    }
-    private(set) var dragging = false
-    private(set) var gap: CGFloat = 0
-    private var towardEnd: CGFloat = 0
-    private var previous: CGFloat = 0
-    private(set) var contentHeight: CGFloat = 0
-    private var viewportHeight: CGFloat = 0
-    var canScroll: Bool { contentHeight > viewportHeight && viewportHeight > 0 }
-
-    /// Defers `objectWillChange` to the next runloop turn while SwiftUI is mid-update
-    /// (`updateUIViewController` / layout / safe-area passes), avoiding
-    /// "Publishing changes from within view updates is not allowed" while preserving
-    /// immediate synchronous publishing outside view updates.
-    func performViewUpdate(_ body: () -> Void) {
-        let previous = deferPublishing
-        deferPublishing = true
-        defer { deferPublishing = previous }
-        body()
-    }
-
-    private func notifyObservers() {
-        if deferPublishing {
-            guard !pendingPublish else { return }
-            pendingPublish = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.pendingPublish = false
-                self.objectWillChange.send()
-            }
-        } else {
-            objectWillChange.send()
-        }
-    }
-
-    func resetForConversation(liveID: String?) {
-        endMarker = nil
-        replyMarker = nil
-        self.liveID = liveID
-        finishingID = nil
-        explicitFollow = false
-        dragging = false
-        gap = 0
-        towardEnd = 0
-        previous = 0
-        if !pinned { pinned = true }
-        if showReturn { showReturn = false }
-    }
-
-    // Update viewport metrics from the UIKit scroll view without ever auto-resuming.
-    func syncViewport(gap distance: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
-        self.contentHeight = contentHeight
-        self.viewportHeight = viewportHeight
-        gap = distance
-        updateButton()
-    }
-
-    func firstPageAdvance(id: String, y: CGFloat, height: CGFloat, measuredEnd: Bool) -> CGFloat? {
-        guard pinned, !explicitFollow, id == liveID || id == finishingID, viewportHeight > 0 else { return nil }
-        // Leave up to one quarter of the screen for the prompt. The rest
-        // is a stable reading area even if the tail hasn't finished measuring yet.
-        let advance = max(0, y - viewportHeight / 4)
-        let overflow = y + height - viewportHeight
-        guard overflow > advance + 1, !measuredEnd || gap > advance + 1 else { return nil }
-        return advance
-    }
-
-    // Read content and viewport in the same layout pass. A keyboard/IME
-    // resize can already have been compensated by the system scroll view.
-    func needsAnchor(frame: CGRect, viewport: CGFloat, measuredEnd: Bool = true) -> Bool {
-        guard viewport > 0, frame.height > 0 else { return false }
-        let resized = frame.height != contentHeight || viewport != viewportHeight
-        contentHeight = frame.height
-        viewportHeight = viewport
-        let distance = frame.minY + max(0, frame.height - viewport)
-        measure(measuredEnd ? distance : max(2, distance), resized: resized)
-        return resized && pinned && measuredEnd && abs(gap) > 1
-    }
-
-    private func updateButton() {
-        let needed = !pinned && gap > 1
-        if needed != showReturn { showReturn = needed }
-    }
-
-    func pause() {
-        if pinned { pinned = false }
-        towardEnd = 0
-        updateButton()
-    }
-
-    func drag(_ translation: CGFloat) {
-        dragging = true
-        let delta = translation - previous
-        // Keep sub-point movement until the cumulative distance is meaningful.
-        guard abs(delta) > 0.5 else { return }
-        previous = translation
-        if delta > 0 { pause() }
-        else { towardEnd -= delta }
-    }
-
-    func release() {
-        dragging = false
-        previous = 0
-    }
-
-    func finishGesture() {
-        release()
-        towardEnd = 0
-    }
-
-    func measure(_ distance: CGFloat, resized: Bool = false) {
-        gap = distance
-        // A tiny reversal at lift-off, a disappearing status row or a
-        // keyboard resize must never turn reading back into auto-follow.
-        if resized && gap <= 1 { towardEnd = 0 }
-        if !dragging && towardEnd >= 5 && abs(gap) <= 1 { resume() }
-        updateButton()
-    }
-
-    func resume(explicit: Bool = true) {
-        explicitFollow = explicit
-        finishingID = nil
-        if !pinned { pinned = true }
-        towardEnd = 0
-        updateButton()
-    }
 }
 
 extension RippleLine {
@@ -253,7 +59,6 @@ private struct TimelineItemSignature: Equatable {
     let id: TimelineItemID
     let line: RippleLine?
     let showToolbar: Bool
-    let isReadingReply: Bool
     let activityState: RippleActivityState
     let fileNotice: String
     let mediaSignature: Int
@@ -269,8 +74,6 @@ private struct TimelineEnvironmentSnapshot: Equatable {
 }
 
 // Native UIKit UICollectionView powered by ekazaev/ChatLayout.
-// Replaces SwiftUI ScrollView+LazyVStack and the async KVO offset probe with
-// synchronous layout-pass offset compensation and authoritative UIScrollViewDelegate.
 @MainActor
 private final class TimelineCollectionViewController: UIViewController, UICollectionViewDelegate, ChatLayoutDelegate, UIGestureRecognizerDelegate {
     private let chatLayout = CollectionViewChatLayout()
@@ -278,7 +81,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var dataSource: ChatLayoutDiffableDataSource<Int, TimelineItemID>!
 
     private var scene: RippleScene
-    private var follow: TimelineFollow
+    private var follow: TimelineNavigation
     private var env: TimelineEnvironmentSnapshot
     private var onSheet: (MessageSheet) -> Void
     private var onBlankTap: () -> Void
@@ -290,39 +93,24 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
     private var activityStates: [String: RippleActivityState] = [:]
     private var fileNotices: [String: String] = [:]
 
-    func setHeaderHeight(_ height: CGFloat) {
-        guard abs(additionalSafeAreaInsets.top - height) > 0.5 else { return }
-        additionalSafeAreaInsets.top = height
-    }
-
-    private var dockInset: CGFloat = 0
-    private var lastBoundsWidth: CGFloat = 0
-    private var lastBoundsHeight: CGFloat = 0
-    private var lastAdjustedInset: UIEdgeInsets = .zero
-    private var needsInitialBottomScroll = false
+    private var header: (UIView & UIContentView)?
+    private var promptID: String?
+    private var needsInitialPosition = false
     private var pendingFocusID: String?
-    private var pagingAnchorLineID: String?
-
-    private var isUserInteracting = false
-    private var dragStartOffsetY: CGFloat = 0
-    private var lastDragOffsetY: CGFloat = 0
-    private var downwardDragPoints: CGFloat = 0
-    private var upwardDragPoints: CGFloat = 0
-    private var reachedBottomDuringGesture = false
-    private var isProgrammaticScroll = false
+    private var userScrolling: Bool { collectionView.isDragging || collectionView.isDecelerating }
+    private var buttonVisibility: AnyCancellable?
+    private var dockInset: CGFloat = 0
     private var pendingReconfigureIDs = Set<TimelineItemID>()
     private var reconfigureScheduled = false
-    private var keyboardObserver: NSObjectProtocol?
 
     private var latestMeta: RippleMeta
     private var latestLines: [RippleLine] = []
     private var latestToolbarID: String?
-    private var latestReplyID: String?
 
     init(
         scene: RippleScene,
         meta: RippleMeta,
-        follow: TimelineFollow,
+        follow: TimelineNavigation,
         env: TimelineEnvironmentSnapshot,
         onSheet: @escaping (MessageSheet) -> Void,
         onBlankTap: @escaping () -> Void
@@ -345,7 +133,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         chatLayout.settings.interItemSpacing = 12
         chatLayout.settings.interSectionSpacing = 0
         chatLayout.settings.additionalInsets = UIEdgeInsets(top: 18, left: 21, bottom: 28, right: 21)
-        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
+        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
         chatLayout.keepContentAtBottomOfVisibleArea = false
         chatLayout.processOnlyVisibleItemsOnAnimatedBatchUpdates = false
         chatLayout.delegate = self
@@ -362,8 +150,8 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         collectionView.automaticallyAdjustsScrollIndicatorInsets = true
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            // Glass belongs to the buttons. No automatic top haze over the chat.
-            collectionView.topEdgeEffect.isHidden = true
+            collectionView.topEdgeEffect.isHidden = false
+            collectionView.topEdgeEffect.style = .soft
         }
         #endif
         // Let UIKit prepare upcoming hosting cells before they enter the viewport.
@@ -382,11 +170,10 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         blankTap.delegate = self
         collectionView.addGestureRecognizer(blankTap)
 
-        // Clip just the transcript below the real header. The wallpaper extends
-        // behind the glass, and no moving text can intersect a button.
+        // UIKit samples the actual cells under the header for its scroll-edge effect.
         view.addSubview(collectionView)
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -409,141 +196,79 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             return cell
         })
 
-        follow.returnToEnd = { [weak self] animated in self?.scrollToBottomFromButton(animated: animated) }
-        follow.replyResized = { [weak self] id in
-            guard let self, self.latestReplyID == id, !self.isUserInteracting else { return }
-            guard self.follow.pinned else { self.syncMetricsFromScrollView(); return }
-            self.reconcileAfterUpdate(replyID: id, replyBodyBefore: nil,
-                                      checkFirstPage: self.shouldCheckFirstPage(id))
+        follow.returnToEnd = { [weak self] animated in
+            guard let self, !self.itemOrder.isEmpty else { return }
+            let y = self.chatLayout.collectionViewContentSize.height - self.collectionView.bounds.height
+                + self.collectionView.adjustedContentInset.bottom
+            self.collectionView.setContentOffset(CGPoint(x: 0, y: y), animated: animated)
         }
-
-        // Pre-pin BEFORE UIKit's keyboard spring animation starts whenever the reader
-        // is visually at the bottom (including after manually scrolling down without
-        // tapping ↓), so messages push up in 120Hz lockstep with the keyboard.
-        NotificationCenter.default.addObserver(self, selector: #selector(keyboardDidHide),
-                                                name: UIResponder.keyboardDidHideNotification, object: nil)
-        keyboardObserver = NotificationCenter.default.addObserver(
-            forName: UIResponder.keyboardWillShowNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.collectionView.alwaysBounceVertical = true
-                guard let self, self.isViewLoaded, self.collectionView.bounds.height > 1,
-                      !self.follow.pinned, !self.itemOrder.isEmpty else { return }
-                if self.distanceToBottom() <= 64 {
-                    self.follow.resume(explicit: true)
-                    self.chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-                }
+        // Read-only observation. No size or scroll notification writes a content offset.
+        buttonVisibility = collectionView.publisher(for: \.contentSize)
+            .combineLatest(collectionView.publisher(for: \.contentOffset), collectionView.publisher(for: \.bounds))
+            .map { [weak self] _, _, _ in
+                guard let self else { return false }
+                return self.chatLayout.collectionViewContentSize.height > self.chatLayout.visibleBounds.maxY + 8
             }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in self?.follow.showReturn = visible }
+        for name in [UIResponder.keyboardWillShowNotification, UIResponder.keyboardDidHideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)), name: name, object: nil)
         }
     }
 
-    @objc private func keyboardDidHide() {
-        collectionView.alwaysBounceVertical = false
+    @objc private func keyboardChanged(_ note: Notification) {
+        collectionView.alwaysBounceVertical = note.name == UIResponder.keyboardWillShowNotification
     }
 
-    deinit {
-        if let keyboardObserver {
-            NotificationCenter.default.removeObserver(keyboardObserver)
+    func setHeader(_ content: AnyView, height: CGFloat) {
+        if abs(additionalSafeAreaInsets.top - height) > 0.5 { additionalSafeAreaInsets.top = height }
+        let configuration = UIHostingConfiguration { content }.margins(.all, 0)
+        if let header {
+            header.configuration = configuration
+            return
+        }
+        let bar = configuration.makeContentView()
+        header = bar
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor)
+        ])
+        if #available(iOS 26.0, *) {
+            let effect = UIScrollEdgeElementContainerInteraction()
+            effect.scrollView = collectionView
+            effect.edge = .top
+            bar.addInteraction(effect)
         }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let width = collectionView.bounds.width
-        let height = collectionView.bounds.height
-        guard width > 1, height > 1 else { return }
-        follow.performViewUpdate {
-            layoutTimelineBounds(width: width, height: height)
-        }
+        let side = max(21, floor((collectionView.bounds.width - 720) / 2))
+        chatLayout.settings.additionalInsets = UIEdgeInsets(top: 18, left: side, bottom: 28, right: side)
+        positionIfNeeded()
     }
 
-    private func layoutTimelineBounds(width: CGFloat, height: CGFloat) {
-        let horizontalInset = max(21, floor((width - 720) / 2))
-        let desiredInsets = UIEdgeInsets(top: 18, left: horizontalInset, bottom: 28, right: horizontalInset)
-        if chatLayout.settings.additionalInsets != desiredInsets {
-            chatLayout.settings.additionalInsets = desiredInsets
-        }
-
-        let prevHeight = lastBoundsHeight
-        let prevInset = lastAdjustedInset
-        let widthChanged = abs(width - lastBoundsWidth) > 0.5
-        let heightChanged = abs(height - prevHeight) > 0.5
-        let insetChanged = collectionView.adjustedContentInset != prevInset
-        lastBoundsWidth = width
-        lastBoundsHeight = height
-        lastAdjustedInset = collectionView.adjustedContentInset
-
-        if let focusID = pendingFocusID, let idx = dataSource.indexPath(for: .message(focusID)) {
-            pendingFocusID = nil
-            needsInitialBottomScroll = false
-            follow.pause()
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-            scrollToItem(idx, position: .centeredVertically, animated: false)
-            syncMetricsFromScrollView()
-            return
-        }
-
-        if needsInitialBottomScroll && !itemOrder.isEmpty {
-            needsInitialBottomScroll = false
-            scrollToBottomImmediately()
-            return
-        }
-
-        // When the keyboard rises or composer grows while the reader is already
-        // visually at the bottom (including after manually scrolling down without
-        // tapping the return arrow), re-pin and push the bottom messages above the bar.
-        let viewportShrank = (prevHeight > 1 && height < prevHeight - 0.5) ||
-            (collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5)
-        let wasVisuallyAtBottom: Bool = {
-            guard prevHeight > 1 else { return false }
-            let prevMinY = -prevInset.top
-            let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - prevHeight)
-            let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
-            return prevGap <= 64
-        }()
-        if viewportShrank && !follow.pinned && wasVisuallyAtBottom && !itemOrder.isEmpty {
-            follow.resume(explicit: true)
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        }
-
-        // Keep the latest message pinned cleanly across keyboard transitions,
-        // safe-area bar updates, dock height changes, and rotation when follow is active.
-        if (heightChanged || widthChanged || insetChanged) && follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
-            if widthChanged {
-                collectionView.layoutIfNeeded()
-            }
-            anchorToBottomSynchronously()
+    // Only position on entry, a new turn, or an explicit history selection.
+    // Use ChatLayout's agent-mode anchor even after the last packet, so a short
+    // answer cannot collapse the space under the question on completion.
+    private func positionIfNeeded() {
+        guard needsInitialPosition, collectionView.window != nil, collectionView.bounds.height > 1,
+              !itemOrder.isEmpty else { return }
+        needsInitialPosition = false
+        collectionView.layoutIfNeeded()
+        if let id = pendingFocusID, let path = dataSource.indexPath(for: .message(id)) {
+            collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+        } else if let prompt = chatLayout.settings.indexPathForExtendedLayout {
+            chatLayout.restoreContentOffset(with: .init(indexPath: prompt, edge: .top))
         } else {
-            syncMetricsFromScrollView()
+            let last = IndexPath(item: itemOrder.count - 1, section: 0)
+            chatLayout.restoreContentOffset(with: .init(indexPath: last, edge: .bottom))
         }
-    }
-
-    override func viewSafeAreaInsetsDidChange() {
-        super.viewSafeAreaInsetsDidChange()
-        guard isViewLoaded, collectionView.bounds.height > 1 else { return }
-        follow.performViewUpdate {
-            let prevInset = lastAdjustedInset
-            if collectionView.adjustedContentInset != prevInset {
-                let insetGrew = collectionView.adjustedContentInset.bottom > prevInset.bottom + 0.5
-                if insetGrew && !follow.pinned && !itemOrder.isEmpty {
-                    let prevMinY = -prevInset.top
-                    let prevMaxY = max(prevMinY, contentHeight() + prevInset.bottom - collectionView.bounds.height)
-                    let prevGap = max(0, prevMaxY - collectionView.contentOffset.y)
-                    if prevGap <= 64 {
-                        follow.resume(explicit: true)
-                        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-                    }
-                }
-                lastAdjustedInset = collectionView.adjustedContentInset
-                if follow.pinned && (!isUserInteracting || reachedBottomDuringGesture) && !itemOrder.isEmpty {
-                    anchorToBottomSynchronously()
-                } else {
-                    syncMetricsFromScrollView()
-                }
-            }
-        }
+        pendingFocusID = nil
     }
 
     // MARK: - Gesture Recognizer
@@ -590,34 +315,25 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
         self.onSheet = onSheet
         self.onBlankTap = onBlankTap
 
-        let insetChanged = abs(self.dockInset - dockInset) > 0.5
-        if insetChanged {
+        if abs(self.dockInset - dockInset) > 0.5 {
             self.dockInset = dockInset
-            applyDockInset(dockInset)
+            let edge: ChatLayoutPositionSnapshot.Edge = promptID == nil && !follow.showReturn ? .bottom : .top
+            let position = userScrolling ? nil : chatLayout.getContentOffsetSnapshot(from: edge)
+            collectionView.contentInset.bottom = dockInset
+            collectionView.verticalScrollIndicatorInsets.bottom = dockInset
+            if let position { chatLayout.restoreContentOffset(with: position) }
         }
 
         let conversationChanged = appliedGeneration != generation
         let becamePopulated = !hadLines && !lines.isEmpty
         let previousFirstLineID = latestFirstLineID()
-
-        let reply = lines.last(where: { !$0.pending && !$0.user })
-        let liveID = reply?.live == true ? reply?.id : nil
-        latestReplyID = reply?.id
         latestToolbarID = (!meta.streaming && lines.last?.offersToolbar == true) ? lines.last?.id : nil
-
         if conversationChanged {
             appliedGeneration = generation
             activityStates.removeAll()
             fileNotices.removeAll()
-            pagingAnchorLineID = nil
+            promptID = nil
             pendingFocusID = nil
-            isUserInteracting = false
-            downwardDragPoints = 0
-            upwardDragPoints = 0
-            reachedBottomDuringGesture = false
-            follow.resetForConversation(liveID: liveID)
-        } else {
-            follow.track(liveID)
         }
         hadLines = !lines.isEmpty
 
@@ -667,164 +383,42 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             return nil
         }()
 
-        // Detect full reload cases: conversation switch, initial empty->populated, or first render.
-        let needsFullReload = conversationChanged || becamePopulated || dataSource.snapshot == nil
-
-        if needsFullReload {
-            let snapshot = makeSnapshot(for: nextOrder)
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = focusTarget == nil
-            isProgrammaticScroll = true
-            UIView.performWithoutAnimation {
-                self.dataSource.applySnapshotUsingReloadData(snapshot, commitAlongsideUpdates: {
-                    self.itemOrder = nextOrder
-                    self.itemMap = nextMap
-                })
-            }
-            isProgrammaticScroll = false
-            if let focusTarget {
-                pagingAnchorLineID = nil
-                follow.pause()
-                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                if collectionView.window != nil && collectionView.bounds.height > 1,
-                   let idx = dataSource.indexPath(for: .message(focusTarget)) {
-                    collectionView.layoutIfNeeded()
-                    scrollToItem(idx, position: .centeredVertically, animated: false)
-                    syncMetricsFromScrollView()
-                } else {
-                    pendingFocusID = focusTarget
-                }
-            } else if !nextOrder.isEmpty {
-                if collectionView.window != nil && collectionView.bounds.height > 1 {
-                    needsInitialBottomScroll = false
-                    scrollToBottomImmediately()
-                } else {
-                    needsInitialBottomScroll = true
-                }
-            } else {
-                needsInitialBottomScroll = false
-                syncMetricsFromScrollView()
-            }
-            return
+        let reload = conversationChanged || becamePopulated || dataSource.snapshot == nil
+        let oldPrompt = promptID
+        let userID = lines.last(where: { $0.user && !$0.pending })?.id
+        if meta.streaming || lines.last(where: { !$0.pending })?.live == true {
+            promptID = userID
+        } else if promptID != userID {
+            promptID = nil
         }
-
-        // Detect history prepend ("查看更早的消息").
-        let prependedAnchorID: String? = {
-            let candidate = pagingAnchorLineID ?? previousFirstLineID
-            guard let anchor = candidate,
-                  let newFirst = lines.first?.id,
-                  anchor != newFirst,
-                  activeLineIDs.contains(anchor) else {
-                return nil
-            }
-            return anchor
-        }()
-
-        // Capture reading position of the reply text body BEFORE applying changes,
-        // so removing a progress header or activity row above it never shifts text.
-        let replyBodyBefore = measureReplyBody(for: reply?.id)
-        let prependOffsetBefore: CGFloat? = {
-            guard let anchor = prependedAnchorID,
-                  let oldIdx = dataSource.indexPath(for: .message(anchor)),
-                  let attrs = chatLayout.layoutAttributesForItem(at: oldIdx) else {
-                return nil
-            }
-            return attrs.frame.minY - (collectionView.contentOffset.y + collectionView.adjustedContentInset.top)
-        }()
-
-        if nextOrder != itemOrder || envChanged || nextOrder.contains(where: { itemMap[$0] != nextMap[$0] }) {
-            let snapshot = makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
-            let checkFirstPage = shouldCheckFirstPage(reply?.id)
-
-            // Only let ChatLayout auto-pull to bottom during batch update when we
-            // truly want to stay pinned to bottom (NOT during first-page overflow check,
-            // NOT during prepend, and NEVER when the reader has paused follow).
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates =
-                follow.pinned && !isUserInteracting && prependedAnchorID == nil && focusTarget == nil && !checkFirstPage
-
-            let guardProgrammatic = !isUserInteracting
-            if guardProgrammatic { isProgrammaticScroll = true }
-            UIView.performWithoutAnimation {
-                self.dataSource.apply(snapshot, animatingDifferences: false, commitAlongsideUpdates: {
-                    self.itemOrder = nextOrder
-                    self.itemMap = nextMap
-                })
-                self.collectionView.layoutIfNeeded()
-            }
-            if guardProgrammatic { isProgrammaticScroll = false }
-
-            if let focusTarget, let idx = dataSource.indexPath(for: .message(focusTarget)) {
-                pagingAnchorLineID = nil
-                follow.pause()
-                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                scrollToItem(idx, position: .centeredVertically, animated: false)
-                syncMetricsFromScrollView()
-                return
-            }
-
-            if let anchor = prependedAnchorID {
-                pagingAnchorLineID = nil
-                follow.pause()
-                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                if let newIdx = dataSource.indexPath(for: .message(anchor)) {
-                    let preserved = prependOffsetBefore ?? 0
-                    let snap = ChatLayoutPositionSnapshot(indexPath: newIdx, edge: .top, offset: preserved)
-                    isProgrammaticScroll = true
-                    UIView.performWithoutAnimation {
-                        self.chatLayout.restoreContentOffset(with: snap)
-                        self.collectionView.layoutIfNeeded()
-                    }
-                    isProgrammaticScroll = false
-                }
-                syncMetricsFromScrollView()
-                return
-            }
-
-            // Reconcile first-page long-reply pause vs short-reply bottom anchor vs reading stability.
-            reconcileAfterUpdate(replyID: reply?.id, replyBodyBefore: replyBodyBefore, checkFirstPage: checkFirstPage)
-        } else if let focusTarget, let idx = dataSource.indexPath(for: .message(focusTarget)) {
-            pagingAnchorLineID = nil
-            follow.pause()
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-            scrollToItem(idx, position: .centeredVertically, animated: false)
-            syncMetricsFromScrollView()
-        } else if insetChanged && follow.pinned && !isUserInteracting {
-            anchorToBottomSynchronously()
-        } else {
-            syncMetricsFromScrollView()
+        // Same API as ChatLayout's agent example. The library supplies the
+        // remaining space and consumes it as cells self-size; no spacer row.
+        chatLayout.settings.indexPathForExtendedLayout = promptID.flatMap { id in
+            nextOrder.firstIndex(of: .message(id)).map { IndexPath(item: $0, section: 0) }
         }
-    }
-
-    func handleLocalSubmission() {
-        guard !latestMeta.streaming else { return }
-        pagingAnchorLineID = nil
-        follow.resume(explicit: false)
-        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        if !itemOrder.isEmpty {
-            anchorToBottomSynchronously()
+        let newTurn = promptID != nil && oldPrompt != promptID
+        let prepend = !reload && !newTurn && previousFirstLineID != lines.first?.id
+            && previousFirstLineID.map { activeLineIDs.contains($0) } == true
+        let first = prepend ? chatLayout.getContentOffsetSnapshot(from: .top) : nil
+        let firstID = first.flatMap { itemOrder.indices.contains($0.indexPath.item) ? itemOrder[$0.indexPath.item] : nil }
+        let commit = { [self] in
+            self.itemOrder = nextOrder
+            self.itemMap = nextMap
         }
-    }
-
-    func scrollToBottomFromButton(animated: Bool) {
-        follow.resume(explicit: true)
-        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        guard !itemOrder.isEmpty else { return }
-        collectionView.layoutIfNeeded()
-        let targetY = maxOffsetY()
-        if !animated {
-            scrollToBottomImmediately()
-            return
-        }
-        isProgrammaticScroll = true
-        UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
-            self.collectionView.contentOffset = CGPoint(x: self.collectionView.contentOffset.x, y: targetY)
-        } completion: { [weak self] finished in
-            guard let self else { return }
-            self.isProgrammaticScroll = false
-            if finished && self.follow.pinned && !self.isUserInteracting {
-                self.scrollToBottomImmediately()
-            } else {
-                self.syncMetricsFromScrollView()
+        UIView.performWithoutAnimation {
+            if reload {
+                self.dataSource.applySnapshotUsingReloadData(self.makeSnapshot(for: nextOrder), commitAlongsideUpdates: commit)
+            } else if envChanged || self.itemOrder != nextOrder || self.itemMap != nextMap {
+                let snapshot = self.makeDiffSnapshot(nextOrder: nextOrder, nextMap: nextMap, forceReconfigureAll: envChanged)
+                self.dataSource.apply(snapshot, animatingDifferences: false, commitAlongsideUpdates: commit)
             }
+        }
+        if let focusTarget { pendingFocusID = focusTarget }
+        if reload || newTurn || focusTarget != nil {
+            needsInitialPosition = !nextOrder.isEmpty
+            positionIfNeeded()
+        } else if let first, let firstID, let path = dataSource.indexPath(for: firstID), !userScrolling {
+            chatLayout.restoreContentOffset(with: .init(indexPath: path, edge: .top, offset: first.offset))
         }
     }
 
@@ -866,360 +460,12 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             }
         }
         guard !changed.isEmpty else { return }
-        // Never yank the user to the bottom when they expand/collapse a thinking step.
-        let topSnapshot = !follow.pinned ? chatLayout.getContentOffsetSnapshot(from: .top) : nil
-        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = follow.pinned && !isUserInteracting
         var snapshot = makeSnapshot(for: nextOrder)
         snapshot.reconfigureItems(changed)
-        isProgrammaticScroll = true
-        UIView.performWithoutAnimation {
-            self.dataSource.apply(snapshot, animatingDifferences: false, commitAlongsideUpdates: {
-                self.itemOrder = nextOrder
-                self.itemMap = nextMap
-            })
-            self.collectionView.layoutIfNeeded()
-            if let topSnapshot, !self.follow.pinned, !self.isUserInteracting {
-                self.chatLayout.restoreContentOffset(with: topSnapshot)
-                self.collectionView.layoutIfNeeded()
-            }
-        }
-        isProgrammaticScroll = false
-        syncMetricsFromScrollView()
-    }
-
-    // MARK: - Reading Position & Bottom Anchoring
-
-    private func measureReplyBody(for replyID: String?) -> (id: String, y: CGFloat, frame: CGRect)? {
-        guard let replyID,
-              let marker = follow.replyMarker,
-              marker.replyID == replyID,
-              marker.window != nil,
-              marker.isDescendant(of: collectionView),
-              marker.bounds.height > 0 else {
-            return nil
-        }
-        let frame = marker.convert(marker.bounds, to: collectionView)
-        let y = frame.minY - collectionView.contentOffset.y - collectionView.adjustedContentInset.top
-        return (replyID, y, frame)
-    }
-
-    private func shouldCheckFirstPage(_ id: String?) -> Bool {
-        guard let id else { return false }
-        return follow.pinned && !follow.explicitFollow && !isUserInteracting &&
-            (id == follow.liveID || id == follow.finishingID)
-    }
-
-    private func reconcileAfterUpdate(
-        replyID: String?,
-        replyBodyBefore: (id: String, y: CGFloat, frame: CGRect)?,
-        checkFirstPage: Bool
-    ) {
-        syncMetricsFromScrollView()
-        guard !isUserInteracting else { return }
-
-        if checkFirstPage, let after = measureReplyBody(for: replyID) {
-            if let advance = follow.firstPageAdvance(
-                id: after.id,
-                y: after.y,
-                height: after.frame.height,
-                measuredEnd: true
-            ) {
-                follow.pause()
-                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                if advance > 1 {
-                    let targetY = min(maxOffsetY(), max(minOffsetY(), collectionView.contentOffset.y + advance))
-                    setContentOffsetSilently(CGPoint(x: collectionView.contentOffset.x, y: targetY))
-                }
-                syncMetricsFromScrollView()
-                return
-            }
-        }
-
-        if follow.pinned {
-            // Keep ChatLayout from applying a second correction before the
-            // async paragraph resize has checked the first-page boundary.
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = !checkFirstPage
-            anchorToBottomSynchronously()
-            return
-        }
-
-        // User is paused reading: if the activity/progress block ABOVE the reply
-        // text changed height (e.g. progress label cleared on completion), keep
-        // the text body at the exact same vertical coordinate on screen.
-        if let before = replyBodyBefore,
-           let after = measureReplyBody(for: replyID),
-           before.id == after.id {
-            let visibleHeight = visibleViewportHeight()
-            let wasInReadingArea = before.y <= visibleHeight * 0.65 && before.y + before.frame.height > 0
-            let shift = after.y - before.y
-            if wasInReadingArea && abs(shift) > 0.5 {
-                let targetY = min(maxOffsetY(), max(minOffsetY(), collectionView.contentOffset.y + shift))
-                if abs(targetY - collectionView.contentOffset.y) > 0.5 {
-                    setContentOffsetSilently(CGPoint(x: collectionView.contentOffset.x, y: targetY))
-                }
-            }
-        }
-        syncMetricsFromScrollView()
-    }
-
-    private func applyDockInset(_ inset: CGFloat) {
-        let grew = inset > collectionView.contentInset.bottom + 0.5
-        let wasAtBottom = collectionView.bounds.height > 1 && distanceToBottom() <= 64
-        if grew && !follow.pinned && wasAtBottom && !itemOrder.isEmpty {
-            follow.resume(explicit: true)
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        }
-        let shouldPin = follow.pinned && (!isUserInteracting || reachedBottomDuringGesture)
-        isProgrammaticScroll = true
-        collectionView.contentInset.bottom = inset
-        collectionView.verticalScrollIndicatorInsets.bottom = inset
-        isProgrammaticScroll = false
-        if shouldPin && !itemOrder.isEmpty && collectionView.bounds.height > 1 {
-            anchorToBottomSynchronously()
-        } else {
-            syncMetricsFromScrollView()
-        }
-    }
-
-    private func scrollToBottomImmediately() {
-        guard !itemOrder.isEmpty, collectionView.bounds.height > 1 else { return }
-        isProgrammaticScroll = true
-        UIView.performWithoutAnimation {
-            self.collectionView.layoutIfNeeded()
-            let lastIdx = IndexPath(item: self.itemOrder.count - 1, section: 0)
-            let snap = ChatLayoutPositionSnapshot(indexPath: lastIdx, edge: .bottom)
-            self.chatLayout.restoreContentOffset(with: snap)
-            self.collectionView.layoutIfNeeded()
-            // Perform one second pass if bottom self-sizing cells refined the
-            // total content height on first appearance.
-            if self.distanceToBottom() > 1 {
-                self.chatLayout.restoreContentOffset(with: snap)
-                self.collectionView.layoutIfNeeded()
-            }
-            let targetY = self.maxOffsetY()
-            if abs(self.collectionView.contentOffset.y - targetY) > 0.5 {
-                self.collectionView.contentOffset = CGPoint(x: self.collectionView.contentOffset.x, y: targetY)
-            }
-        }
-        isProgrammaticScroll = false
-        syncMetricsFromScrollView()
-    }
-
-    private func anchorToBottomSynchronously() {
-        guard !itemOrder.isEmpty, collectionView.bounds.height > 1 else { return }
-        let targetY = maxOffsetY()
-        if abs(collectionView.contentOffset.y - targetY) > 0.5 {
-            setContentOffsetSilently(CGPoint(x: collectionView.contentOffset.x, y: targetY))
-            collectionView.layoutIfNeeded()
-            let refinedY = maxOffsetY()
-            if abs(collectionView.contentOffset.y - refinedY) > 0.5 {
-                setContentOffsetSilently(CGPoint(x: collectionView.contentOffset.x, y: refinedY))
-            }
-        }
-        syncMetricsFromScrollView()
-    }
-
-    private func scrollToItem(_ indexPath: IndexPath, position: UICollectionView.ScrollPosition, animated: Bool) {
-        isProgrammaticScroll = true
-        collectionView.scrollToItem(at: indexPath, at: position, animated: animated)
-        if !animated { collectionView.layoutIfNeeded() }
-        isProgrammaticScroll = false
-    }
-
-    private func setContentOffsetSilently(_ offset: CGPoint) {
-        isProgrammaticScroll = true
-        collectionView.contentOffset = offset
-        isProgrammaticScroll = false
-    }
-
-    // MARK: - Scroll Metrics
-
-    private func minOffsetY() -> CGFloat {
-        -collectionView.adjustedContentInset.top
-    }
-
-    private func visibleViewportHeight() -> CGFloat {
-        max(0, collectionView.bounds.height - collectionView.adjustedContentInset.top - collectionView.adjustedContentInset.bottom)
-    }
-
-    private func contentHeight() -> CGFloat {
-        max(chatLayout.collectionViewContentSize.height, collectionView.contentSize.height)
-    }
-
-    private func maxOffsetY() -> CGFloat {
-        max(minOffsetY(), contentHeight() + collectionView.adjustedContentInset.bottom - collectionView.bounds.height)
-    }
-
-    private func distanceToBottom() -> CGFloat {
-        max(0, maxOffsetY() - collectionView.contentOffset.y)
-    }
-
-    private func syncMetricsFromScrollView() {
-        let visible = visibleViewportHeight()
-        guard visible > 1 else { return }
-        follow.syncViewport(gap: distanceToBottom(), contentHeight: contentHeight(), viewportHeight: visible)
-    }
-
-    // MARK: - UIScrollViewDelegate (Authoritative Native Tracking)
-
-    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        isUserInteracting = true
-        dragStartOffsetY = scrollView.contentOffset.y
-        lastDragOffsetY = scrollView.contentOffset.y
-        downwardDragPoints = 0
-        upwardDragPoints = 0
-        reachedBottomDuringGesture = false
-        // Only pause immediately if pulling upward away from the bottom (not rubber-banding at bottom).
-        let pan = scrollView.panGestureRecognizer
-        let maxY = maxOffsetY()
-        if (pan.translation(in: scrollView).y > 0.5 || pan.velocity(in: scrollView).y > 10) &&
-           scrollView.contentOffset.y < maxY - 2 {
-            follow.pause()
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-        }
-    }
-
-    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-        follow.pause()
-        chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-        return true
-    }
-
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard !isProgrammaticScroll else { return }
-        let currentY = scrollView.contentOffset.y
-        let maxY = maxOffsetY()
-        let gap = max(0, maxY - currentY)
-
-        if scrollView.isDragging || scrollView.isTracking {
-            let delta = currentY - lastDragOffsetY
-            if delta < -0.5 && currentY < maxY - 2 {
-                // Genuine upward scroll into history (ignore bottom overscroll rubber-band rebound).
-                upwardDragPoints += -delta
-                downwardDragPoints = 0
-                reachedBottomDuringGesture = false
-                if follow.pinned {
-                    follow.pause()
-                    chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                }
-            } else if delta > 0.5 {
-                downwardDragPoints += delta
-                if gap <= 24 {
-                    reachedBottomDuringGesture = true
-                }
-            }
-            lastDragOffsetY = currentY
-        } else if scrollView.isDecelerating {
-            if downwardDragPoints >= 4 && gap <= 24 {
-                reachedBottomDuringGesture = true
-            } else if follow.pinned && gap > 24 && upwardDragPoints > 4 {
-                follow.pause()
-                chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-            }
-        }
-
-        // Re-pin promptly once a manual downward scroll reaches the physical bottom
-        // so immediately tapping the composer pushes messages up without waiting for full settle.
-        if !follow.pinned && reachedBottomDuringGesture && gap <= 4 && !scrollView.isDragging {
-            follow.resume(explicit: true)
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        }
-
-        syncMetricsFromScrollView()
-    }
-
-    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate {
-            handleScrollSettled(scrollView)
-        }
-    }
-
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        handleScrollSettled(scrollView)
-    }
-
-    private func handleScrollSettled(_ scrollView: UIScrollView) {
-        isUserInteracting = false
-        let gap = distanceToBottom()
-        let netDownward = scrollView.contentOffset.y - dragStartOffsetY
-        // Re-pin whenever the reader manually scrolled down to the bottom (tolerating rubber-band settle & bottom padding).
-        if !follow.pinned && gap <= 44 && (reachedBottomDuringGesture || downwardDragPoints >= 6 || netDownward >= 4 || gap <= 8) && follow.canScroll {
-            follow.resume(explicit: true)
-            chatLayout.keepContentOffsetAtBottomOnBatchUpdates = true
-        }
-        downwardDragPoints = 0
-        upwardDragPoints = 0
-        reachedBottomDuringGesture = false
-        syncMetricsFromScrollView()
-    }
-
-    // MARK: - ChatLayoutDelegate
-
-    func alignmentForItem(_ chatLayout: CollectionViewChatLayout, at indexPath: IndexPath) -> ChatItemAlignment {
-        .fullWidth
-    }
-
-    func sizeForItem(_ chatLayout: CollectionViewChatLayout, at indexPath: IndexPath) -> ItemSize {
-        let width = max(120, chatLayout.layoutFrame.width)
-        guard indexPath.item < itemOrder.count,
-              let sig = itemMap[itemOrder[indexPath.item]] else {
-            return .estimated(CGSize(width: width, height: 64))
-        }
-        return .estimated(CGSize(width: width, height: estimatedHeight(for: sig, width: width)))
-    }
-
-    func initialLayoutAttributesForInsertedItem(
-        _ chatLayout: CollectionViewChatLayout,
-        at indexPath: IndexPath,
-        modifying originalAttributes: ChatLayoutAttributes,
-        on state: InitialAttributesRequestType
-    ) {
-        // Keep insertions crisp without fade flashes during non-animated streaming updates.
-        originalAttributes.alpha = 1
-    }
-
-    func finalLayoutAttributesForDeletedItem(
-        _ chatLayout: CollectionViewChatLayout,
-        at indexPath: IndexPath,
-        modifying originalAttributes: ChatLayoutAttributes
-    ) {
-        originalAttributes.alpha = 1
-    }
-
-    private func estimatedHeight(for sig: TimelineItemSignature, width: CGFloat) -> CGFloat {
-        switch sig.id {
-        case .earlier:
-            return 44
-        case .footer:
-            return 56
-        case .message:
-            guard let line = sig.line else { return 64 }
-            var height: CGFloat = 24
-            if let activity = line.activity, !activity.tools.isEmpty {
-                height += 44
-                let autoExpand = UserDefaults.standard.bool(forKey: "ripple.progress.expand")
-                let expanded = sig.activityState.manualExpanded ?? (line.live && autoExpand)
-                if expanded {
-                    height += CGFloat(min(activity.tools.count, 12)) * 44
-                    if !sig.activityState.openTool.isEmpty { height += 220 }
-                }
-            } else if !line.progress.isEmpty {
-                height += 44
-            }
-            if let media = line.media, !media.isEmpty {
-                height += media.count == 1 ? 220 : CGFloat((media.count + 1) / 2) * 128
-            }
-            if !line.text.isEmpty {
-                let charsPerLine = max(14, Int(width / 17))
-                let linesEstimate = max(1, (line.text.count / charsPerLine) + 1)
-                height += min(1600, CGFloat(linesEstimate) * 26)
-            }
-            if let docs = line.documents, !docs.isEmpty {
-                height += CGFloat(docs.count) * 64
-            }
-            if sig.showToolbar { height += 44 }
-            return max(44, height)
-        }
+        dataSource.apply(snapshot, animatingDifferences: false, commitAlongsideUpdates: {
+            self.itemOrder = nextOrder
+            self.itemMap = nextMap
+        })
     }
 
     // MARK: - Snapshot & Cell Construction
@@ -1240,7 +486,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             let id = TimelineItemID.earlier
             order.append(id)
             map[id] = TimelineItemSignature(
-                id: id, line: nil, showToolbar: false, isReadingReply: false,
+                id: id, line: nil, showToolbar: false,
                 activityState: RippleActivityState(), fileNotice: "",
                 mediaSignature: 0, documentSignature: 0, footer: nil
             )
@@ -1255,7 +501,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                 id: id,
                 line: line,
                 showToolbar: line.id == latestToolbarID,
-                isReadingReply: line.id == latestReplyID,
                 activityState: activityStates[line.id] ?? RippleActivityState(),
                 fileNotice: fileNotices[line.id] ?? "",
                 mediaSignature: mediaSig,
@@ -1278,7 +523,7 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             let id = TimelineItemID.footer
             order.append(id)
             map[id] = TimelineItemSignature(
-                id: id, line: nil, showToolbar: false, isReadingReply: false,
+                id: id, line: nil, showToolbar: false,
                 activityState: RippleActivityState(), fileNotice: "",
                 mediaSignature: 0, documentSignature: 0, footer: footerState
             )
@@ -1344,9 +589,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
             content = AnyView(
                 Button("查看更早的消息") { [weak self] in
                     guard let self else { return }
-                    self.follow.pause()
-                    self.chatLayout.keepContentOffsetAtBottomOnBatchUpdates = false
-                    self.pagingAnchorLineID = self.latestFirstLineID()
                     self.scene.send("earlier")
                 }
                 .font(.subheadline)
@@ -1360,7 +602,6 @@ private final class TimelineCollectionViewController: UIViewController, UICollec
                         model: scene.rowModel(for: line),
                         showToolbar: sig.showToolbar,
                         scene: scene,
-                        reading: sig.isReadingReply ? follow : nil,
                         activityState: sig.activityState,
                         fileNotice: sig.fileNotice,
                         onActivityChange: { [weak self] nextState in
@@ -1405,14 +646,14 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
     let focus: String?
     let dockInset: CGFloat
     let headerHeight: CGFloat
-    let follow: TimelineFollow
+    let header: AnyView
+    let follow: TimelineNavigation
     let env: TimelineEnvironmentSnapshot
     let onSheet: (MessageSheet) -> Void
     let onBlankTap: () -> Void
-    let onControllerReady: (TimelineCollectionViewController) -> Void
 
     func makeUIViewController(context: Context) -> TimelineCollectionViewController {
-        let controller = TimelineCollectionViewController(
+        TimelineCollectionViewController(
             scene: scene,
             meta: meta,
             follow: follow,
@@ -1420,31 +661,22 @@ private struct TimelineCollectionBridge: UIViewControllerRepresentable {
             onSheet: onSheet,
             onBlankTap: onBlankTap
         )
-        onControllerReady(controller)
-        return controller
     }
 
     func updateUIViewController(_ controller: TimelineCollectionViewController, context: Context) {
-        onControllerReady(controller)
-        follow.performViewUpdate {
-            controller.setHeaderHeight(headerHeight)
-            controller.update(
-                scene: scene,
-                meta: meta,
-                lines: lines,
-                generation: generation,
-                focus: focus,
-                dockInset: dockInset,
-                env: env,
-                onSheet: onSheet,
-                onBlankTap: onBlankTap
-            )
-        }
+        controller.setHeader(header, height: headerHeight)
+        controller.update(
+            scene: scene,
+            meta: meta,
+            lines: lines,
+            generation: generation,
+            focus: focus,
+            dockInset: dockInset,
+            env: env,
+            onSheet: onSheet,
+            onBlankTap: onBlankTap
+        )
     }
-}
-
-private final class TimelineControllerRef {
-    weak var controller: TimelineCollectionViewController?
 }
 
 struct RippleTimeline: View {
@@ -1454,9 +686,9 @@ struct RippleTimeline: View {
     let revision: Int
     let focus: String?
     var headerHeight: CGFloat = 0
-    let follow: TimelineFollow
+    let follow: TimelineNavigation
+    var header = AnyView(EmptyView())
     @State private var sheet: MessageSheet?
-    @State private var controllerRef = TimelineControllerRef()
 
     var toolbarID: String? {
         guard !meta.streaming, let last = lines.last, last.offersToolbar else { return nil }
@@ -1487,18 +719,15 @@ struct RippleTimeline: View {
             focus: focus,
             dockInset: dockInset,
             headerHeight: headerHeight,
+            header: header,
             follow: follow,
             env: env,
             onSheet: { sheet = $0 },
             onBlankTap: {
                 scene.input.field.closeTray()
                 scene.input.field.endEditing(true)
-            },
-            onControllerReady: { controllerRef.controller = $0 }
+            }
         )
-        .onReceive(scene.input.submitted) { _ in
-            controllerRef.controller?.handleLocalSubmission()
-        }
         .overlay(alignment: .bottomTrailing) {
             if meta.mode == "muse" {
                 TimelineReturnButton(follow: follow, clear: meta.photo == true)
@@ -1575,7 +804,6 @@ private struct RippleMessage: View {
     private var line: RippleLine { model.line }
     let showToolbar: Bool
     let scene: RippleScene
-    let reading: TimelineFollow?
     let activityState: RippleActivityState
     let fileNotice: String
     let onActivityChange: (RippleActivityState) -> Void
@@ -1593,7 +821,7 @@ private struct RippleMessage: View {
                     onStateChange: onActivityChange,
                     onOpenDetail: { onSheet(.detail($0)) }
                 )
-            } else if !line.progress.isEmpty {
+            } else if line.text.isEmpty && !line.progress.isEmpty {
                 HStack(spacing: 8) {
                     if line.live { ProgressView().controlSize(.small) }
                     Text(line.progress).lineLimit(1)
@@ -1629,11 +857,6 @@ private struct RippleMessage: View {
                 } else {
                     RippleMarkdown(source: line.displayText ?? line.text, streaming: line.live).equatable()
                         .environment(\.openURL, OpenURLAction { openLink($0) })
-                        .background {
-                            if let reading {
-                                TimelineMarker(follow: reading, replyID: line.id).allowsHitTesting(false)
-                            }
-                        }
                 }
             } else if line.live && line.progress.isEmpty && line.activity == nil {
                 RippleSkeleton(rows: 2).frame(maxWidth: 300)
@@ -1797,7 +1020,6 @@ private struct SelectableMessage: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> Controller {
         let controller = Controller()
         controller.message.text = text
-        return controller
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
@@ -1853,7 +1075,7 @@ private struct DocumentCard: View {
 }
 
 struct TimelineReturnButton: View {
-    @ObservedObject var follow: TimelineFollow
+    @ObservedObject var follow: TimelineNavigation
     let clear: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
