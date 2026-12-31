@@ -6,7 +6,10 @@ import UserNotifications
 
 // Standalone simulator app. No actual web host, login, credentials or user data.
 @main
-final class PreviewApp: UIResponder, UIApplicationDelegate {
+final class PreviewApp: UIResponder, UIApplicationDelegate {}
+
+// Use the same window lifecycle as the installed app when linked against iOS 27.
+final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private let scene = RippleScene()
     private var directory: URL {
@@ -15,15 +18,16 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         return documents.appendingPathComponent(run, isDirectory: true)
     }
 
-    func application(_ application: UIApplication,
-                     didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+    func scene(_ incoming: UIScene, willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = incoming as? UIWindowScene else { return }
         if ProcessInfo.processInfo.arguments.contains("-markdownOnly") {
-            let window = UIWindow(frame: UIScreen.main.bounds)
+            let window = UIWindow(windowScene: windowScene)
             self.window = window
             window.rootViewController = UIViewController()
             window.makeKeyAndVisible()
             Task { @MainActor in await previewMarkdown() }
-            return true
+            return
         }
         // Exercise the bundled catalog and call state without requesting microphone access.
         guard let catalog = RippleVoiceCatalog.bundled else { fatalError("Missing voice catalog") }
@@ -47,7 +51,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         precondition(speech.push("let hidden = 1\n").isEmpty)
         precondition(speech.push(fence + "第二句。").first?.text == "第二句。")
         precondition(speech.finish().isEmpty)
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        let window = UIWindow(windowScene: windowScene)
         self.window = window
         window.overrideUserInterfaceStyle = .dark
         window.backgroundColor = UIColor(white: 0.055, alpha: 1)
@@ -69,7 +73,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         verifyB67Invariants()
         if ProcessInfo.processInfo.arguments.contains("-disableRemote") {
             Task { @MainActor in await previewRemoteSetting() }
-            return true
+            return
         }
         if ProcessInfo.processInfo.arguments.contains("-dshOnly") {
             Task { @MainActor in
@@ -85,7 +89,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 await previewPhoneModes()
                 await previewDesktop()
             }
-            return true
+            return
         }
         var launchClock = RippleLaunchClock()
         launchClock.start(at: 0)
@@ -641,7 +645,7 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
             await checkB698ChatLayoutAndThinking()
             try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
         }
-        return true
+        return
     }
 
     // Decoding runs off the main actor. Yield so the result can be published
@@ -1567,9 +1571,97 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
         return nil
     }
 
+    // Check the actual paragraph frames as well as the cells. A clipped row
+    // can have a perfectly valid layout frame while losing most of its text.
+    private func checkStreamRows(_ host: UIView) async {
+        func findList(_ view: UIView) -> UICollectionView? {
+            if let list = view as? UICollectionView, list.collectionViewLayout is CollectionViewChatLayout { return list }
+            for child in view.subviews {
+                if let list = findList(child) { return list }
+            }
+            return nil
+        }
+        func paragraphs(_ view: UIView) -> [UITextView] {
+            if let text = view as? UITextView, !text.isScrollEnabled { return [text] }
+            return view.subviews.flatMap { paragraphs($0) }
+        }
+        load(true, running: true)
+        let history = (1...9).map { "- **沿途风景 \($0)**，经过石阶、松林和白色灯塔，沿步道返回。" }.joined(separator: "\n")
+        var text = "## 灯塔的清晨\n\n天刚亮。"
+        var reply = line("essay", text, false)
+        reply["live"] = true
+        update(["order":["first","list","second","essay"], "lines":[
+            line("first", "介绍海岸步道", true), line("list", history, false),
+            line("second", "再写一篇长文", true), reply]])
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        guard let list = findList(host) else { fatalError("Missing ChatLayout") }
+        let essay = IndexPath(item: 3, section: 0)
+        let previous = IndexPath(item: 1, section: 0)
+        func verify(_ stage: String, _ index: IndexPath, contains expected: String) -> CGFloat {
+            list.layoutIfNeeded()
+            guard let cell = list.cellForItem(at: index) else { fatalError("Missing row at \(stage)") }
+            let views = paragraphs(cell)
+            precondition(views.contains { $0.text.contains(expected) }, "Missing \(expected) at \(stage)")
+            var bottom: CGFloat = 0
+            for view in views {
+                let frame = view.convert(view.bounds, to: cell)
+                precondition(frame.minY >= -1 && frame.maxY <= cell.bounds.height + 1,
+                             "Paragraph outside cell at \(stage): \(frame) / \(cell.bounds)")
+                bottom = max(bottom, frame.maxY)
+            }
+            let visible = list.visibleCells.sorted { $0.frame.minY < $1.frame.minY }
+            for (a, b) in zip(visible, visible.dropFirst()) {
+                precondition(a.frame.maxY <= b.frame.minY + 1, "Overlapping cells at \(stage)")
+            }
+            let log = "STREAM_ROW \(stage) blocks=\(views.count) bottom=\(bottom) height=\(cell.bounds.height) offset=\(list.contentOffset.y)\n"
+            let file = directory.appendingPathComponent("viewport.txt")
+            let prior = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            try? (prior + log).write(to: file, atomically: true, encoding: .utf8)
+            return cell.bounds.height
+        }
+        list.scrollToItem(at: essay, at: .bottom, animated: false)
+        await capture("stream-short")
+        let initial = verify("short", essay, contains: "天刚亮")
+        for n in 1...12 {
+            let chunk = "\n\n第\(n)段，海风拂过岸边的松树。远处的小船驶出海港，海鸟跟着船尾的白浪飞向天边。🌊"
+            update(["append":["id":"essay","offset":text.utf16.count,"text":chunk]])
+            text += chunk
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+        await capture("stream-live")
+        let grown = verify("live", essay, contains: "第12段")
+        precondition(grown > initial + 600, "Stream did not resize")
+        // Pause follow using the production status-bar scroll path and read above the tail.
+        _ = list.delegate?.scrollViewShouldScrollToTop?(list)
+        list.scrollToItem(at: essay, at: .top, animated: false)
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        let paused = list.contentOffset.y
+        text += (13...35).map { "\n\n第\($0)段，日光慢慢落在远方的岛屿上，石阶的尽头仍然可以看到白色的灯塔。" }.joined()
+        reply["text"] = text
+        reply["live"] = false
+        update(["lines":[reply]])
+        await capture("stream-finished")
+        let finished = verify("final", essay, contains: "第35段")
+        precondition(finished > grown + 900 && abs(list.contentOffset.y - paused) <= 2, "Final packet lost reading position or text")
+        list.scrollToItem(at: essay, at: .bottom, animated: false)
+        await capture("stream-tail")
+        _ = verify("tail", essay, contains: "第35段")
+        list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
+        await capture("stream-history")
+        _ = verify("history", previous, contains: "沿途风景")
+        list.scrollToItem(at: IndexPath(item: 2, section: 0), at: .centeredVertically, animated: false)
+        await capture("stream-boundary")
+        _ = verify("boundary-list", previous, contains: "沿途风景")
+        _ = verify("boundary-essay", essay, contains: "灯塔的清晨")
+    }
+
     // Exercise the production view with synthetic content, without a server or login.
     private func previewMarkdown() async {
         guard let window else { fatalError("No preview window") }
+        window.overrideUserInterfaceStyle = .dark
+        let streamingChat = UIHostingController(rootView: RippleChat(scene: scene))
+        window.rootViewController = streamingChat
+        await checkStreamRows(streamingChat.view)
         let article = """
         # 沿着海岸散步
 
@@ -1617,6 +1709,11 @@ final class PreviewApp: UIResponder, UIApplicationDelegate {
                 .background(RippleInk.canvas)
             )
             window.rootViewController = host
+            // Both code highlighting and parsing are asynchronous on a cold simulator.
+            for _ in 0..<80 {
+                if scrollViews(in: host.view).filter({ $0.contentSize.width > $0.bounds.width + 4 }).count == 2 { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
             await capture("markdown-" + name)
             let panes = scrollViews(in: host.view).filter { $0.contentSize.width > $0.bounds.width + 4 }
             precondition(panes.count == 2, "Only table and code should scroll horizontally: \(name), \(panes.count)")

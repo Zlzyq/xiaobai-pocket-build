@@ -7,6 +7,8 @@ preferred = [d for d in devices if d["name"].startswith(("iPhone 17", "iPhone 16
 print((preferred or devices)[0]["udid"])
 ')
 mkdir -p previews
+xcodebuild -version
+xcrun simctl list devices available | awk '/^--/{runtime=$0} /'"$UDID"'/{print runtime, $0}'
 
 # Generate Xcode project so SwiftPM dependencies (swift-markdown) match the production app.
 if command -v xcodegen >/dev/null 2>&1; then
@@ -83,7 +85,7 @@ for i in {1..240}; do
   if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then break; fi
   sleep 1
 done
-if test -s "$RESULTS/viewport.txt"; then cat "$RESULTS/viewport.txt"; fi
+if test -s "$RESULTS/viewport.txt"; then cp "$RESULTS/viewport.txt" previews/; cat previews/viewport.txt; fi
 if ! test -f "$RESULTS/ready"; then
   tail -40 preview-stderr.log || true
   if test -s "$RESULTS/keyboard.csv"; then cp "$RESULTS/keyboard.csv" previews/keyboard.csv; fi
@@ -97,7 +99,7 @@ if test -s "$RESULTS/keyboard.csv"; then
   cat previews/keyboard.csv
 fi
 if [[ "${MARKDOWN_ONLY:-false}" == true ]]; then
-  for screen in markdown-dark markdown-light markdown-narrow markdown-live markdown-scrolled markdown-large markdown-header-start markdown-header; do
+  for screen in stream-short stream-live stream-finished stream-tail stream-history stream-boundary markdown-dark markdown-light markdown-narrow markdown-live markdown-scrolled markdown-large markdown-header-start markdown-header; do
     test -s "$RESULTS/$screen.png"
   done
   echo MARKDOWN_SMOKE_OK
