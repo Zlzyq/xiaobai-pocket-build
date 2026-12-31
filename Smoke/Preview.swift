@@ -1572,16 +1572,17 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         return nil
     }
 
+    private func chatList(in view: UIView) -> UICollectionView? {
+        if let list = view as? UICollectionView, list.collectionViewLayout is CollectionViewChatLayout { return list }
+        for child in view.subviews {
+            if let list = chatList(in: child) { return list }
+        }
+        return nil
+    }
+
     // Check the actual paragraph frames as well as the cells. A clipped row
     // can have a perfectly valid layout frame while losing most of its text.
     private func checkStreamRows(_ host: UIView) async {
-        func findList(_ view: UIView) -> UICollectionView? {
-            if let list = view as? UICollectionView, list.collectionViewLayout is CollectionViewChatLayout { return list }
-            for child in view.subviews {
-                if let list = findList(child) { return list }
-            }
-            return nil
-        }
         func paragraphs(_ view: UIView) -> [UITextView] {
             if let text = view as? UITextView, !text.isScrollEnabled { return [text] }
             return view.subviews.flatMap { paragraphs($0) }
@@ -1595,7 +1596,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
             line("first", "介绍海岸步道", true), line("list", history, false),
             line("second", "再写一篇长文", true), reply]])
         try? await Task.sleep(nanoseconds: 900_000_000)
-        guard let list = findList(host) else { fatalError("Missing ChatLayout") }
+        guard let list = chatList(in: host) else { fatalError("Missing ChatLayout") }
         let essay = IndexPath(item: 3, section: 0)
         let previous = IndexPath(item: 1, section: 0)
         func verify(_ stage: String, _ index: IndexPath, contains expected: String) -> CGFloat {
@@ -1673,6 +1674,77 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         _ = verify("boundary-essay", essay, contains: "灯塔的清晨")
     }
 
+    // A few large packets separated by long gaps exercise a different path
+    // from the rapid small appends above. Inspect the actual TextKit views.
+    private func checkBurstPlayback(_ host: UIView) async {
+        load(true, running: true)
+        var answer = line("burst", "", false)
+        answer["live"] = true
+        answer["progress"] = "正在规划路线…"
+        update(["order":["old-question", "old-answer", "question", "burst"], "lines":[
+            line("old-question", "周末去哪散步？", true),
+            line("old-answer", "可以从车站出发，沿着海岸走到灯塔。", false),
+            line("question", "沿途有什么风景？", true), answer]])
+        await capture("burst-wait")
+        guard let list = chatList(in: host) else { fatalError("No chat list") }
+        precondition(!list.alwaysBounceVertical, "Short chat should rest without overscroll")
+        let initialOffset = list.contentOffset.y
+        let index = IndexPath(item: 3, section: 0)
+        func paragraphs(_ view: UIView) -> [String] {
+            if let text = view as? UITextView, !text.isScrollEnabled { return [text.text ?? ""] }
+            return view.subviews.flatMap { paragraphs($0) }
+        }
+        func visibleText() -> String {
+            guard let row = list.cellForItem(at: index) else { return "" }
+            return paragraphs(row).joined(separator: "\n")
+        }
+        var text = "先走海岸步道。"
+        answer["text"] = text
+        answer["progress"] = ""
+        update(["lines":[answer]])
+        for _ in 0..<60 {
+            if visibleText().contains("先走海岸步道") { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        precondition(visibleText().contains("先走海岸步道"), "Missing initial text")
+        let cell = list.cellForItem(at: index)
+        let baseline = visibleText().count
+        func append(_ delta: String) {
+            update(["append":["id":"burst","offset":text.utf16.count,"text":delta]])
+            text += delta
+        }
+        append("一路有松林、栈桥和礁石，傍晚还能看到归港的渔船。🌊\n\n**沿途")
+        var steps = Set<Int>()
+        var leakedMarkers = false
+        for _ in 0..<36 {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            let visible = visibleText()
+            if visible.count > baseline && !visible.contains("沿途") { steps.insert(visible.count) }
+            if visible.contains("**") { leakedMarkers = true }
+        }
+        await capture("burst-partial")
+        let partial = visibleText()
+        let offsetChange = abs(list.contentOffset.y - initialOffset)
+        let file = directory.appendingPathComponent("viewport.txt")
+        let prior = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        let result = "BURST intermediateLengths=\(steps.sorted()) leakedStrong=\(leakedMarkers) offsetChange=\(offsetChange) sameCell=\(cell === list.cellForItem(at: index)) partial=\(partial)\n"
+        try? (prior + result).write(to: file, atomically: true, encoding: .utf8)
+        precondition(steps.count >= 3 && partial.contains("沿途") && !leakedMarkers && !partial.contains("**"), "Missing pacing or incomplete heading leaked")
+        precondition(cell === list.cellForItem(at: index) && offsetChange < 2, "Short chat moved")
+        append("风景**\n\n- 松林\n- 白色灯塔")
+        await capture("burst-heading")
+        precondition(visibleText().contains("白色灯塔") && !visibleText().contains("**"))
+        // A superseded backlog must not play over the server's final correction.
+        append(String(repeating: "旧草稿", count: 28))
+        try? await Task.sleep(nanoseconds: 95_000_000)
+        answer["text"] = "路线已更新。🌊\n\n**海边日落**\n\n请在天黑前返回。"
+        answer["live"] = false
+        update(["lines":[answer]])
+        await capture("burst-final")
+        let final = visibleText()
+        precondition(final.contains("海边日落") && final.contains("天黑前返回") && !final.contains("旧草稿"), "Stale backlog after finish")
+    }
+
     // Exercise the production view with synthetic content, without a server or login.
     private func previewMarkdown() async {
         guard let window else { fatalError("No preview window") }
@@ -1702,6 +1774,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         await capture("first-text")
         let measurements = directory.appendingPathComponent("viewport.txt")
         try? ("SIMULATED_TIMING " + sample + "\n").write(to: measurements, atomically: true, encoding: .utf8)
+        await checkBurstPlayback(streamingChat.view)
         load(true)
         try? await Task.sleep(nanoseconds: 300_000_000)
         await checkStreamRows(streamingChat.view)
@@ -1766,7 +1839,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
             if name == "narrow" { await capture("markdown-scrolled") }
         }
-        // A real ChatLayout row must move under the glass, not end at the bar.
+        // The wallpaper remains visible behind the buttons. Text stays below them.
         window.overrideUserInterfaceStyle = .dark
         let chat = UIHostingController(rootView: RippleChat(scene: scene))
         window.rootViewController = chat
@@ -1774,7 +1847,7 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let paragraphs = (1...22).map { "第\($0)段  海风从灯塔那边吹来，石阶上还留着午后的暖意。" }
         update(["order":["walk"], "lines":[line("walk", paragraphs.joined(separator: "\n\n"), false)]])
         try? await Task.sleep(nanoseconds: 900_000_000)
-        guard let list = timeline(in: chat.view) else { fatalError("Missing chat timeline") }
+        guard let list = chatList(in: chat.view) else { fatalError("Missing chat timeline") }
         let top = list.convert(list.bounds, to: window).minY
         list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top), animated: false)
         await capture("markdown-header-start")
@@ -1783,7 +1856,10 @@ final class PreviewSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let restingTop = top + list.adjustedContentInset.top
         let safe = window.safeAreaInsets.top
         print("CHAT_HEADER list=\(top) resting=\(restingTop) safe=\(safe)")
-        precondition(top <= safe + 1 && restingTop >= safe + 44 && restingTop <= safe + 78,
+        let report = (try? String(contentsOf: measurements, encoding: .utf8)) ?? ""
+        try? (report + "HEADER clipTop=\(top) resting=\(restingTop) safe=\(safe)\n")
+            .write(to: measurements, atomically: true, encoding: .utf8)
+        precondition(list.clipsToBounds && top >= safe + 44 && restingTop <= safe + 78,
                      "Header or transcript is clipped: \(top) \(restingTop) \(safe)")
         try? Data("ok".utf8).write(to: directory.appendingPathComponent("ready"))
     }
